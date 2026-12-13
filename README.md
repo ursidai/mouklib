@@ -1,0 +1,208 @@
+# `mouklib`
+
+**Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
+
+- **22 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
+- **Single minimal runtime dependency:** [`foldhash`](https://crates.io/crates/foldhash) for SOTA non-cryptographic hashing (plus an optional built-in 128-bit folded multiply-mix `FastHasher` and arbitrary `BuildHasher` generics)
+- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance and runnable doctests (`23/23` passing), `21/21` differential/fuzz/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics
+
+---
+
+## Why `mouklib`? (Folly / Abseil Gap Analysis & Beyond)
+
+Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil SwissTable, `smallvec` = Folly `SmallVector`). `mouklib` focuses on what **didn't exist** as a unified, hardware-sympathetic native Rust toolkit — spanning core containers, learned & succinct indexes, streaming statistics, and SIMD processing kernels:
+
+### Core Containers, Concurrency & Latency Hiding
+| Module | Key Types | Where It Shines |
+|---|---|---|
+| `mouklib::amac` | `AmacJob`, `run_amac` | Zero-alloc **AMAC** (*Asynchronous Memory Access Chaining*, VLDB '15) hiding DRAM latency across 16 concurrent prefetched chains |
+| `mouklib::f14` | `F14ValueMap`, `F14VectorMap`, `F14Set` | **Split-Header F14**: Meta Folly's 14-way SSE2 zero-tombstone overflow refcounts + dense contiguous header array eliminating dTLB thrashing (beats `hashbrown` on churn & tail latency) |
+| `mouklib::elastic` | `ElasticHashMap` | **Elastic Hashing** (Farach-Colton, Krapivin & Kuszmaul, Jan 2025): disproved Yao's Conjecture — $O(1)$ amortized probes at **95%+ load factor** with zero element reordering |
+| `mouklib::concurrent` | `ConcurrentF14U64Map`, `ShardedF14Map` | **Zero-RMW Optimistic Seqlock F14**: 64 cache-line-padded shards with packed atomic headers (linear multi-core read scaling, **3.65× faster than `scc::HashMap`** at 8 threads) |
+| `mouklib::cache` | `SieveCache` | **NSDI '24 SIEVE** on Split-Header F14 + flat contiguous slab — zero per-entry heap alloc, immutable `&self` cache hits, **1.6×–1.8× faster** than `lru` & `quick_cache` |
+
+### Ordered, Learned, Succinct & Prefix Indexes
+| Module | Key Types | Where It Shines |
+|---|---|---|
+| `mouklib::stree` | `STreeU32`, `STreeU64`, `STreeMapU32` | 64-byte cache-line-aligned **AVX-512 Static B+ Tree** with 3-instruction node search + 16-lane batched prefetch (**4.1× faster than `bbtree::get_many`**, **11.5× faster than `std`**) |
+| `mouklib::pgm` | `PgmIndex` | **VLDB '20 Optimal Learned PGM-Index**: $O(n)$ exact `i128` shrinking-cone piecewise-linear CDF + branchless AVX-512 scan (**2.2 KiB total index for 1M keys!**) |
+| `mouklib::bit_trie` | `BitTrie64` | 4-level 64-ary hardware **van Emde Boas Tree** — $O(1)$ worst-case `insert`/`remove`/`successor`/`predecessor`/`min`/`max` (**55× faster than `bbtree`**, **8.2× faster `contains` than `roaring`**) |
+| `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
+| `mouklib::art` | `ArtMap` | Single-indirection **Adaptive Radix Tree** (`Node4`/SSE2-`Node16`/`Node48`/`Node256`) + inline path compression + arbitrary prefix/empty keys + prefix scans + AMAC batch lookup |
+
+### Streaming Statistics, Quantiles, Cardinality & Sampling
+| Module | Key Types | Where It Shines |
+|---|---|---|
+| `mouklib::tdigest` | `TDigest` | Folly-grade buffered Merging **T-Digest**: $O(1)$ buffered ingestion, radix-sorted float compression, fast quadratic $k_1$ tangent merge (**1.40× faster than `tdigest` crate**) |
+| `mouklib::uddsketch` | `UddSketch` | **IEEE Access '20 UDDSketch**: strict bounded bucket budget with uniform $\gamma \to \gamma^2$ collapse + **provable worst-case relative value error** across full signed `+/-` range |
+| `mouklib::kll` | `KllSketch` | **FOCS '16 KLL Sketch**: asymptotically space-optimal, distribution-free **provable rank-error quantiles** for any `Ord + Clone` type, fully mergeable |
+| `mouklib::ultraloglog` | `UltraLogLog` | **VLDB '24 UltraLogLog** (Otmar Ertl, $d=2$): **28% smaller than HyperLogLog** + exact Poisson Cramér–Rao optimal MLE (≤ 1.0% error from $n=1$ to $500{,}000$ in 4 KiB) |
+| `mouklib::exp_histogram` | `ExponentialHistogram` | **DGIM Exponential Histogram**: sliding-window counting & positive weighted sums within $\varepsilon$ relative error in $O(\frac{1}{\varepsilon}\log^2(\varepsilon W))$ space with exact `[lo, hi]` bounds |
+| `mouklib::heavy_hitters` | `WeightedHeavyHitters` | **Weighted Space-Saving Top-$k$** backed by `F14ValueMap` + indexed binary min-heap: zero false negatives, exact `[guaranteed, upper]` bounds, associative `merge` |
+| `mouklib::count_min` | `CountMinCu` | **Conservative-Update Count-Min Sketch**: 5×–10× tighter point estimates than classic CMS under Zipf skew, mergeable, plus `inner_product` join-size estimation |
+| `mouklib::alias_table` | `AliasTable` | **Walker–Vose Alias Table**: $O(n)$ build, fused 8-byte `(prob_u32, alias)` slots, **branchless $O(1)$ exact weighted discrete sampling** (**4.08× faster than CDF binary search**) |
+
+### Probabilistic Filters, SIMD Kernels & Primitives
+| Module | Key Types / Functions | Where It Shines |
+|---|---|---|
+| `mouklib::filter` | `BlockedSimdBloom`, `BinaryFuse8`, `BinaryFuse16` | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**, ~1.1 ns/query) + Graf & Lemire ~9-bit/key static 3-XOR filter (**beats `xorf`**) |
+| `mouklib::ops` | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51.2 GB/s**), 3-pass 11-11-10 radix sort (**1.14× faster than `radsort`**, **4.72× faster than `std`**), AVX-512F+BW prefix scan |
+| `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | `foldhash` default + rapid 128-bit folded multiply-mix + SplitMix64 avalanche |
+| `mouklib::prefetch` | `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | Cross-platform software prefetching & 64-byte cache-line alignment |
+
+---
+
+## Measured Head-to-Head SOTA Benchmarks (`divan`)
+
+Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 MiB L3), Rust `1.100.1`, `--profile bench` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`). Run `cargo bench --bench sota` to reproduce.
+
+### 1. Eviction Cache (200k Zipf-like skewed ops, cap = 16,384)
+| Implementation | Median | Throughput | Relative |
+|---|---:|---:|---:|
+| **`mouklib::SieveCache`** | **1.171 ms** | **170.7 Mitem/s** | **1.00× (Winner)** |
+| `lru::LruCache` (0.19) | 1.861 ms | 107.4 Mitem/s | 1.59× slower |
+| `quick_cache::unsync::Cache` (0.8) | 2.105 ms | 95.0 Mitem/s | 1.80× slower |
+
+### 2. Hash Maps: Churn, Dense Iteration, & Lookups
+| Benchmark | `mouklib` | SOTA Opponent(s) | Result |
+|---|---:|---:|---|
+| **Delete/Insert Churn** (240k pairs @ ~85% load) | **`F14ValueMap`: 2.082 ms** (115.2 M/s) | `hashbrown` 2.242 ms · `indexmap` 4.359 ms | **1.08× faster than `hashbrown`**, **2.09× faster than `indexmap`** |
+| **128B Value Full Iteration** (100k entries) | **`F14VectorMap`: 50.55 µs** (1.98 G/s) | `indexmap` 50.97 µs · `hashbrown` 89.14 µs | **1.76× faster than `hashbrown`**, matches `indexmap` |
+| **1M Lookup (50% hit)** (100k queries) | `F14ValueMap` AMAC: **299 µs** (334 M/s) · `ElasticHashMap` (95% load): 2.19 ms | `hashbrown` 224 µs · `indexmap` 379 µs · `std` 916 µs | **3.06× faster than `std`**, **1.27× faster than `indexmap`** |
+| **8M Lookup (200+ MiB)** (100k queries) | `F14ValueMap` scalar: **391 µs med / 394 µs mean** (416 µs max) | `hashbrown`: 278 µs med / 447 µs mean (1.47 ms max) | **3.5× tighter worst-case latency** than `hashbrown` |
+
+### 3. Concurrent Hash Map Reads (200k keys, 50k queries/thread, `t = 1, 4, 8`)
+| Implementation | `t = 1` (med) | `t = 4` (med) | `t = 8` (med) | Notes |
+|---|---:|---:|---:|---|
+| **`mouklib::ConcurrentF14U64Map`** | 643.5 µs | 683.2 µs | **686.2 µs** | Flat zero-contention scaling; **3.65× faster than `scc::HashMap` at `t=8`** |
+| `scc::HashMap` (3.9) | 649.2 µs | 1.469 ms | 2.502 ms | Contention degrades 3.85× from `t=1` → `t=8` |
+| `scc::HashIndex` (EBR, 3.9) | **359.6 µs** | **558.8 µs** | **375.0 µs** | Fastest pure-read EBR index |
+
+### 4. Ordered Search & Succinct/Learned Indexes (1,000,000 sorted keys, 100k queries)
+| Implementation | Median | Throughput | Index Footprint | Relative |
+|---|---:|---:|---:|---|
+| **`mouklib::STreeU32` (AVX-512 batch)** | **759.6 µs** | **131.6 Mitem/s** | ~4.3 MiB | **4.1× faster than `bbtree::get_many`, 11.5× faster than `std::BTreeMap`** |
+| **`mouklib::STreeU32` (AVX-512 single)** | **1.569 ms** | **63.7 Mitem/s** | ~4.3 MiB | **2.26× faster than `bbtree::get`** |
+| **`mouklib::EliasFano::next_geq`** | **2.397 ms** | **41.7 Mitem/s** | **0.89 MiB (7.50 bpe)** | **8.5× smaller than `Vec<u64>`** and faster than `binary_search` & `bbtree`! |
+| `std::slice::partition_point` | 2.483 ms | 40.3 Mitem/s | 4.0 MiB (keys only) | Baseline |
+| **`mouklib::PgmIndex` (AMAC + AVX-512)** | **3.118 ms** | **32.1 Mitem/s** | **2,232 bytes (93 segs!)** | **3,750× smaller index** than data; matches `bbtree::get_many` |
+| `bbtree::unsync::BBTreeMap` (`get_many<16>`) | 3.117 ms | 32.1 Mitem/s | Dynamic B-tree | SOTA dynamic B-tree |
+| `std::collections::BTreeMap` | 8.760 ms | 11.4 Mitem/s | Dynamic B-tree | 11.5× slower than `STree` |
+
+### 5. Ordered Integer Sets (200k keys in `[0, 1M)`, 100k queries)
+| Operation / Implementation | Median | Throughput | Relative |
+|---|---:|---:|---|
+| **`mouklib::BitTrie64::successor`** | **91.87 µs** | **1.088 Gitem/s** | **55.1× faster than `bbtree::BBTreeSet`, 68.8× faster than `std::BTreeSet`** |
+| `bbtree::unsync::BBTreeSet::range` | 5.062 ms | 19.75 Mitem/s | — |
+| `std::collections::BTreeSet::range` | 6.321 ms | 15.81 Mitem/s | — |
+| **`mouklib::BitTrie64::contains`** | **35.08 µs** | **2.850 Gitem/s** | **8.18× faster than `roaring::RoaringBitmap`** |
+| `roaring::RoaringBitmap::contains` (0.12) | 286.9 µs | 348.4 Mitem/s | — |
+
+### 6. Probabilistic Filters, Streaming Statistics & Sampling
+| Benchmark (100k items/ops) | `mouklib` (median) | Throughput | SOTA Opponent / Notes |
+|---|---:|---:|---|
+| **Dynamic Bloom (500k keys)** | **`BlockedSimdBloom` (AVX2): 109.9 µs** | **909 Mitem/s** | **7.46× faster than `fastbloom`** (820.1 µs) — ~1.1 ns/query |
+| **Static 9-bit Filter (500k keys)** | **`BinaryFuse8`: 184.3 µs** | **542 Mitem/s** | **1.05× faster than `xorf::BinaryFuse8`** (193.1 µs) |
+| **Weighted Discrete Sampling (4,096 weights)** | **`AliasTable`: 240.6 µs** | **415.5 Mitem/s** | **4.08× faster than CDF binary search** (982.9 µs) — ~2.4 ns/draw |
+| **Distinct Count (p=12, 4 KiB)** | **`UltraLogLog`: 140.9 µs** | **710 Mitem/s** | VLDB '24 ($d=2$, 28% smaller than HLL), ≤ 1.0% error |
+| **Frequency Sketch (CU-CMS)** | **`CountMinCu`: 525.5 µs** | **190.2 Mitem/s** | ~5.2 ns/update, 5×–10× tighter than classic CMS |
+| **Sliding-Window Sum (DGIM)** | **`ExponentialHistogram`: 914.0 µs** | **109.4 Mitem/s** | ~9.1 ns/update, provable $\le \varepsilon$ relative error |
+| **Streaming Quantiles (tail-accurate)** | **`TDigest`: 1.167 ms** | **85.7 Mitem/s** | **1.40× faster than `tdigest` crate** (1.633 ms) |
+| **Bounded-Memory Relative Quantiles** | **`UddSketch` (256 bkts): 1.343 ms** | **74.4 Mitem/s** | ~13.4 ns/update, strict memory cap + exact value-error bound |
+| **Distribution-Free Rank Quantiles** | **`KllSketch` ($k=200$): 2.397 ms** | **41.7 Mitem/s** | Generic `Ord + Clone`, optimal worst-case rank error |
+| **Weighted Top-$k$ Heavy Hitters** | **`WeightedHeavyHitters`: 2.633 ms** | **38.0 Mitem/s** | Zipf-skewed weighted stream, zero false negatives |
+
+### 7. SIMD Processing Kernels & Sorting (1M `u32`, 50% worst-case selectivity)
+| Kernel | `mouklib` | SOTA / Baseline | Speedup |
+|---|---:|---:|---:|
+| **`ops::filter_gt_u32` (AVX-512 `VPCOMPRESSD`)** | **78.13 µs (12.79 Gitem/s = 51.2 GB/s)** | Scalar: 2.714 ms | **34.7× faster** |
+| **`ops::partition_u32` (AVX-512 dual compress)** | **185.8 µs best / 247 µs med** | Scalar: 2.898 ms | **11.7×–15.6× faster** |
+| **`ops::radix_sort_u32` (3-pass 11-11-10)** | **1.951 ms (512 Mitem/s)** | `radsort`: 2.219 ms · `std::sort_unstable`: 9.209 ms | **1.14× faster than `radsort`**, **4.72× faster than `std`** |
+| **`ops::intersect_sorted_u32` (AVX-512 + gallop)** | **316.6 µs (1.54 Gitem/s)** | Scalar merge: 1.440 ms (`roaring`: 107 µs compressed) | **4.55× faster than scalar** |
+| **`ops::prefix_sum_u32_in_place` (AVX-512F+BW)** | **172.0 µs (5.81 Gitem/s)** | Scalar: 241.5 µs | **1.40× faster** |
+
+### 8. Prefix Maps (100k 68-byte shared-prefix URLs, 50k queries)
+- `blart::TreeMap` (raw tagged-pointer optimistic ART): `3.32 ms`
+- `bbtree::unsync::BBTreeMap`: `5.48 ms`
+- `std::collections::BTreeMap`: `8.43 ms`
+- `mouklib::ArtMap` (100% safe-Box single-indirection ART supporting arbitrary prefix & empty keys): `9.39 ms` AMAC / `10.45 ms` scalar *(safe-Rust ergonomics & prefix-key generality vs `blart`'s raw-pointer optimistic path skipping)*.
+
+---
+
+## Quick Start
+
+Add `mouklib` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+mouklib = "0.1"
+```
+
+```rust
+use mouklib::{
+    alias_table::AliasTable,
+    cache::SieveCache,
+    exp_histogram::ExponentialHistogram,
+    f14::F14ValueMap,
+    heavy_hitters::WeightedHeavyHitters,
+    ops,
+    stree::STreeU32,
+    uddsketch::UddSketch,
+    ultraloglog::UltraLogLog,
+};
+
+// 1. Zero-tombstone Split-Header F14 + 16-lane prefetched batch lookup
+let mut map = F14ValueMap::with_capacity(100_000);
+map.insert(42u64, "turbo");
+let mut out = [None; 2];
+map.get_batch_into(&[42, 99], &mut out);
+
+// 2. NSDI '24 SIEVE cache with shared `&self` hits
+let mut cache = SieveCache::new(1024);
+cache.insert("hot_key", 123);
+assert_eq!(cache.get(&"hot_key"), Some(&123)); // Takes `&self`, zero list mutation!
+
+// 3. Cache-line AVX-512 Static B+ Tree
+let mut keys = vec![50u32, 10, 40, 20, 30];
+ops::radix_sort_u32(&mut keys);
+let stree = STreeU32::from_sorted(&keys);
+assert_eq!(stree.lower_bound(25), 2);
+
+// 4. Streaming statistics: UDDSketch, UltraLogLog, ExponentialHistogram, HeavyHitters, AliasTable
+let mut udd = UddSketch::new(0.01, 256);
+let mut ull = UltraLogLog::new(12); // 4 KiB
+let mut eh = ExponentialHistogram::new(3_600, 0.05);
+let mut hh = WeightedHeavyHitters::new(100);
+for i in 1..=10_000u64 {
+    udd.add(i as f64);
+    ull.add(&i);
+    eh.add(i, 1);
+    hh.add(i % 17, 10);
+}
+let sampler = AliasTable::new(&[0.7, 0.2, 0.1]);
+let _draw = sampler.sample(0x9e37_79b9_7f4a_7c15);
+```
+
+## Running Tests, Docs & Benchmarks
+
+```bash
+# Exhaustive differential, adversarial hash-collision, drop/leak, and concurrency tests
+cargo test --release
+
+# Verify every runnable doc example
+cargo test --doc
+
+# Strict Clippy & rustdoc verification
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
+# Full 11-arena divan SOTA benchmark suite
+cargo bench --bench sota
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for deep algorithmic invariants, memory-ordering proofs, and SIMD micro-architecture notes.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

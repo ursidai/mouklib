@@ -1,0 +1,1604 @@
+//! Head-to-head `divan` benchmark suite pitting `mouklib` directly against the reigning
+//! State-of-the-Art (SOTA) crates in the Rust ecosystem:
+//!
+//! - Hash maps: `hashbrown` (SwissTable), `indexmap`, `std::HashMap`
+//! - Concurrent maps: `scc::HashIndex`, `scc::HashMap`
+//! - Ordered maps / B-trees / ART: `bbtree` (unsync + batch `get_many`), `blart`, `std::BTreeMap`
+//! - Integer sets: `roaring`, `bbtree::unsync::BBTreeSet`, `std::BTreeSet`
+//! - Eviction caches: `quick_cache`, `lru`
+//! - Probabilistic filters: `fastbloom`, `xorf`
+//! - Streaming quantiles: `tdigest`
+//! - Radix sorting & SIMD ops: `radsort`, `slice::sort_unstable`, scalar baselines
+//! - Hashers: `foldhash`, `rapidhash`, `xxhash-rust` (XXH3)
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, Hasher};
+use std::num::NonZeroUsize;
+use std::sync::LazyLock;
+
+use divan::counter::ItemsCount;
+use divan::{Bencher, black_box};
+
+use mouklib::alias_table::AliasTable;
+use mouklib::art::ArtMap;
+use mouklib::bit_trie::BitTrie64;
+use mouklib::cache::SieveCache;
+use mouklib::concurrent::ConcurrentF14U64Map;
+use mouklib::count_min::CountMinCu;
+use mouklib::elastic::ElasticHashMap;
+use mouklib::elias_fano::EliasFano;
+use mouklib::exp_histogram::ExponentialHistogram;
+use mouklib::f14::{F14ValueMap, F14VectorMap};
+use mouklib::filter::{BinaryFuse8, BlockedSimdBloom};
+use mouklib::hash::{DefaultBuildHasher, FastBuildHasher, hash_one};
+use mouklib::heavy_hitters::WeightedHeavyHitters;
+use mouklib::kll::KllSketch;
+use mouklib::ops;
+use mouklib::pgm::PgmIndex;
+use mouklib::stree::STreeU32;
+use mouklib::tdigest::TDigest;
+use mouklib::uddsketch::UddSketch;
+use mouklib::ultraloglog::UltraLogLog;
+
+fn main() {
+    let caps = mouklib::hardware_caps();
+    eprintln!(
+        "mouklib SOTA divan suite | HW: AVX-512F={} AVX2={} SSE2={} BMI2={} POPCNT={}",
+        caps.avx512f, caps.avx2, caps.sse2, caps.bmi2, caps.popcnt
+    );
+    divan::main();
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn next_u32(&mut self) -> u32 {
+        self.next_u64() as u32
+    }
+}
+
+// ============================================================================
+// 1. Hash Map DRAM-Bound Lookups (1M keys, 100k queries, 50% hit rate)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod hashmap_lookup_1m {
+    use super::*;
+
+    const N: usize = 1_000_000;
+    const Q: usize = 100_000;
+
+    struct Fixtures {
+        queries: Vec<u64>,
+        f14_val: F14ValueMap<u64, u64>,
+        f14_vec: F14VectorMap<u64, u64>,
+        elastic: ElasticHashMap<u64, u64>,
+        hb: hashbrown::HashMap<u64, u64, DefaultBuildHasher>,
+        idx: indexmap::IndexMap<u64, u64, DefaultBuildHasher>,
+        std_map: HashMap<u64, u64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(1001);
+        let keys: Vec<u64> = (0..N).map(|_| rng.next_u64()).collect();
+        let queries: Vec<u64> = (0..Q)
+            .map(|i| {
+                if i % 2 == 0 {
+                    keys[rng.next_u64() as usize % N]
+                } else {
+                    rng.next_u64()
+                }
+            })
+            .collect();
+
+        let mut f14_val = F14ValueMap::with_capacity(N);
+        let mut f14_vec = F14VectorMap::with_capacity(N);
+        let mut elastic = ElasticHashMap::with_capacity_and_load(N, 0.95);
+        let mut hb = hashbrown::HashMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        let mut idx =
+            indexmap::IndexMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        let mut std_map = HashMap::with_capacity(N);
+
+        for (i, &k) in keys.iter().enumerate() {
+            let v = i as u64;
+            f14_val.insert(k, v);
+            f14_vec.insert(k, v);
+            elastic.insert(k, v);
+            hb.insert(k, v);
+            idx.insert(k, v);
+            std_map.insert(k, v);
+        }
+        Fixtures {
+            queries,
+            f14_val,
+            f14_vec,
+            elastic,
+            hb,
+            idx,
+            std_map,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_f14_value_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.f14_val.get_batch_into(&f.queries, &mut out);
+            let mut s = 0u64;
+            for &v in &out {
+                if let Some(&x) = v {
+                    s = s.wrapping_add(x);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_f14_value_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.f14_val.get(&q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_f14_vector_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.f14_vec.get_batch_into(&f.queries, &mut out);
+            let mut s = 0u64;
+            for &v in &out {
+                if let Some(&x) = v {
+                    s = s.wrapping_add(x);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_elastic_95pct_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.elastic.get_batch_into(&f.queries, &mut out);
+            let mut s = 0u64;
+            for &v in &out {
+                if let Some(&x) = v {
+                    s = s.wrapping_add(x);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_hashbrown_swisstable(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.hb.get(&q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_indexmap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.idx.get(&q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn std_hashmap_siphash(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.std_map.get(&q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 1b. True DRAM-Bound Lookups (8M keys -> ~200 MiB, > 3x L3 Cache!)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 10)]
+mod hashmap_lookup_dram_8m {
+    use super::*;
+
+    const N: usize = 8_000_000;
+    const Q: usize = 100_000;
+
+    struct Fixtures {
+        queries: Vec<u64>,
+        f14_val: F14ValueMap<u64, u64>,
+        hb: hashbrown::HashMap<u64, u64, DefaultBuildHasher>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(18_008);
+        let keys: Vec<u64> = (0..N).map(|_| rng.next_u64()).collect();
+        let queries: Vec<u64> = (0..Q)
+            .map(|i| {
+                if i % 2 == 0 {
+                    keys[rng.next_u64() as usize % N]
+                } else {
+                    rng.next_u64()
+                }
+            })
+            .collect();
+        let mut f14_val = F14ValueMap::with_capacity(N);
+        let mut hb = hashbrown::HashMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        for (i, &k) in keys.iter().enumerate() {
+            f14_val.insert(k, i as u64);
+            hb.insert(k, i as u64);
+        }
+        Fixtures { queries, f14_val, hb }
+    });
+
+    #[divan::bench]
+    fn mouklib_f14_value_amac16(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.f14_val.get_batch_into(&f.queries, &mut out);
+            let mut s = 0u64;
+            for &v in &out {
+                if let Some(&x) = v {
+                    s = s.wrapping_add(x);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_f14_value_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.f14_val.get(&q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_hashbrown_swisstable(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.hb.get(&q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 2. Hash Map Delete/Insert Churn (Zero-Tombstone F14 vs SwissTable / IndexMap)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod hashmap_churn {
+    use super::*;
+
+    const CAP: usize = 60_000;
+    const OPS: usize = 300_000;
+
+    static STREAM: LazyLock<Vec<u64>> = LazyLock::new(|| {
+        let mut rng = Rng::new(2002);
+        (0..OPS).map(|_| rng.next_u64()).collect()
+    });
+
+    #[divan::bench]
+    fn mouklib_f14_value_zero_tombstone(bencher: Bencher) {
+        let s = &*STREAM;
+        bencher.counter(ItemsCount::new(OPS - CAP)).bench_local(|| {
+            let mut m = F14ValueMap::with_capacity(CAP);
+            for (i, &k) in s[..CAP].iter().enumerate() {
+                m.insert(k, i as u64);
+            }
+            for i in CAP..OPS {
+                m.remove(&s[i - CAP]);
+                m.insert(s[i], i as u64);
+            }
+            black_box(m.len())
+        });
+    }
+
+    #[divan::bench]
+    fn sota_hashbrown_swisstable(bencher: Bencher) {
+        let s = &*STREAM;
+        bencher.counter(ItemsCount::new(OPS - CAP)).bench_local(|| {
+            let mut m =
+                hashbrown::HashMap::with_capacity_and_hasher(CAP, DefaultBuildHasher::default());
+            for (i, &k) in s[..CAP].iter().enumerate() {
+                m.insert(k, i as u64);
+            }
+            for i in CAP..OPS {
+                m.remove(&s[i - CAP]);
+                m.insert(s[i], i as u64);
+            }
+            black_box(m.len())
+        });
+    }
+
+    #[divan::bench]
+    fn sota_indexmap_swap_remove(bencher: Bencher) {
+        let s = &*STREAM;
+        bencher.counter(ItemsCount::new(OPS - CAP)).bench_local(|| {
+            let mut m =
+                indexmap::IndexMap::with_capacity_and_hasher(CAP, DefaultBuildHasher::default());
+            for (i, &k) in s[..CAP].iter().enumerate() {
+                m.insert(k, i as u64);
+            }
+            for i in CAP..OPS {
+                m.swap_remove(&s[i - CAP]);
+                m.insert(s[i], i as u64);
+            }
+            black_box(m.len())
+        });
+    }
+}
+
+// ============================================================================
+// 3. Large-Value Dense Iteration (100k x 128-byte values)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 20)]
+mod hashmap_iter_128b {
+    use super::*;
+
+    const N: usize = 100_000;
+
+    struct Fixtures {
+        f14_vec: F14VectorMap<u64, [u64; 16]>,
+        idx: indexmap::IndexMap<u64, [u64; 16], DefaultBuildHasher>,
+        hb: hashbrown::HashMap<u64, [u64; 16], DefaultBuildHasher>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut f14_vec = F14VectorMap::with_capacity(N);
+        let mut idx =
+            indexmap::IndexMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        let mut hb = hashbrown::HashMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        for i in 0..N as u64 {
+            f14_vec.insert(i, [i; 16]);
+            idx.insert(i, [i; 16]);
+            hb.insert(i, [i; 16]);
+        }
+        Fixtures { f14_vec, idx, hb }
+    });
+
+    #[divan::bench]
+    fn mouklib_f14_vector_as_slice(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (_, v) in f.f14_vec.as_slice() {
+                s = s.wrapping_add(v[0]);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_indexmap_iter(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (_, v) in &f.idx {
+                s = s.wrapping_add(v[0]);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_hashbrown_iter(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (_, v) in &f.hb {
+                s = s.wrapping_add(v[0]);
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 4. Concurrent Hash Map Scaling (mouklib ConcurrentF14 vs scc::HashIndex & scc::HashMap)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15, threads = [1, 4, 8])]
+mod concurrent_map_reads {
+    use super::*;
+
+    const N: usize = 200_000;
+    const Q: usize = 50_000;
+
+    struct Fixtures {
+        queries: Vec<u64>,
+        f14: ConcurrentF14U64Map,
+        scc_index: scc::HashIndex<u64, u64, DefaultBuildHasher>,
+        scc_map: scc::HashMap<u64, u64, DefaultBuildHasher>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(4004);
+        let keys: Vec<u64> = (0..N).map(|_| rng.next_u64()).collect();
+        let queries: Vec<u64> = (0..Q)
+            .map(|i| {
+                if i % 2 == 0 {
+                    keys[rng.next_u64() as usize % N]
+                } else {
+                    rng.next_u64()
+                }
+            })
+            .collect();
+
+        let f14 = ConcurrentF14U64Map::with_capacity(N);
+        let scc_index =
+            scc::HashIndex::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        let scc_map = scc::HashMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        for (i, &k) in keys.iter().enumerate() {
+            f14.insert(k, i as u64);
+            let _ = scc_index.insert_sync(k, i as u64);
+            let _ = scc_map.insert_sync(k, i as u64);
+        }
+        Fixtures {
+            queries,
+            f14,
+            scc_index,
+            scc_map,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_concurrent_f14_seqlock(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(v) = f.f14.get(q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_scc_hashindex_ebr(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(v) = f.scc_index.peek_with(&q, |_, &v| v) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_scc_hashmap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(v) = f.scc_map.read_sync(&q, |_, &v| v) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 5. Ordered Search: STree, PGM-Index, EliasFano vs bbtree & std::BTreeMap
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod ordered_lookup_1m {
+    use super::*;
+
+    const N: usize = 1_000_000;
+    const Q: usize = 100_000;
+
+    struct Fixtures {
+        sorted_u32: Vec<u32>,
+        sorted_u64: Vec<u64>,
+        queries_u32: Vec<u32>,
+        queries_u64: Vec<u64>,
+        stree: STreeU32,
+        pgm: PgmIndex,
+        ef: EliasFano,
+        bb: bbtree::unsync::BBTreeMap<u32, u32>,
+        std_bt: BTreeMap<u32, u32>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(5005);
+        // Realistic monotonically increasing timestamp/ID keys (gap 1..64)
+        let mut sorted_u32 = Vec::with_capacity(N);
+        let mut sorted_u64 = Vec::with_capacity(N);
+        let mut cur = 100u32;
+        for _ in 0..N {
+            cur = cur.wrapping_add(1 + (rng.next_u32() % 63));
+            sorted_u32.push(cur);
+            sorted_u64.push(cur as u64);
+        }
+        let max_v = *sorted_u32.last().unwrap();
+        let queries_u32: Vec<u32> = (0..Q).map(|_| rng.next_u32() % max_v).collect();
+        let queries_u64: Vec<u64> = queries_u32.iter().map(|&x| x as u64).collect();
+
+        let stree = STreeU32::from_sorted(&sorted_u32);
+        let pgm = PgmIndex::build(&sorted_u64, 32);
+        let ef = EliasFano::from_sorted(&sorted_u64);
+        let mut bb = bbtree::unsync::BBTreeMap::new();
+        let mut std_bt = BTreeMap::new();
+        for (i, &k) in sorted_u32.iter().enumerate() {
+            bb.insert(k, i as u32);
+            std_bt.insert(k, i as u32);
+        }
+
+        eprintln!(
+            "  [ordered_lookup_1m] PGM index = {} B ({} segs) | EliasFano = {:.2} MiB ({:.2} bpe)",
+            pgm.index_bytes(),
+            pgm.total_segments(),
+            ef.memory_bytes() as f64 / 1_048_576.0,
+            ef.bits_per_element()
+        );
+
+        Fixtures {
+            sorted_u32,
+            sorted_u64,
+            queries_u32,
+            queries_u64,
+            stree,
+            pgm,
+            ef,
+            bb,
+            std_bt,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_stree_avx512_batch(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![0usize; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.stree.lower_bound_batch_into(&f.queries_u32, &mut out);
+            black_box(out.iter().fold(0usize, |a, &b| a.wrapping_add(b)))
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_stree_avx512_single(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0usize;
+            for &q in &f.queries_u32 {
+                s = s.wrapping_add(f.stree.lower_bound(q));
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_pgm_index_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![0usize; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.pgm
+                .lower_bound_batch_into(&f.sorted_u64, &f.queries_u64, &mut out);
+            black_box(out.iter().fold(0usize, |a, &b| a.wrapping_add(b)))
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_pgm_index_single(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0usize;
+            for &q in &f.queries_u64 {
+                s = s.wrapping_add(f.pgm.lower_bound(&f.sorted_u64, q));
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_elias_fano_next_geq(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries_u64 {
+                if let Some((_, v)) = f.ef.next_geq(q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_bbtree_batch16(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for chunk in f.queries_u32.as_chunks::<16>().0 {
+                let refs: [&u32; 16] = core::array::from_fn(|i| &chunk[i]);
+                for &x in f.bb.get_many(refs).into_iter().flatten() {
+                    s = s.wrapping_add(x as u64);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_bbtree_single(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries_u32 {
+                if let Some(&v) = f.bb.get(&q) {
+                    s = s.wrapping_add(v as u64);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn std_btreemap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries_u32 {
+                if let Some(&v) = f.std_bt.get(&q) {
+                    s = s.wrapping_add(v as u64);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn std_slice_binary_search(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0usize;
+            for &q in &f.queries_u32 {
+                s = s.wrapping_add(f.sorted_u32.partition_point(|&x| x < q));
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 6. Ordered Integer Sets: BitTrie64 vs bbtree::BBTreeSet, Roaring, std::BTreeSet
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod int_set_successor {
+    use super::*;
+
+    const U: u32 = 1_048_576;
+    const N: usize = 200_000;
+    const Q: usize = 100_000;
+
+    struct Fixtures {
+        queries: Vec<u32>,
+        trie: BitTrie64,
+        bb_set: bbtree::unsync::BBTreeSet<u32>,
+        std_set: BTreeSet<u32>,
+        roaring: roaring::RoaringBitmap,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(6006);
+        let mut trie = BitTrie64::with_universe(U);
+        let mut bb_set = bbtree::unsync::BBTreeSet::new();
+        let mut std_set = BTreeSet::new();
+        let mut roaring = roaring::RoaringBitmap::new();
+        for _ in 0..N {
+            let k = rng.next_u32() % U;
+            trie.insert(k);
+            bb_set.insert(k);
+            std_set.insert(k);
+            roaring.insert(k);
+        }
+        let queries: Vec<u32> = (0..Q).map(|_| rng.next_u32() % U).collect();
+        Fixtures {
+            queries,
+            trie,
+            bb_set,
+            std_set,
+            roaring,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_bittrie64_successor(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(v) = f.trie.successor(q) {
+                    s = s.wrapping_add(v as u64);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_bbtree_set_successor(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.bb_set.range(q..).next() {
+                    s = s.wrapping_add(v as u64);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn std_btreeset_successor(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for &q in &f.queries {
+                if let Some(&v) = f.std_set.range(q..).next() {
+                    s = s.wrapping_add(v as u64);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_bittrie64_contains(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut c = 0usize;
+            for &q in &f.queries {
+                c += f.trie.contains(q) as usize;
+            }
+            black_box(c)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_roaring_contains(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut c = 0usize;
+            for &q in &f.queries {
+                c += f.roaring.contains(q) as usize;
+            }
+            black_box(c)
+        });
+    }
+}
+
+// ============================================================================
+// 7. String / Prefix Ordered Map: ArtMap vs blart (SOTA ART), bbtree, std::BTreeMap
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod prefix_map_urls {
+    use super::*;
+
+    const N: usize = 100_000;
+    const Q: usize = 50_000;
+
+    struct Fixtures {
+        queries: Vec<Vec<u8>>,
+        blart_queries: Vec<Box<[u8]>>,
+        art: ArtMap<u64>,
+        blart_map: blart::TreeMap<Box<[u8]>, u64>,
+        bb: bbtree::unsync::BBTreeMap<Vec<u8>, u64>,
+        std_bt: BTreeMap<Vec<u8>, u64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(7007);
+        let keys: Vec<Vec<u8>> = (0..N)
+            .map(|i| {
+                format!(
+                    "https://api.service.internal/v2/tenants/{:03}/resources/{:08x}/meta",
+                    i % 64,
+                    rng.next_u32()
+                )
+                .into_bytes()
+            })
+            .collect();
+        let queries: Vec<Vec<u8>> = (0..Q)
+            .map(|_| keys[rng.next_u64() as usize % N].clone())
+            .collect();
+        let blart_queries: Vec<Box<[u8]>> = queries.iter().map(|q| q.clone().into_boxed_slice()).collect();
+
+        let mut art = ArtMap::new();
+        let mut blart_map = blart::TreeMap::new();
+        let mut bb = bbtree::unsync::BBTreeMap::new();
+        let mut std_bt = BTreeMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            art.insert(k, i as u64);
+            let _ = blart_map.try_insert(k.clone().into_boxed_slice(), i as u64);
+            bb.insert(k.clone(), i as u64);
+            std_bt.insert(k.clone(), i as u64);
+        }
+        Fixtures {
+            queries,
+            blart_queries,
+            art,
+            blart_map,
+            bb,
+            std_bt,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_art_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.art.get_batch_into(&f.queries, &mut out);
+            let mut s = 0u64;
+            for &v in &out {
+                if let Some(&x) = v {
+                    s = s.wrapping_add(x);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_art_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for q in &f.queries {
+                if let Some(&v) = f.art.get(q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_blart_art(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for q in &f.blart_queries {
+                if let Some(&v) = f.blart_map.get(q.as_ref()) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_bbtree_urls(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for q in &f.queries {
+                if let Some(&v) = f.bb.get(q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn std_btreemap_urls(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut s = 0u64;
+            for q in &f.queries {
+                if let Some(&v) = f.std_bt.get(q) {
+                    s = s.wrapping_add(v);
+                }
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 8. Eviction Cache: SieveCache vs quick_cache (SOTA) vs lru
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod cache_eviction {
+    use super::*;
+
+    const CAP: usize = 16_384;
+    const OPS: usize = 200_000;
+
+    static TRACE: LazyLock<Vec<u64>> = LazyLock::new(|| {
+        let mut rng = Rng::new(8008);
+        (0..OPS)
+            .map(|_| {
+                if rng.next_u32() % 10 < 8 {
+                    rng.next_u64() % 8_192
+                } else {
+                    8_192 + (rng.next_u64() % 100_000)
+                }
+            })
+            .collect()
+    });
+
+    #[divan::bench]
+    fn mouklib_sieve_cache(bencher: Bencher) {
+        let t = &*TRACE;
+        bencher.counter(ItemsCount::new(OPS)).bench_local(|| {
+            let mut c = SieveCache::new(CAP);
+            let mut hits = 0usize;
+            for &k in t {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k * 2);
+                }
+            }
+            black_box(hits)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_quick_cache_unsync(bencher: Bencher) {
+        let t = &*TRACE;
+        bencher.counter(ItemsCount::new(OPS)).bench_local(|| {
+            let mut c = quick_cache::unsync::Cache::new(CAP);
+            let mut hits = 0usize;
+            for &k in t {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k * 2);
+                }
+            }
+            black_box(hits)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_lru_cache(bencher: Bencher) {
+        let t = &*TRACE;
+        bencher.counter(ItemsCount::new(OPS)).bench_local(|| {
+            let mut c = lru::LruCache::new(NonZeroUsize::new(CAP).unwrap());
+            let mut hits = 0usize;
+            for &k in t {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.put(k, k * 2);
+                }
+            }
+            black_box(hits)
+        });
+    }
+}
+
+// ============================================================================
+// 9. Probabilistic Filters & Streaming Sketches (vs fastbloom, xorf, tdigest)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod filters_and_sketches {
+    use super::*;
+    use xorf::Filter as XorfFilter;
+
+    const N: usize = 500_000;
+    const Q: usize = 100_000;
+
+    struct Fixtures {
+        hashes: Vec<u64>,
+        queries: Vec<u64>,
+        bloom: BlockedSimdBloom,
+        fast_bloom: fastbloom::BloomFilter,
+        fuse8: BinaryFuse8,
+        xorf_fuse8: xorf::BinaryFuse8,
+        floats: Vec<f64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(9009);
+        let hb = FastBuildHasher::new();
+        let mut hashes: Vec<u64> = (0..N).map(|i| hash_one(&hb, &(i as u64))).collect();
+        let queries: Vec<u64> = (0..Q).map(|_| rng.next_u64()).collect();
+
+        let mut bloom = BlockedSimdBloom::with_fpr(N, 0.004);
+        let mut fast_bloom = fastbloom::BloomFilter::with_false_pos(0.004).expected_items(N);
+        for &h in &hashes {
+            bloom.insert_hash(h);
+            fast_bloom.insert_hash(h);
+        }
+        let fuse8 = BinaryFuse8::from_hashes(&mut hashes);
+        let xorf_fuse8 = xorf::BinaryFuse8::try_from(&hashes).unwrap();
+
+        let floats: Vec<f64> = (0..100_000)
+            .map(|_| {
+                let u = (rng.next_u64() as f64) / (u64::MAX as f64);
+                -((1.0 - u).max(1e-12)).ln() * 100.0
+            })
+            .collect();
+
+        Fixtures {
+            hashes,
+            queries,
+            bloom,
+            fast_bloom,
+            fuse8,
+            xorf_fuse8,
+            floats,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_blocked_simd_bloom_avx2(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut c = 0usize;
+            for &q in &f.queries {
+                c += f.bloom.contains_hash(q) as usize;
+            }
+            black_box(c)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_blocked_simd_bloom_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![false; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.bloom.contains_hashes_batch_into(&f.queries, &mut out);
+            black_box(out.iter().filter(|&&b| b).count())
+        });
+    }
+
+    #[divan::bench]
+    fn sota_fastbloom(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut c = 0usize;
+            for &q in &f.queries {
+                c += f.fast_bloom.contains_hash(q) as usize;
+            }
+            black_box(c)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_binary_fuse8_amac(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![false; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            f.fuse8.contains_hashes_batch_into(&f.queries, &mut out);
+            black_box(out.iter().filter(|&&b| b).count())
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_binary_fuse8_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut c = 0usize;
+            for &q in &f.queries {
+                c += f.fuse8.contains_hash(q) as usize;
+            }
+            black_box(c)
+        });
+    }
+
+    #[divan::bench]
+    fn sota_xorf_binary_fuse8(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut c = 0usize;
+            for &q in &f.queries {
+                c += f.xorf_fuse8.contains(&q) as usize;
+            }
+            black_box(c)
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_tdigest_ingest_100k(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.floats.len())).bench_local(|| {
+            let mut td = TDigest::new(100.0);
+            td.add_batch(&f.floats);
+            black_box(td.quantile(0.99))
+        });
+    }
+
+    #[divan::bench]
+    fn sota_tdigest_crate_ingest_100k(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.floats.len())).bench_local(|| {
+            let td = tdigest::TDigest::new_with_size(100);
+            let td = td.merge_unsorted(f.floats.clone());
+            black_box(td.estimate_quantile(0.99))
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_ultraloglog_100k(bencher: Bencher) {
+        let f = &*FIX;
+        let sample = &f.hashes[..100_000];
+        bencher.counter(ItemsCount::new(sample.len())).bench_local(|| {
+            let mut ull = UltraLogLog::new(12);
+            for &h in sample {
+                ull.add_hash(h);
+            }
+            black_box(ull.estimate())
+        });
+    }
+}
+
+// ============================================================================
+// 10. SIMD Processing Kernels & Sorting (vs radsort, roaring, std, hashers)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod simd_ops_and_sort {
+    use super::*;
+
+    const N: usize = 1_000_000;
+
+    struct Fixtures {
+        data_u32: Vec<u32>,
+        sorted_a: Vec<u32>,
+        sorted_b: Vec<u32>,
+        roaring_a: roaring::RoaringBitmap,
+        roaring_b: roaring::RoaringBitmap,
+        bytes_64: Vec<[u8; 64]>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(10_010);
+        let data_u32: Vec<u32> = (0..N).map(|_| rng.next_u32()).collect();
+
+        let mut sorted_a: Vec<u32> = (0..250_000).map(|_| rng.next_u32() % 5_000_000).collect();
+        let mut sorted_b: Vec<u32> = (0..250_000).map(|_| rng.next_u32() % 5_000_000).collect();
+        ops::radix_sort_u32(&mut sorted_a);
+        sorted_a.dedup();
+        ops::radix_sort_u32(&mut sorted_b);
+        sorted_b.dedup();
+        let roaring_a: roaring::RoaringBitmap = sorted_a.iter().copied().collect();
+        let roaring_b: roaring::RoaringBitmap = sorted_b.iter().copied().collect();
+
+        let bytes_64: Vec<[u8; 64]> = (0..50_000)
+            .map(|i| {
+                let mut b = [0u8; 64];
+                b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                b
+            })
+            .collect();
+
+        Fixtures {
+            data_u32,
+            sorted_a,
+            sorted_b,
+            roaring_a,
+            roaring_b,
+            bytes_64,
+        }
+    });
+
+    #[divan::bench]
+    fn sort_mouklib_radix_u32(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            ops::radix_sort_u32(&mut buf);
+            black_box(buf[0])
+        });
+    }
+
+    #[divan::bench]
+    fn sort_sota_radsort_u32(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            radsort::sort(&mut buf);
+            black_box(buf[0])
+        });
+    }
+
+    #[divan::bench]
+    fn sort_std_unstable_u32(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            buf.sort_unstable();
+            black_box(buf[0])
+        });
+    }
+
+    #[divan::bench]
+    fn filter_50pct_mouklib_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![0u32; N];
+        let thresh = u32::MAX / 2;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            black_box(ops::filter_gt_u32(&f.data_u32, thresh, &mut out))
+        });
+    }
+
+    #[divan::bench]
+    fn filter_50pct_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = vec![0u32; N];
+        let thresh = u32::MAX / 2;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut k = 0;
+            for &x in &f.data_u32 {
+                if x > thresh {
+                    out[k] = x;
+                    k += 1;
+                }
+            }
+            black_box(k)
+        });
+    }
+
+    #[divan::bench]
+    fn partition_50pct_mouklib_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        let thresh = u32::MAX / 2;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            black_box(ops::partition_u32(&mut buf, thresh))
+        });
+    }
+
+    #[divan::bench]
+    fn partition_50pct_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        let thresh = u32::MAX / 2;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            let mut i = 0;
+            let mut j = buf.len();
+            while i < j {
+                if buf[i] < thresh {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    buf.swap(i, j);
+                }
+            }
+            black_box(i)
+        });
+    }
+
+    #[divan::bench]
+    fn intersect_mouklib_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = Vec::with_capacity(f.sorted_a.len());
+        bencher
+            .counter(ItemsCount::new(f.sorted_a.len() + f.sorted_b.len()))
+            .bench_local(|| {
+                out.clear();
+                black_box(ops::intersect_sorted_u32(&f.sorted_a, &f.sorted_b, &mut out))
+            });
+    }
+
+    #[divan::bench]
+    fn intersect_scalar_merge(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = Vec::with_capacity(f.sorted_a.len());
+        bencher
+            .counter(ItemsCount::new(f.sorted_a.len() + f.sorted_b.len()))
+            .bench_local(|| {
+                out.clear();
+                let (mut i, mut j) = (0, 0);
+                while i < f.sorted_a.len() && j < f.sorted_b.len() {
+                    let a = f.sorted_a[i];
+                    let b = f.sorted_b[j];
+                    if a == b {
+                        out.push(a);
+                        i += 1;
+                        j += 1;
+                    } else if a < b {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                black_box(out.len())
+            });
+    }
+
+    #[divan::bench]
+    fn intersect_sota_roaring(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.sorted_a.len() + f.sorted_b.len()))
+            .bench_local(|| {
+                let c = (&f.roaring_a & &f.roaring_b).len();
+                black_box(c)
+            });
+    }
+
+    #[divan::bench]
+    fn prefix_sum_mouklib_avx2(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            ops::prefix_sum_u32_in_place(&mut buf);
+            black_box(buf[N - 1])
+        });
+    }
+
+    #[divan::bench]
+    fn prefix_sum_scalar(bencher: Bencher) {
+        let f = &*FIX;
+        let mut buf = f.data_u32.clone();
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            buf.copy_from_slice(&f.data_u32);
+            let mut acc = 0u32;
+            for x in &mut buf {
+                acc = acc.wrapping_add(*x);
+                *x = acc;
+            }
+            black_box(buf[N - 1])
+        });
+    }
+
+    #[divan::bench]
+    fn hasher_64b_mouklib_fast(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = FastBuildHasher::new();
+        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.bytes_64 {
+                let mut h = bh.build_hasher();
+                h.write(b);
+                s ^= h.finish();
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn hasher_64b_foldhash(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = DefaultBuildHasher::default();
+        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.bytes_64 {
+                let mut h = bh.build_hasher();
+                h.write(b);
+                s ^= h.finish();
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn hasher_64b_rapidhash(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.bytes_64 {
+                s ^= rapidhash::v3::rapidhash_v3(b);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn hasher_64b_xxh3(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.bytes_64 {
+                s ^= xxhash_rust::xxh3::xxh3_64(b);
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 11. Streaming Statistical Sketches & Weighted Sampling
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod streaming_stats {
+    use super::*;
+
+    const N: usize = 100_000;
+
+    struct Fixtures {
+        floats: Vec<f64>,
+        u64s: Vec<u64>,
+        zipf_keys: Vec<u32>,
+        rands: Vec<u64>,
+        alias: AliasTable,
+        cdf: Vec<f64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(11_011);
+        let floats: Vec<f64> = (0..N)
+            .map(|_| {
+                let u = (rng.next_u64() as f64) / (u64::MAX as f64);
+                -((1.0 - u).max(1e-12)).ln() * 100.0
+            })
+            .collect();
+        let u64s: Vec<u64> = (0..N).map(|_| rng.next_u64()).collect();
+        let weights: Vec<f64> = (1..=4_096).map(|i| 1.0 / (i as f64)).collect();
+        let alias = AliasTable::from_weights(&weights);
+        let total: f64 = weights.iter().sum();
+        let mut cdf = Vec::with_capacity(weights.len());
+        let mut acc = 0.0;
+        for w in &weights {
+            acc += w / total;
+            cdf.push(acc);
+        }
+        let rands: Vec<u64> = (0..N).map(|_| rng.next_u64()).collect();
+        let zipf_keys: Vec<u32> = rands.iter().map(|&r| alias.sample_u64(r) as u32).collect();
+
+        Fixtures {
+            floats,
+            u64s,
+            zipf_keys,
+            rands,
+            alias,
+            cdf,
+        }
+    });
+
+    #[divan::bench]
+    fn mouklib_uddsketch_100k(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut udd = UddSketch::new(0.01, 256);
+            udd.add_batch(&f.floats);
+            black_box(udd.quantile(0.99))
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_kll_sketch_100k(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut kll = KllSketch::new(200);
+            for &x in &f.u64s {
+                kll.add(x);
+            }
+            black_box(kll.quantile(0.99).copied())
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_exp_histogram_100k(bencher: Bencher) {
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut eh = ExponentialHistogram::new(10_000, 0.01);
+            for t in 0..N as u64 {
+                eh.add(t);
+            }
+            black_box(eh.query(N as u64 - 1))
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_weighted_heavy_hitters_100k(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut hh = WeightedHeavyHitters::new(64);
+            for &k in &f.zipf_keys {
+                hh.add(k, 1 + (k as u64 & 7));
+            }
+            black_box(hh.top_k(5))
+        });
+    }
+
+    #[divan::bench]
+    fn mouklib_count_min_cu_100k(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut cms = CountMinCu::new(4, 2048);
+            for &k in &f.zipf_keys {
+                cms.add(&k, 1);
+            }
+            black_box(cms.estimate(&0u32))
+        });
+    }
+
+    #[divan::bench]
+    fn sampling_mouklib_alias_table_4096(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0usize;
+            for &r in &f.rands {
+                s = s.wrapping_add(f.alias.sample_u64(r));
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn sampling_baseline_cdf_binary_search_4096(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0usize;
+            for &r in &f.rands {
+                let u = (r as f64) * (1.0 / (u64::MAX as f64));
+                let idx = f.cdf.partition_point(|&p| p < u);
+                s = s.wrapping_add(idx);
+            }
+            black_box(s)
+        });
+    }
+}

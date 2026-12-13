@@ -1,0 +1,46 @@
+[package]
+name = "mouklib"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+readme = "README.md"
+description = "Algorithmically optimal native Rust data structures, streaming statistical sketches, and AVX-512/AVX2 processing kernels (F14, AMAC, SIEVE, STree, PGM-Index, BitTrie64, EliasFano, UltraLogLog, UDDSketch, KLL, T-Digest)."
+repository = "https://github.com/ursidai/mouklib"
+documentation = "https://docs.rs/mouklib"
+keywords = ["data-structures", "simd", "algorithms", "sketches", "f14"]
+categories = ["algorithms", "data-structures", "science"]
+
+[dependencies]
+foldhash = "0.2.0"
+
+[dev-dependencies]
+divan = "0.1.21"
+hashbrown = "0.17.2"
+indexmap = "2.15.0"
+scc = "3.9.5"
+bbtree = "0.2.2"
+blart = "0.7.0"
+quick_cache = "0.8.0"
+lru = "0.19.2"
+roaring = "0.12.0"
+fastbloom = "0.17.0"
+xorf = "0.13.0"
+radsort = "0.1.1"
+tdigest = "1.1.0"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+rapidhash = "4.5.1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[[bench]]
+name = "sota"
+harness = false
