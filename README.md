@@ -2,7 +2,7 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **26 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **27 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
 - **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance, a crate-root decision matrix, and runnable doctests (`36/36` passing), `28/28` differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
@@ -56,6 +56,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 |---|---|---|
 | `mouklib::filter` | `BlockedSimdBloom`, `BinaryFuse8`, `BinaryFuse16` | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**, ~1.1 ns/query) + Graf & Lemire ~9-bit/key static 3-XOR filter (**beats `xorf`**) |
 | `mouklib::ops` | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51.2 GB/s**), 3-pass 11-11-10 radix sort (**1.14× faster than `radsort`**, **4.72× faster than `std`**), AVX-512F+BW prefix scan |
+| `mouklib::merge` | `LoserTree`, `PrefixLoserTree`, `merge_slices` | **Branchless `cmov` Tree of Losers**: 1 comparison/level + parallel L1 loads (`0.007` branch misses/elem; **3.8× faster than `BinaryHeap`** on `u64`, **3.5× faster** on `u128`, **2.8× faster** on 56-byte shared-prefix keys) |
 | `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` (`<= 128 B`) + runtime VAES/AES-NI (`> 128 B`) — **75 GB/s** without `RUSTFLAGS` |
 | `mouklib::prefetch` | `LeapPrefetcher`, `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | **ATC '20 Leap** $O(1)$-space Boyer-Moore majority-vote strided WAN/NVMe prefetcher (~7.7 ns/access) + software prefetching & 64-byte alignment |
 
@@ -160,6 +161,18 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **Noisy Strided WAN/NVMe Prefetcher (100k ops)** | **`LeapPrefetcher` (ATC '20): 773.1 µs** | **129.3 M/s** | ~7.7 ns/access, $O(1)$ space Boyer-Moore majority stride detection |
 | **BLAKE3-256 (1 KiB node × 1,000)** | **`blake3_hash_portable`: 751.9 µs** | **1.36 GB/s** | **1.35× faster than official `blake3` crate** (`1.013 ms`, 1.01 GB/s) on single-chunk nodes! |
 | **BLAKE3-256 (16 KiB extent × 200)** | **`--features blake3`: 278.5 µs** | **11.76 GB/s** | **8.9× faster** than portable (`2.483 ms`, 1.32 GB/s) on multi-chunk extents; bit-identical roots |
+
+### 11. Branchless $k$-Way Merge (`k = 32` sorted runs, `divan` + `perf stat`)
+| Workload (`k = 32`) | Implementation | Median | Throughput | Cycles/elem | Branch Miss/elem | Result |
+|---|---|---:|---:|---:|---:|---|
+| **`u64` (320k)** | **`mouklib::merge::LoserTree`** | **1.728 ms** | **185.1 Mitem/s** | **30.4** | **0.007** | **3.81× faster than `BinaryHeap`, 3.14× faster than branching tree, 1.66× faster than `sort_unstable`** |
+| **`u64` (320k)** | `concat + slice::sort_unstable` | 2.871 ms | 111.4 Mitem/s | 50.9 | 0.419 | Baseline sort |
+| **`u64` (320k)** | Naive branching loser tree | 5.428 ms | 58.94 Mitem/s | 95.1 | 2.513 | Unpredictable 50/50 branches (`log2(32)/2 = 2.5`) |
+| **`u64` (320k)** | `std::collections::BinaryHeap` | 6.575 ms | 48.66 Mitem/s | 115.2 | 1.141 | 2 comparisons/level + dependent child loads |
+| **`u128` (320k)** | **`mouklib::merge::LoserTree`** | **2.202 ms** | **145.3 Mitem/s** | **39.4** | **0.007** | **3.47× faster than `BinaryHeap`** (IPC 4.18) |
+| **`u128` (320k)** | `std::collections::BinaryHeap` | 7.643 ms | 41.86 Mitem/s | 133.7 | 1.148 | Baseline min-heap |
+| **56B S3 keys (80k)** | **`mouklib::merge::PrefixLoserTree`** | **1.619 ms** | **49.39 Mitem/s** | **139.7** | **0.111** | **2.83× faster than `BinaryHeap`** (16B prefix nodes, stationary payloads) |
+| **56B S3 keys (80k)** | `std::collections::BinaryHeap` | 4.575 ms | 17.48 Mitem/s | 332.1 | 1.242 | Full slice `memcmp` + payload swaps |
 
 ---
 

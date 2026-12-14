@@ -7,7 +7,7 @@
 //! Automatic runtime **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (26 High-Performance Modules)
+//! ## Complete Module Guide (27 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -48,6 +48,7 @@
 //! | [`cdc`] | [`cdc::VramCdc`], [`cdc::FastCdc`] | **USENIX FAST '25 VectorCDC** (AVX-512BW / AVX2 hashless RAM CDC @ 20–60+ GB/s) + **ATC '16 FastCDC** normalized Gear chunking |
 //! | [`filter`] | [`filter::BlockedSimdBloom`], [`filter::BinaryFuse8`], [`filter::BinaryFuse16`] | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**) + ~9-bit/key Binary Fuse (beats `xorf`) |
 //! | [`ops`] | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51 GB/s**), 3-pass 11-11-10 radix sort (**beats `radsort`**), AVX-512 prefix scan |
+//! | [`merge`] | [`merge::LoserTree`], [`merge::PrefixLoserTree`], [`merge::merge_slices`] | **Branchless `cmov` Tree of Losers**: 1 comparison/level + parallel L1 loads + 16-byte prefix nodes for LSM $k$-way merges |
 //! | [`hash`] | [`hash::DefaultBuildHasher`], [`hash::FastHasher`], [`hash::mix64`] | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` + runtime VAES/AES-NI (**75 GB/s**, beats `foldhash`, `rapidhash`, & `xxh3`) |
 //! | [`prefetch`] | [`prefetch::LeapPrefetcher`], [`prefetch::prefetch_read_l1`], [`prefetch::CacheAligned`] | **ATC '20 Leap** Boyer-Moore $O(1)$ strided WAN/NVMe prefetcher + software prefetching & 64-byte alignment |
 //!
@@ -134,6 +135,7 @@ pub mod filter;
 pub mod hash;
 pub mod heavy_hitters;
 pub mod kll;
+pub mod merge;
 pub mod ops;
 pub mod pgm;
 pub mod prefetch;

@@ -2607,3 +2607,171 @@ fn v030_weighted_caches_sync_aba_and_eviction_callbacks() {
         "WeightedS3FifoCache drop leak!"
     );
 }
+
+#[test]
+fn v031_loser_tree_and_prefix_loser_tree_differential_and_drop_safety() {
+    use mouklib::merge::{
+        LoserTree, PrefixLoserTree, common_prefix_len, merge_slices, merge_slices_dedup_into,
+    };
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let mut rng = Rng::new(0x7163_BEE7_0310);
+
+    // 1. Differential test LoserTree<u64> against BinaryHeap oracle across odd, prime,
+    //    and power-of-two run counts including heavy duplicates and sparse empty runs.
+    for k in [
+        0usize, 1, 2, 3, 4, 5, 7, 8, 13, 16, 24, 31, 32, 33, 64, 129, 260,
+    ] {
+        let mut runs: Vec<Vec<u64>> = Vec::with_capacity(k);
+        for r in 0..k {
+            let len = if r % 5 == 0 { 0 } else { rng.next_usize(35) };
+            let mut v: Vec<u64> = (0..len).map(|_| rng.next_u64() % 40).collect();
+            v.sort_unstable();
+            runs.push(v);
+        }
+
+        // BinaryHeap oracle preserving (key, run_idx) stability.
+        let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+        let mut hpos = vec![0usize; k];
+        for (r, run) in runs.iter().enumerate() {
+            if let Some(&first) = run.first() {
+                heap.push(Reverse((first, r)));
+                hpos[r] = 1;
+            }
+        }
+        let mut oracle = Vec::new();
+        while let Some(Reverse((key, r))) = heap.pop() {
+            oracle.push((r, key));
+            if hpos[r] < runs[r].len() {
+                heap.push(Reverse((runs[r][hpos[r]], r)));
+                hpos[r] += 1;
+            }
+        }
+
+        // LoserTree streaming pop_and_refill
+        let mut lpos = vec![0usize; k];
+        let init = (0..k).map(|r| {
+            if let Some(&first) = runs[r].first() {
+                lpos[r] = 1;
+                Some(first)
+            } else {
+                None
+            }
+        });
+        let mut tree = LoserTree::from_initial(init);
+        let mut actual = Vec::new();
+        while let Some(item) = tree.pop_and_refill(|r| {
+            if lpos[r] < runs[r].len() {
+                let v = runs[r][lpos[r]];
+                lpos[r] += 1;
+                Some(v)
+            } else {
+                None
+            }
+        }) {
+            actual.push(item);
+        }
+        assert_eq!(actual, oracle, "LoserTree stability mismatch for k={k}");
+
+        // merge_slices and merge_slices_dedup_into
+        let slices: Vec<&[u64]> = runs.iter().map(|v| v.as_slice()).collect();
+        let oracle_keys: Vec<u64> = oracle.iter().map(|&(_, key)| key).collect();
+        assert_eq!(merge_slices(&slices), oracle_keys);
+
+        let mut dedup_oracle = oracle_keys;
+        dedup_oracle.dedup();
+        let mut dedup_actual = Vec::new();
+        merge_slices_dedup_into(&slices, &mut dedup_actual);
+        assert_eq!(dedup_actual, dedup_oracle);
+    }
+
+    // 2. Differential + DropToken leak test for PrefixLoserTree across shared-prefix,
+    //    NUL-heavy, early-drop, and fallible-refill paths.
+    let live_tokens = Arc::new(AtomicUsize::new(0));
+    {
+        let prefix = b"tenant-9/bucket-a/shard-00/";
+        let lo = b"tenant-9/bucket-a/shard-00/\x00";
+        let hi = b"tenant-9/bucket-a/shard-00/\xff";
+        let off = common_prefix_len(lo, hi);
+        assert_eq!(off, prefix.len());
+
+        for &use_offset in &[0usize, off] {
+            for k in [0usize, 1, 2, 3, 6, 16, 25, 32, 48] {
+                let mut runs: Vec<Vec<(Vec<u8>, u64)>> = Vec::with_capacity(k);
+                for r in 0..k {
+                    let len = if r % 4 == 0 { 0 } else { rng.next_usize(25) };
+                    let mut v = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let mut key = prefix.to_vec();
+                        let mode = rng.next_u32() % 4;
+                        if mode == 0 {
+                            // Force identical 8-byte prefixes with distinct tails and NUL bytes.
+                            key.extend_from_slice(b"samepref");
+                            let tail_len = rng.next_usize(4);
+                            for _ in 0..tail_len {
+                                key.push((rng.next_u32() % 3) as u8);
+                            }
+                        } else if mode == 1 {
+                            // Short tail (< 8 bytes) with NULs.
+                            let tail_len = rng.next_usize(8);
+                            for _ in 0..tail_len {
+                                key.push((rng.next_u32() % 4) as u8);
+                            }
+                        } else {
+                            let id = rng.next_u64() % 128;
+                            key.extend_from_slice(format!("{id:08x}-suffix").as_bytes());
+                        }
+                        v.push((key, rng.next_u64()));
+                    }
+                    v.sort_by(|a, b| a.0.cmp(&b.0));
+                    runs.push(v);
+                }
+
+                // Oracle
+                let mut expected = Vec::new();
+                for (r, run) in runs.iter().enumerate() {
+                    for (k, val) in run {
+                        expected.push((k.clone(), r, *val));
+                    }
+                }
+                expected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+                let mut iters: Vec<_> = runs
+                    .into_iter()
+                    .map(|run| {
+                        run.into_iter()
+                            .map(|(key, val)| (key, (val, DropToken::new(val, &live_tokens))))
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                    })
+                    .collect();
+                let init: Vec<_> = iters.iter_mut().map(|it| it.next()).collect();
+                let mut tree = PrefixLoserTree::with_prefix_offset(init, use_offset);
+
+                let mut actual = Vec::new();
+                while let Some((run, key, (val, _tok))) = tree.pop_and_refill(|r| iters[r].next()) {
+                    actual.push((key, run, val));
+                }
+                assert_eq!(
+                    actual, expected,
+                    "PrefixLoserTree mismatch (k={k}, off={use_offset})"
+                );
+            }
+        }
+
+        // Drop a partially consumed tree early to prove zero DropToken leaks.
+        let mut early = PrefixLoserTree::from_initial([
+            Some((b"alpha".to_vec(), DropToken::new(1, &live_tokens))),
+            Some((b"beta".to_vec(), DropToken::new(2, &live_tokens))),
+            Some((b"gamma".to_vec(), DropToken::new(3, &live_tokens))),
+        ]);
+        let _ = early.pop_and_replace(Some((b"delta".to_vec(), DropToken::new(4, &live_tokens))));
+        drop(early);
+    }
+    assert_eq!(
+        live_tokens.load(Ordering::Relaxed),
+        0,
+        "PrefixLoserTree DropToken leak!"
+    );
+}

@@ -33,6 +33,7 @@ use mouklib::filter::{BinaryFuse8, BlockedSimdBloom};
 use mouklib::hash::{DefaultBuildHasher, FastBuildHasher, hash_one};
 use mouklib::heavy_hitters::WeightedHeavyHitters;
 use mouklib::kll::KllSketch;
+use mouklib::merge::{PrefixLoserTree, common_prefix_len, merge_slices_into};
 use mouklib::ops;
 use mouklib::pgm::PgmIndex;
 use mouklib::stree::STreeU32;
@@ -268,7 +269,11 @@ mod hashmap_lookup_dram_8m {
             f14_val.insert(k, i as u64);
             hb.insert(k, i as u64);
         }
-        Fixtures { queries, f14_val, hb }
+        Fixtures {
+            queries,
+            f14_val,
+            hb,
+        }
     });
 
     #[divan::bench]
@@ -481,8 +486,7 @@ mod concurrent_map_reads {
             .collect();
 
         let f14 = ConcurrentF14U64Map::with_capacity(N);
-        let scc_index =
-            scc::HashIndex::with_capacity_and_hasher(N, DefaultBuildHasher::default());
+        let scc_index = scc::HashIndex::with_capacity_and_hasher(N, DefaultBuildHasher::default());
         let scc_map = scc::HashMap::with_capacity_and_hasher(N, DefaultBuildHasher::default());
         for (i, &k) in keys.iter().enumerate() {
             f14.insert(k, i as u64);
@@ -869,7 +873,10 @@ mod prefix_map_urls {
         let queries: Vec<Vec<u8>> = (0..Q)
             .map(|_| keys[rng.next_u64() as usize % N].clone())
             .collect();
-        let blart_queries: Vec<Box<[u8]>> = queries.iter().map(|q| q.clone().into_boxed_slice()).collect();
+        let blart_queries: Vec<Box<[u8]>> = queries
+            .iter()
+            .map(|q| q.clone().into_boxed_slice())
+            .collect();
 
         let mut art = ArtMap::new();
         let mut blart_map = blart::TreeMap::new();
@@ -1372,34 +1379,40 @@ mod filters_and_sketches {
     #[divan::bench]
     fn mouklib_tdigest_ingest_100k(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.floats.len())).bench_local(|| {
-            let mut td = TDigest::new(100.0);
-            td.add_batch(&f.floats);
-            black_box(td.quantile(0.99))
-        });
+        bencher
+            .counter(ItemsCount::new(f.floats.len()))
+            .bench_local(|| {
+                let mut td = TDigest::new(100.0);
+                td.add_batch(&f.floats);
+                black_box(td.quantile(0.99))
+            });
     }
 
     #[divan::bench]
     fn sota_tdigest_crate_ingest_100k(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.floats.len())).bench_local(|| {
-            let td = tdigest::TDigest::new_with_size(100);
-            let td = td.merge_unsorted(f.floats.clone());
-            black_box(td.estimate_quantile(0.99))
-        });
+        bencher
+            .counter(ItemsCount::new(f.floats.len()))
+            .bench_local(|| {
+                let td = tdigest::TDigest::new_with_size(100);
+                let td = td.merge_unsorted(f.floats.clone());
+                black_box(td.estimate_quantile(0.99))
+            });
     }
 
     #[divan::bench]
     fn mouklib_ultraloglog_100k(bencher: Bencher) {
         let f = &*FIX;
         let sample = &f.hashes[..100_000];
-        bencher.counter(ItemsCount::new(sample.len())).bench_local(|| {
-            let mut ull = UltraLogLog::new(12);
-            for &h in sample {
-                ull.add_hash(h);
-            }
-            black_box(ull.estimate())
-        });
+        bencher
+            .counter(ItemsCount::new(sample.len()))
+            .bench_local(|| {
+                let mut ull = UltraLogLog::new(12);
+                for &h in sample {
+                    ull.add_hash(h);
+                }
+                black_box(ull.estimate())
+            });
     }
 }
 
@@ -1491,9 +1504,9 @@ mod simd_ops_and_sort {
         let f = &*FIX;
         let mut out = vec![0u32; N];
         let thresh = u32::MAX / 2;
-        bencher.counter(ItemsCount::new(N)).bench_local(|| {
-            black_box(ops::filter_gt_u32(&f.data_u32, thresh, &mut out))
-        });
+        bencher
+            .counter(ItemsCount::new(N))
+            .bench_local(|| black_box(ops::filter_gt_u32(&f.data_u32, thresh, &mut out)));
     }
 
     #[divan::bench]
@@ -1553,7 +1566,11 @@ mod simd_ops_and_sort {
             .counter(ItemsCount::new(f.sorted_a.len() + f.sorted_b.len()))
             .bench_local(|| {
                 out.clear();
-                black_box(ops::intersect_sorted_u32(&f.sorted_a, &f.sorted_b, &mut out))
+                black_box(ops::intersect_sorted_u32(
+                    &f.sorted_a,
+                    &f.sorted_b,
+                    &mut out,
+                ))
             });
     }
 
@@ -1624,54 +1641,62 @@ mod simd_ops_and_sort {
     fn hasher_64b_mouklib_fast(bencher: Bencher) {
         let f = &*FIX;
         let bh = FastBuildHasher::new();
-        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.bytes_64 {
-                let mut h = bh.build_hasher();
-                h.write(b);
-                s ^= h.finish();
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(ItemsCount::new(f.bytes_64.len()))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.bytes_64 {
+                    let mut h = bh.build_hasher();
+                    h.write(b);
+                    s ^= h.finish();
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn hasher_64b_foldhash(bencher: Bencher) {
         let f = &*FIX;
         let bh = foldhash::fast::FixedState::default();
-        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.bytes_64 {
-                let mut h = bh.build_hasher();
-                h.write(b);
-                s ^= h.finish();
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(ItemsCount::new(f.bytes_64.len()))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.bytes_64 {
+                    let mut h = bh.build_hasher();
+                    h.write(b);
+                    s ^= h.finish();
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn hasher_64b_rapidhash(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.bytes_64 {
-                s ^= rapidhash::v3::rapidhash_v3(b);
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(ItemsCount::new(f.bytes_64.len()))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.bytes_64 {
+                    s ^= rapidhash::v3::rapidhash_v3(b);
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn hasher_64b_xxh3(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.bytes_64 {
-                s ^= xxhash_rust::xxh3::xxh3_64(b);
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(ItemsCount::new(f.bytes_64.len()))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.bytes_64 {
+                    s ^= xxhash_rust::xxh3::xxh3_64(b);
+                }
+                black_box(s)
+            });
     }
 }
 
@@ -1759,108 +1784,124 @@ mod hashers_sota {
     fn bytes_256_mouklib_fast_vaes(bencher: Bencher) {
         let f = &*FIX;
         let bh = FastBuildHasher::new();
-        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b256 {
-                let mut h = bh.build_hasher();
-                h.write(b);
-                s ^= h.finish();
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N256 * 256))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b256 {
+                    let mut h = bh.build_hasher();
+                    h.write(b);
+                    s ^= h.finish();
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_256_rapidhash(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b256 {
-                s ^= rapidhash::v3::rapidhash_v3(b);
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N256 * 256))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b256 {
+                    s ^= rapidhash::v3::rapidhash_v3(b);
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_256_foldhash(bencher: Bencher) {
         let f = &*FIX;
         let bh = foldhash::fast::FixedState::default();
-        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b256 {
-                let mut h = bh.build_hasher();
-                h.write(b);
-                s ^= h.finish();
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N256 * 256))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b256 {
+                    let mut h = bh.build_hasher();
+                    h.write(b);
+                    s ^= h.finish();
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_256_xxh3(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b256 {
-                s ^= xxhash_rust::xxh3::xxh3_64(b);
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N256 * 256))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b256 {
+                    s ^= xxhash_rust::xxh3::xxh3_64(b);
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_4k_mouklib_fast_vaes(bencher: Bencher) {
         let f = &*FIX;
         let bh = FastBuildHasher::new();
-        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b4k {
-                let mut h = bh.build_hasher();
-                h.write(b);
-                s ^= h.finish();
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N4K * 4096))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b4k {
+                    let mut h = bh.build_hasher();
+                    h.write(b);
+                    s ^= h.finish();
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_4k_rapidhash(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b4k {
-                s ^= rapidhash::v3::rapidhash_v3(b);
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N4K * 4096))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b4k {
+                    s ^= rapidhash::v3::rapidhash_v3(b);
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_4k_foldhash(bencher: Bencher) {
         let f = &*FIX;
         let bh = foldhash::fast::FixedState::default();
-        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b4k {
-                let mut h = bh.build_hasher();
-                h.write(b);
-                s ^= h.finish();
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N4K * 4096))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b4k {
+                    let mut h = bh.build_hasher();
+                    h.write(b);
+                    s ^= h.finish();
+                }
+                black_box(s)
+            });
     }
 
     #[divan::bench]
     fn bytes_4k_xxh3(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
-            let mut s = 0u64;
-            for b in &f.b4k {
-                s ^= xxhash_rust::xxh3::xxh3_64(b);
-            }
-            black_box(s)
-        });
+        bencher
+            .counter(BytesCount::new(N4K * 4096))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for b in &f.b4k {
+                    s ^= xxhash_rust::xxh3::xxh3_64(b);
+                }
+                black_box(s)
+            });
     }
 }
 
@@ -2048,10 +2089,8 @@ mod fabric_sota {
         let mut sorted_entries = entries;
         sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let prolly_a = ProllyTree::from_sorted(
-            sorted_entries.iter().map(|(k, v)| (k.as_slice(), *v)),
-            4,
-        );
+        let prolly_a =
+            ProllyTree::from_sorted(sorted_entries.iter().map(|(k, v)| (k.as_slice(), *v)), 4);
         let mut prolly_b = prolly_a.branch();
         let mut bt_a = BTreeMap::new();
         for (k, v) in &sorted_entries {
@@ -2098,7 +2137,13 @@ mod fabric_sota {
 
         // Leap prefetcher trace: 100k strided + interleaved noise accesses
         let leap_trace: Vec<i64> = (0..100_000i64)
-            .map(|i| if i % 6 == 5 { 9_000_000 + i * 17 } else { i * 4 })
+            .map(|i| {
+                if i % 6 == 5 {
+                    9_000_000 + i * 17
+                } else {
+                    i * 4
+                }
+            })
             .collect();
 
         Fixtures {
@@ -2146,39 +2191,41 @@ mod fabric_sota {
     #[divan::bench]
     fn diff_50k_50delta_mouklib_prolly(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(50_000usize)).bench_local(|| {
-            black_box(f.prolly_a.diff(&f.prolly_b).len())
-        });
+        bencher
+            .counter(ItemsCount::new(50_000usize))
+            .bench_local(|| black_box(f.prolly_a.diff(&f.prolly_b).len()));
     }
 
     #[divan::bench]
     fn diff_50k_50delta_std_btreemap_scan(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(50_000usize)).bench_local(|| {
-            let mut diffs = 0usize;
-            let mut ia = f.bt_a.iter().peekable();
-            let mut ib = f.bt_b.iter().peekable();
-            while let (Some(&(ka, va)), Some(&(kb, vb))) = (ia.peek(), ib.peek()) {
-                match ka.cmp(kb) {
-                    core::cmp::Ordering::Less => {
-                        diffs += 1;
-                        ia.next();
-                    }
-                    core::cmp::Ordering::Greater => {
-                        diffs += 1;
-                        ib.next();
-                    }
-                    core::cmp::Ordering::Equal => {
-                        if va != vb {
+        bencher
+            .counter(ItemsCount::new(50_000usize))
+            .bench_local(|| {
+                let mut diffs = 0usize;
+                let mut ia = f.bt_a.iter().peekable();
+                let mut ib = f.bt_b.iter().peekable();
+                while let (Some(&(ka, va)), Some(&(kb, vb))) = (ia.peek(), ib.peek()) {
+                    match ka.cmp(kb) {
+                        core::cmp::Ordering::Less => {
                             diffs += 1;
+                            ia.next();
                         }
-                        ia.next();
-                        ib.next();
+                        core::cmp::Ordering::Greater => {
+                            diffs += 1;
+                            ib.next();
+                        }
+                        core::cmp::Ordering::Equal => {
+                            if va != vb {
+                                diffs += 1;
+                            }
+                            ia.next();
+                            ib.next();
+                        }
                     }
                 }
-            }
-            black_box(diffs)
-        });
+                black_box(diffs)
+            });
     }
 
     #[divan::bench]
@@ -2221,114 +2268,404 @@ mod fabric_sota {
     #[divan::bench]
     fn cache_scan_200k_s3_fifo(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.cache_trace.len())).bench_local(|| {
-            let mut c = S3FifoCache::new(8_192);
-            let mut hits = 0usize;
-            for &k in &f.cache_trace {
-                if c.get(&k).is_some() {
-                    hits += 1;
-                } else {
-                    c.insert(k, k);
+        bencher
+            .counter(ItemsCount::new(f.cache_trace.len()))
+            .bench_local(|| {
+                let mut c = S3FifoCache::new(8_192);
+                let mut hits = 0usize;
+                for &k in &f.cache_trace {
+                    if c.get(&k).is_some() {
+                        hits += 1;
+                    } else {
+                        c.insert(k, k);
+                    }
                 }
-            }
-            black_box(hits)
-        });
+                black_box(hits)
+            });
     }
 
     #[divan::bench]
     fn cache_scan_200k_sieve(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.cache_trace.len())).bench_local(|| {
-            let mut c = SieveCache::new(8_192);
-            let mut hits = 0usize;
-            for &k in &f.cache_trace {
-                if c.get(&k).is_some() {
-                    hits += 1;
-                } else {
-                    c.insert(k, k);
+        bencher
+            .counter(ItemsCount::new(f.cache_trace.len()))
+            .bench_local(|| {
+                let mut c = SieveCache::new(8_192);
+                let mut hits = 0usize;
+                for &k in &f.cache_trace {
+                    if c.get(&k).is_some() {
+                        hits += 1;
+                    } else {
+                        c.insert(k, k);
+                    }
                 }
-            }
-            black_box(hits)
-        });
+                black_box(hits)
+            });
     }
 
     #[divan::bench]
     fn cache_flash_50k_kangaroo(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(50_000usize)).bench_local(|| {
-            let mut kc = KangarooCache::new(128, 256, 8, 2);
-            for &k in &f.cache_trace[..50_000] {
-                if kc.get(&k).is_none() {
-                    kc.insert(k, k);
+        bencher
+            .counter(ItemsCount::new(50_000usize))
+            .bench_local(|| {
+                let mut kc = KangarooCache::new(128, 256, 8, 2);
+                for &k in &f.cache_trace[..50_000] {
+                    if kc.get(&k).is_none() {
+                        kc.insert(k, k);
+                    }
                 }
-            }
-            black_box(kc.stats().kset_page_writes)
-        });
+                black_box(kc.stats().kset_page_writes)
+            });
     }
 
     #[divan::bench]
     fn blake3_1k_mouklib_portable(bencher: Bencher) {
         let f = &*FIX;
         let slice = &f.cdc_buf[..1024];
-        bencher.counter(BytesCount::new(1024 * 1000usize)).bench_local(|| {
-            let mut acc = 0u8;
-            for _ in 0..1000 {
-                acc ^= mouklib::prolly::blake3_hash_portable(black_box(slice))[0];
-            }
-            black_box(acc)
-        });
+        bencher
+            .counter(BytesCount::new(1024 * 1000usize))
+            .bench_local(|| {
+                let mut acc = 0u8;
+                for _ in 0..1000 {
+                    acc ^= mouklib::prolly::blake3_hash_portable(black_box(slice))[0];
+                }
+                black_box(acc)
+            });
     }
 
     #[divan::bench]
     fn blake3_1k_official_crate(bencher: Bencher) {
         let f = &*FIX;
         let slice = &f.cdc_buf[..1024];
-        bencher.counter(BytesCount::new(1024 * 1000usize)).bench_local(|| {
-            let mut acc = 0u8;
-            for _ in 0..1000 {
-                acc ^= blake3::hash(black_box(slice)).as_bytes()[0];
-            }
-            black_box(acc)
-        });
+        bencher
+            .counter(BytesCount::new(1024 * 1000usize))
+            .bench_local(|| {
+                let mut acc = 0u8;
+                for _ in 0..1000 {
+                    acc ^= blake3::hash(black_box(slice)).as_bytes()[0];
+                }
+                black_box(acc)
+            });
     }
 
     #[divan::bench]
     fn blake3_16k_mouklib_portable(bencher: Bencher) {
         let f = &*FIX;
         let slice = &f.cdc_buf[..16 * 1024];
-        bencher.counter(BytesCount::new(16 * 1024 * 200usize)).bench_local(|| {
-            let mut acc = 0u8;
-            for _ in 0..200 {
-                acc ^= mouklib::prolly::blake3_hash_portable(black_box(slice))[0];
-            }
-            black_box(acc)
-        });
+        bencher
+            .counter(BytesCount::new(16 * 1024 * 200usize))
+            .bench_local(|| {
+                let mut acc = 0u8;
+                for _ in 0..200 {
+                    acc ^= mouklib::prolly::blake3_hash_portable(black_box(slice))[0];
+                }
+                black_box(acc)
+            });
     }
 
     #[divan::bench]
     fn blake3_16k_official_crate(bencher: Bencher) {
         let f = &*FIX;
         let slice = &f.cdc_buf[..16 * 1024];
-        bencher.counter(BytesCount::new(16 * 1024 * 200usize)).bench_local(|| {
-            let mut acc = 0u8;
-            for _ in 0..200 {
-                acc ^= blake3::hash(black_box(slice)).as_bytes()[0];
+        bencher
+            .counter(BytesCount::new(16 * 1024 * 200usize))
+            .bench_local(|| {
+                let mut acc = 0u8;
+                for _ in 0..200 {
+                    acc ^= blake3::hash(black_box(slice)).as_bytes()[0];
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn prefetcher_100k_leap_boyer_moore(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.leap_trace.len()))
+            .bench_local(|| {
+                let mut leap = LeapPrefetcher::new(8);
+                let mut plan = [0i64; 8];
+                let mut total = 0usize;
+                for &off in &f.leap_trace {
+                    total += leap.on_access(off, &mut plan);
+                }
+                black_box(total)
+            });
+    }
+}
+
+// ============================================================================
+// k-Way Merge (k = 32 runs x 10k elements = 320k elements):
+// LoserTree (branchless cmov) vs BinaryHeap vs slice::sort_unstable vs naive branching tree
+// + PrefixLoserTree vs BinaryHeap on 48-byte S3 keys with shared bucket prefix
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod kway_merge_32 {
+    use super::*;
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    const K: usize = 32;
+    const PER_RUN: usize = 10_000;
+    const TOTAL: usize = K * PER_RUN;
+
+    struct Fixtures {
+        u64_runs: Vec<Vec<u64>>,
+        u128_runs: Vec<Vec<u128>>,
+        byte_runs: Vec<Vec<(Vec<u8>, u64)>>,
+        byte_prefix_offset: usize,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(0x7163_BEE7_0032);
+        let mut u64_runs = Vec::with_capacity(K);
+        let mut u128_runs = Vec::with_capacity(K);
+        let mut byte_runs = Vec::with_capacity(K);
+
+        let shared_prefix = b"tenant-0042/bucket-prod-logs/2026/12/14/";
+        for _ in 0..K {
+            let mut r64: Vec<u64> = (0..PER_RUN).map(|_| rng.next_u64()).collect();
+            r64.sort_unstable();
+            u64_runs.push(r64);
+
+            let mut r128: Vec<u128> = (0..PER_RUN)
+                .map(|_| ((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128))
+                .collect();
+            r128.sort_unstable();
+            u128_runs.push(r128);
+
+            let mut rb: Vec<(Vec<u8>, u64)> = (0..PER_RUN / 4)
+                .map(|_| {
+                    let mut key = Vec::with_capacity(shared_prefix.len() + 16);
+                    key.extend_from_slice(shared_prefix);
+                    let id = rng.next_u64();
+                    key.extend_from_slice(format!("{id:016x}").as_bytes());
+                    (key, id)
+                })
+                .collect();
+            rb.sort_by(|a, b| a.0.cmp(&b.0));
+            byte_runs.push(rb);
+        }
+
+        let lo = b"tenant-0042/bucket-prod-logs/2026/12/14/0000000000000000";
+        let hi = b"tenant-0042/bucket-prod-logs/2026/12/14/ffffffffffffffff";
+        let byte_prefix_offset = common_prefix_len(lo, hi);
+
+        Fixtures {
+            u64_runs,
+            u128_runs,
+            byte_runs,
+            byte_prefix_offset,
+        }
+    });
+
+    fn merge_naive_branching_u64(runs: &[&[u64]], out: &mut Vec<u64>) {
+        let m = runs.len().next_power_of_two();
+        let mut nodes = vec![(u64::MAX, usize::MAX); m];
+        let mut pos = vec![0usize; runs.len()];
+        let mut winners = vec![(u64::MAX, usize::MAX); m];
+        for (i, r) in runs.iter().enumerate() {
+            if !r.is_empty() {
+                winners[i] = (r[0], i);
+                pos[i] = 1;
+            }
+        }
+        let mut base = m >> 1;
+        while base > 0 {
+            for i in 0..base {
+                let a = winners[i * 2];
+                let b = winners[i * 2 + 1];
+                if a <= b {
+                    winners[i] = a;
+                    nodes[base + i] = b;
+                } else {
+                    winners[i] = b;
+                    nodes[base + i] = a;
+                }
+            }
+            base >>= 1;
+        }
+        let mut winner = winners[0];
+        while winner.1 != usize::MAX {
+            out.push(winner.0);
+            let r = winner.1;
+            winner = if pos[r] < runs[r].len() {
+                let k = runs[r][pos[r]];
+                pos[r] += 1;
+                (k, r)
+            } else {
+                (u64::MAX, usize::MAX)
+            };
+            let mut p = (m + r) >> 1;
+            while p > 0 {
+                if nodes[p] < winner {
+                    std::mem::swap(&mut nodes[p], &mut winner);
+                }
+                p >>= 1;
+            }
+        }
+    }
+
+    #[divan::bench]
+    fn u64_mouklib_loser_tree_branchless(bencher: Bencher) {
+        let f = &*FIX;
+        let slices: Vec<&[u64]> = f.u64_runs.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::with_capacity(TOTAL);
+        bencher.counter(ItemsCount::new(TOTAL)).bench_local(|| {
+            out.clear();
+            merge_slices_into(black_box(&slices), &mut out);
+            black_box(out.last().copied())
+        });
+    }
+
+    #[divan::bench]
+    fn u64_naive_branching_loser_tree(bencher: Bencher) {
+        let f = &*FIX;
+        let slices: Vec<&[u64]> = f.u64_runs.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::with_capacity(TOTAL);
+        bencher.counter(ItemsCount::new(TOTAL)).bench_local(|| {
+            out.clear();
+            merge_naive_branching_u64(black_box(&slices), &mut out);
+            black_box(out.last().copied())
+        });
+    }
+
+    #[divan::bench]
+    fn u64_std_binary_heap(bencher: Bencher) {
+        let f = &*FIX;
+        let slices: Vec<&[u64]> = f.u64_runs.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::with_capacity(TOTAL);
+        bencher.counter(ItemsCount::new(TOTAL)).bench_local(|| {
+            out.clear();
+            let mut pos = [0usize; K];
+            let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::with_capacity(K);
+            for (r, s) in slices.iter().enumerate() {
+                if let Some(&first) = s.first() {
+                    heap.push(Reverse((first, r)));
+                    pos[r] = 1;
+                }
+            }
+            while let Some(Reverse((k, r))) = heap.pop() {
+                out.push(k);
+                let idx = pos[r];
+                if idx < slices[r].len() {
+                    pos[r] = idx + 1;
+                    heap.push(Reverse((slices[r][idx], r)));
+                }
+            }
+            black_box(out.last().copied())
+        });
+    }
+
+    #[divan::bench]
+    fn u64_concat_sort_unstable(bencher: Bencher) {
+        let f = &*FIX;
+        let slices: Vec<&[u64]> = f.u64_runs.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::with_capacity(TOTAL);
+        bencher.counter(ItemsCount::new(TOTAL)).bench_local(|| {
+            out.clear();
+            for &s in &slices {
+                out.extend_from_slice(s);
+            }
+            out.sort_unstable();
+            black_box(out.last().copied())
+        });
+    }
+
+    #[divan::bench]
+    fn u128_mouklib_loser_tree_branchless(bencher: Bencher) {
+        let f = &*FIX;
+        let slices: Vec<&[u128]> = f.u128_runs.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::with_capacity(TOTAL);
+        bencher.counter(ItemsCount::new(TOTAL)).bench_local(|| {
+            out.clear();
+            merge_slices_into(black_box(&slices), &mut out);
+            black_box(out.last().copied())
+        });
+    }
+
+    #[divan::bench]
+    fn u128_std_binary_heap(bencher: Bencher) {
+        let f = &*FIX;
+        let slices: Vec<&[u128]> = f.u128_runs.iter().map(|v| v.as_slice()).collect();
+        let mut out = Vec::with_capacity(TOTAL);
+        bencher.counter(ItemsCount::new(TOTAL)).bench_local(|| {
+            out.clear();
+            let mut pos = [0usize; K];
+            let mut heap: BinaryHeap<Reverse<(u128, usize)>> = BinaryHeap::with_capacity(K);
+            for (r, s) in slices.iter().enumerate() {
+                if let Some(&first) = s.first() {
+                    heap.push(Reverse((first, r)));
+                    pos[r] = 1;
+                }
+            }
+            while let Some(Reverse((k, r))) = heap.pop() {
+                out.push(k);
+                let idx = pos[r];
+                if idx < slices[r].len() {
+                    pos[r] = idx + 1;
+                    heap.push(Reverse((slices[r][idx], r)));
+                }
+            }
+            black_box(out.last().copied())
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_mouklib_prefix_loser_tree(bencher: Bencher) {
+        let f = &*FIX;
+        let total = K * (PER_RUN / 4);
+        bencher.counter(ItemsCount::new(total)).bench_local(|| {
+            let mut pos = [0usize; K];
+            let init = (0..K).map(|r| {
+                pos[r] = 1;
+                let (ref k, v) = f.byte_runs[r][0];
+                Some((k.as_slice(), v))
+            });
+            let mut tree = PrefixLoserTree::with_prefix_offset(init, f.byte_prefix_offset);
+            let mut acc = 0u64;
+            while let Some((_run, _k, v)) = tree.pop_and_refill(|r| {
+                let idx = pos[r];
+                if idx < f.byte_runs[r].len() {
+                    pos[r] = idx + 1;
+                    let (ref k, val) = f.byte_runs[r][idx];
+                    Some((k.as_slice(), val))
+                } else {
+                    None
+                }
+            }) {
+                acc = acc.wrapping_add(v);
             }
             black_box(acc)
         });
     }
 
     #[divan::bench]
-    fn prefetcher_100k_leap_boyer_moore(bencher: Bencher) {
+    fn bytes_std_binary_heap(bencher: Bencher) {
         let f = &*FIX;
-        bencher.counter(ItemsCount::new(f.leap_trace.len())).bench_local(|| {
-            let mut leap = LeapPrefetcher::new(8);
-            let mut plan = [0i64; 8];
-            let mut total = 0usize;
-            for &off in &f.leap_trace {
-                total += leap.on_access(off, &mut plan);
+        let total = K * (PER_RUN / 4);
+        bencher.counter(ItemsCount::new(total)).bench_local(|| {
+            let mut pos = [0usize; K];
+            let mut heap: BinaryHeap<Reverse<(&[u8], usize, u64)>> = BinaryHeap::with_capacity(K);
+            for r in 0..K {
+                pos[r] = 1;
+                let (ref k, v) = f.byte_runs[r][0];
+                heap.push(Reverse((k.as_slice(), r, v)));
             }
-            black_box(total)
+            let mut acc = 0u64;
+            while let Some(Reverse((_k, r, v))) = heap.pop() {
+                acc = acc.wrapping_add(v);
+                let idx = pos[r];
+                if idx < f.byte_runs[r].len() {
+                    pos[r] = idx + 1;
+                    let (ref k, val) = f.byte_runs[r][idx];
+                    heap.push(Reverse((k.as_slice(), r, val)));
+                }
+            }
+            black_box(acc)
         });
     }
 }
