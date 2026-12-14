@@ -182,9 +182,9 @@ Add `mouklib` to your `Cargo.toml` (**zero runtime dependencies** by default; ad
 
 ```toml
 [dependencies]
-mouklib = "0.2"
+mouklib = "0.3"
 # Or with optional AVX-512 multi-chunk BLAKE3 acceleration:
-# mouklib = { version = "0.2", features = ["blake3"] }
+# mouklib = { version = "0.3", features = ["blake3"] }
 ```
 
 ```rust
