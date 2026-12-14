@@ -1997,3 +1997,338 @@ mod streaming_stats {
         });
     }
 }
+
+// ============================================================================
+// 12. Storage Fabric SOTA: VectorCDC, Prolly Diff, Rateless IBLT, Grafite/Memento, S3-FIFO, Leap
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod fabric_sota {
+    use super::*;
+    use divan::counter::BytesCount;
+    use mouklib::cache::{KangarooCache, S3FifoCache};
+    use mouklib::cdc::{FastCdc, VramCdc};
+    use mouklib::prefetch::LeapPrefetcher;
+    use mouklib::prolly::ProllyTree;
+    use mouklib::range_filter::{GrafiteFilter, MementoFilter};
+    use mouklib::reconcile::{RatelessDecoder, RatelessEncoder};
+
+    const CDC_BYTES: usize = 16 * 1024 * 1024; // 16 MiB stream
+    const RF_N: usize = 100_000;
+    const RF_Q: usize = 50_000;
+
+    struct Fixtures {
+        cdc_buf: Vec<u8>,
+        prolly_a: ProllyTree<u64>,
+        prolly_b: ProllyTree<u64>,
+        bt_a: BTreeMap<Vec<u8>, u64>,
+        bt_b: BTreeMap<Vec<u8>, u64>,
+        grafite: GrafiteFilter,
+        memento: MementoFilter,
+        rf_queries: Vec<(u64, u64)>,
+        reconcile_local: Vec<u64>,
+        reconcile_remote: Vec<u64>,
+        cache_trace: Vec<u64>,
+        leap_trace: Vec<i64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(12_012);
+
+        // 16 MiB pseudo-random stream for CDC throughput
+        let mut cdc_buf = vec![0u8; CDC_BYTES];
+        for chunk in cdc_buf.as_chunks_mut::<8>().0 {
+            *chunk = rng.next_u64().to_le_bytes();
+        }
+
+        // 50,000-entry ProllyTree & BTreeMap with 50 mutations (0.1% delta!)
+        let entries: Vec<(Vec<u8>, u64)> = (0..50_000u64)
+            .map(|i| (format!("extents/{:03}/{:08x}", i % 128, i).into_bytes(), i))
+            .collect();
+        let mut sorted_entries = entries;
+        sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let prolly_a = ProllyTree::from_sorted(
+            sorted_entries.iter().map(|(k, v)| (k.as_slice(), *v)),
+            4,
+        );
+        let mut prolly_b = prolly_a.branch();
+        let mut bt_a = BTreeMap::new();
+        for (k, v) in &sorted_entries {
+            bt_a.insert(k.clone(), *v);
+        }
+        let mut bt_b = bt_a.clone();
+        for i in (0..50_000usize).step_by(1_000) {
+            prolly_b.insert(&sorted_entries[i].0, 999_999 + i as u64);
+            bt_b.insert(sorted_entries[i].0.clone(), 999_999 + i as u64);
+        }
+
+        // Range filters: 100k keys spaced by 10_000 + 50k adversarial correlated queries
+        let rf_keys: Vec<u64> = (0..RF_N as u64).map(|i| i * 10_000).collect();
+        let grafite = GrafiteFilter::build(&rf_keys, 14);
+        let mut memento = MementoFilter::new(RF_N, 10, 14);
+        for &k in &rf_keys {
+            memento.insert(k);
+        }
+        let rf_queries: Vec<(u64, u64)> = (0..RF_Q)
+            .map(|_| {
+                let k = rf_keys[rng.next_u64() as usize % RF_N];
+                (k + 100, k + 200) // adversarial empty query right next to real key
+            })
+            .collect();
+
+        // Rateless IBLT: 10k local vs 10k remote with d = 200 unknown differences
+        let mut reconcile_local: Vec<u64> = (0..10_000u64).collect();
+        let mut reconcile_remote: Vec<u64> = (100..10_100u64).collect();
+        reconcile_local.shrink_to_fit();
+        reconcile_remote.shrink_to_fit();
+
+        // Cache trace: 200k Zipf + periodic scan flood
+        let cache_trace: Vec<u64> = (0..200_000)
+            .map(|i| {
+                if i % 5 == 0 {
+                    1_000_000 + i as u64 // one-hit scan item
+                } else if rng.next_u32() % 10 < 8 {
+                    rng.next_u64() % 4_096 // hot working set
+                } else {
+                    4_096 + (rng.next_u64() % 50_000)
+                }
+            })
+            .collect();
+
+        // Leap prefetcher trace: 100k strided + interleaved noise accesses
+        let leap_trace: Vec<i64> = (0..100_000i64)
+            .map(|i| if i % 6 == 5 { 9_000_000 + i * 17 } else { i * 4 })
+            .collect();
+
+        Fixtures {
+            cdc_buf,
+            prolly_a,
+            prolly_b,
+            bt_a,
+            bt_b,
+            grafite,
+            memento,
+            rf_queries,
+            reconcile_local,
+            reconcile_remote,
+            cache_trace,
+            leap_trace,
+        }
+    });
+
+    #[divan::bench]
+    fn cdc_mouklib_vram_avx512_16mb(bencher: Bencher) {
+        let f = &*FIX;
+        let cdc = VramCdc::with_avg_size(8 * 1024);
+        bencher.counter(BytesCount::new(CDC_BYTES)).bench_local(|| {
+            let mut count = 0usize;
+            for c in cdc.chunks(&f.cdc_buf) {
+                count += c.len;
+            }
+            black_box(count)
+        });
+    }
+
+    #[divan::bench]
+    fn cdc_mouklib_fastcdc_16mb(bencher: Bencher) {
+        let f = &*FIX;
+        let cdc = FastCdc::with_avg_size(8 * 1024);
+        bencher.counter(BytesCount::new(CDC_BYTES)).bench_local(|| {
+            let mut count = 0usize;
+            for c in cdc.chunks(&f.cdc_buf) {
+                count += c.len;
+            }
+            black_box(count)
+        });
+    }
+
+    #[divan::bench]
+    fn diff_50k_50delta_mouklib_prolly(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(50_000usize)).bench_local(|| {
+            black_box(f.prolly_a.diff(&f.prolly_b).len())
+        });
+    }
+
+    #[divan::bench]
+    fn diff_50k_50delta_std_btreemap_scan(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(50_000usize)).bench_local(|| {
+            let mut diffs = 0usize;
+            let mut ia = f.bt_a.iter().peekable();
+            let mut ib = f.bt_b.iter().peekable();
+            while let (Some(&(ka, va)), Some(&(kb, vb))) = (ia.peek(), ib.peek()) {
+                match ka.cmp(kb) {
+                    core::cmp::Ordering::Less => {
+                        diffs += 1;
+                        ia.next();
+                    }
+                    core::cmp::Ordering::Greater => {
+                        diffs += 1;
+                        ib.next();
+                    }
+                    core::cmp::Ordering::Equal => {
+                        if va != vb {
+                            diffs += 1;
+                        }
+                        ia.next();
+                        ib.next();
+                    }
+                }
+            }
+            black_box(diffs)
+        });
+    }
+
+    #[divan::bench]
+    fn range_filter_50k_grafite_sigmod24(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(RF_Q)).bench_local(|| {
+            let mut fp = 0usize;
+            for &(lo, hi) in &f.rf_queries {
+                fp += f.grafite.may_contain_range(lo, hi) as usize;
+            }
+            black_box(fp)
+        });
+    }
+
+    #[divan::bench]
+    fn range_filter_50k_memento_sigmod25(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(RF_Q)).bench_local(|| {
+            let mut fp = 0usize;
+            for &(lo, hi) in &f.rf_queries {
+                fp += f.memento.may_contain_range(lo, hi) as usize;
+            }
+            black_box(fp)
+        });
+    }
+
+    #[divan::bench]
+    fn reconcile_rateless_iblt_10k_d200(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(200usize)).bench_local(|| {
+            let mut enc = RatelessEncoder::from_iter(f.reconcile_remote.iter().copied());
+            let mut dec = RatelessDecoder::from_iter(f.reconcile_local.iter().copied());
+            while !dec.is_decoded() {
+                dec.add_remote_symbol(enc.next_symbol());
+            }
+            black_box(dec.received_symbols())
+        });
+    }
+
+    #[divan::bench]
+    fn cache_scan_200k_s3_fifo(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.cache_trace.len())).bench_local(|| {
+            let mut c = S3FifoCache::new(8_192);
+            let mut hits = 0usize;
+            for &k in &f.cache_trace {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k);
+                }
+            }
+            black_box(hits)
+        });
+    }
+
+    #[divan::bench]
+    fn cache_scan_200k_sieve(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.cache_trace.len())).bench_local(|| {
+            let mut c = SieveCache::new(8_192);
+            let mut hits = 0usize;
+            for &k in &f.cache_trace {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k);
+                }
+            }
+            black_box(hits)
+        });
+    }
+
+    #[divan::bench]
+    fn cache_flash_50k_kangaroo(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(50_000usize)).bench_local(|| {
+            let mut kc = KangarooCache::new(128, 256, 8, 2);
+            for &k in &f.cache_trace[..50_000] {
+                if kc.get(&k).is_none() {
+                    kc.insert(k, k);
+                }
+            }
+            black_box(kc.stats().kset_page_writes)
+        });
+    }
+
+    #[divan::bench]
+    fn blake3_1k_mouklib_portable(bencher: Bencher) {
+        let f = &*FIX;
+        let slice = &f.cdc_buf[..1024];
+        bencher.counter(BytesCount::new(1024 * 1000usize)).bench_local(|| {
+            let mut acc = 0u8;
+            for _ in 0..1000 {
+                acc ^= mouklib::prolly::blake3_hash_portable(black_box(slice))[0];
+            }
+            black_box(acc)
+        });
+    }
+
+    #[divan::bench]
+    fn blake3_1k_official_crate(bencher: Bencher) {
+        let f = &*FIX;
+        let slice = &f.cdc_buf[..1024];
+        bencher.counter(BytesCount::new(1024 * 1000usize)).bench_local(|| {
+            let mut acc = 0u8;
+            for _ in 0..1000 {
+                acc ^= blake3::hash(black_box(slice)).as_bytes()[0];
+            }
+            black_box(acc)
+        });
+    }
+
+    #[divan::bench]
+    fn blake3_16k_mouklib_portable(bencher: Bencher) {
+        let f = &*FIX;
+        let slice = &f.cdc_buf[..16 * 1024];
+        bencher.counter(BytesCount::new(16 * 1024 * 200usize)).bench_local(|| {
+            let mut acc = 0u8;
+            for _ in 0..200 {
+                acc ^= mouklib::prolly::blake3_hash_portable(black_box(slice))[0];
+            }
+            black_box(acc)
+        });
+    }
+
+    #[divan::bench]
+    fn blake3_16k_official_crate(bencher: Bencher) {
+        let f = &*FIX;
+        let slice = &f.cdc_buf[..16 * 1024];
+        bencher.counter(BytesCount::new(16 * 1024 * 200usize)).bench_local(|| {
+            let mut acc = 0u8;
+            for _ in 0..200 {
+                acc ^= blake3::hash(black_box(slice)).as_bytes()[0];
+            }
+            black_box(acc)
+        });
+    }
+
+    #[divan::bench]
+    fn prefetcher_100k_leap_boyer_moore(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(f.leap_trace.len())).bench_local(|| {
+            let mut leap = LeapPrefetcher::new(8);
+            let mut plan = [0i64; 8];
+            let mut total = 0usize;
+            for &off in &f.leap_trace {
+                total += leap.on_access(off, &mut plan);
+            }
+            black_box(total)
+        });
+    }
+}

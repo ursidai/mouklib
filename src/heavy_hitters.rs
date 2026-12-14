@@ -52,6 +52,11 @@ impl<K> HeavyHitter<K> {
 }
 
 /// Weighted Space-Saving Top-$k$ Frequent Items summary backed by `F14ValueMap` + indexed min-heap.
+///
+/// # Where It Shines
+/// - **Heavy-Hitter / Hot-Key Detection & Weighted Billing:** Guarantees **zero false negatives**
+///   for any key exceeding $W / k$ total stream weight, provides exact `[guaranteed, upper]`
+///   weight bounds per entry, and merges associatively across shards.
 #[derive(Clone, Debug)]
 pub struct WeightedHeavyHitters<K, S = DefaultBuildHasher> {
     capacity: usize,

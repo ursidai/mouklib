@@ -28,6 +28,11 @@
 //! ```
 
 /// Karnin–Lang–Liberty (FOCS 2016) optimal streaming quantile sketch for any `Ord + Clone` type.
+///
+/// # Where It Shines
+/// - **Non-Numeric / Adversarial Distributions:** Works on arbitrary `Ord + Clone` keys
+///   (timestamps, strings, composite structs) with asymptotically optimal, distribution-free
+///   worst-case rank error and associative `merge`.
 #[derive(Clone, Debug)]
 pub struct KllSketch<T> {
     k: usize,

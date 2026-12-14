@@ -1788,3 +1788,514 @@ fn fast_hasher_avalanche_collisions_and_uniformity() {
         );
     }
 }
+
+// ============================================================================
+// 20. ProllyTree (BLAKE3 Vectors, History Independence, Diff, 3-Way Merge, Proofs)
+// ============================================================================
+
+#[test]
+fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
+    use mouklib::prolly::{ProllyDiff, ProllyTree, blake3_hash};
+
+    // 1. Official BLAKE3-256 test vectors + exhaustive differential vs official `blake3` crate!
+    use mouklib::prolly::blake3_hash_portable;
+    for &len in &[0usize, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 4096, 16_385] {
+        let buf: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let expected = *blake3::hash(&buf).as_bytes();
+        assert_eq!(blake3_hash_portable(&buf), expected, "portable BLAKE3 mismatch at len={len}");
+        assert_eq!(blake3_hash(&buf), expected, "blake3_hash mismatch at len={len}");
+    }
+
+    // 2. Strict history-independence across sorted, reverse, random permutations & insert+delete!
+    let n = 400usize;
+    let items: Vec<(Vec<u8>, u64)> = (0..n)
+        .map(|i| (format!("dir/{:02}/file_{:04}.dat", i % 16, i).into_bytes(), i as u64 * 13))
+        .collect();
+
+    let mut sorted_items = items.clone();
+    sorted_items.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let t_bulk = ProllyTree::from_sorted(
+        sorted_items.iter().map(|(k, v)| (k.as_slice(), *v)),
+        3, // avg fanout 8 -> multi-level tree (height 3-4)
+    );
+    let expected_root = t_bulk.root_hash();
+    assert_ne!(expected_root, ProllyTree::<u64>::EMPTY_HASH);
+    assert!(t_bulk.height() >= 3);
+
+    let mut t_sorted = ProllyTree::with_fanout_bits(3);
+    for (k, v) in &sorted_items {
+        t_sorted.insert(k, *v);
+    }
+    assert_eq!(t_sorted.root_hash(), expected_root, "sorted insert root mismatch");
+
+    let mut t_rev = ProllyTree::with_fanout_bits(3);
+    for (k, v) in sorted_items.iter().rev() {
+        t_rev.insert(k, *v);
+    }
+    assert_eq!(t_rev.root_hash(), expected_root, "reverse insert root mismatch");
+
+    let mut rng = Rng::new(0x9401_1700);
+    for trial in 0..3 {
+        let mut perm = sorted_items.clone();
+        for i in (1..perm.len()).rev() {
+            let j = rng.next_usize(i + 1);
+            perm.swap(i, j);
+        }
+        let mut t = ProllyTree::with_fanout_bits(3);
+        // Also insert extra keys and delete them to test canonical right-edge coalescing!
+        for extra in 0..150usize {
+            let ek = format!("dir/{:02}/extra_{:04}.tmp", extra % 16, extra).into_bytes();
+            t.insert(&ek, 9999);
+        }
+        for (k, v) in &perm {
+            t.insert(k, *v);
+        }
+        for extra in 0..150usize {
+            let ek = format!("dir/{:02}/extra_{:04}.tmp", extra % 16, extra).into_bytes();
+            assert_eq!(t.remove(&ek), Some(9999));
+        }
+        assert_eq!(t.len(), n);
+        assert_eq!(
+            t.root_hash(),
+            expected_root,
+            "history-independence violated on permutation+delete trial {trial}!"
+        );
+    }
+
+    // 3. CoW branch, subtree-skipping diff, and 3-way merge (clean + conflict).
+    let base = t_bulk;
+    let mut ours = base.branch();
+    let mut theirs = base.branch();
+
+    // Non-overlapping changes
+    ours.insert(b"dir/00/added_ours.txt", 111);
+    ours.remove(&sorted_items[10].0);
+    theirs.insert(b"dir/07/added_theirs.txt", 222);
+    theirs.insert(&sorted_items[200].0, 7777);
+    // Identical change on both sides -> not a conflict
+    ours.insert(&sorted_items[50].0, 5555);
+    theirs.insert(&sorted_items[50].0, 5555);
+    // Conflicting change on same key
+    ours.insert(&sorted_items[100].0, 1001);
+    theirs.insert(&sorted_items[100].0, 1002);
+
+    // Verify `diff` matches brute-force BTreeMap diff!
+    let mut ref_base: BTreeMap<Vec<u8>, u64> = sorted_items.iter().cloned().collect();
+    let mut ref_ours = ref_base.clone();
+    ref_ours.insert(b"dir/00/added_ours.txt".to_vec(), 111);
+    ref_ours.remove(&sorted_items[10].0);
+    ref_ours.insert(sorted_items[50].0.clone(), 5555);
+    ref_ours.insert(sorted_items[100].0.clone(), 1001);
+
+    let got_diff = base.diff(&ours);
+    let mut exp_diff = Vec::new();
+    for (k, &v) in &ref_base {
+        match ref_ours.get(k) {
+            None => exp_diff.push(ProllyDiff::Removed { key: k.clone(), old: v }),
+            Some(&nv) if nv != v => exp_diff.push(ProllyDiff::Modified {
+                key: k.clone(),
+                old: v,
+                new: nv,
+            }),
+            _ => {}
+        }
+    }
+    for (k, &v) in &ref_ours {
+        if !ref_base.contains_key(k) {
+            exp_diff.push(ProllyDiff::Added { key: k.clone(), new: v });
+        }
+    }
+    exp_diff.sort_by(|a, b| {
+        let ka = match a {
+            ProllyDiff::Added { key, .. }
+            | ProllyDiff::Removed { key, .. }
+            | ProllyDiff::Modified { key, .. } => key,
+        };
+        let kb = match b {
+            ProllyDiff::Added { key, .. }
+            | ProllyDiff::Removed { key, .. }
+            | ProllyDiff::Modified { key, .. } => key,
+        };
+        ka.cmp(kb)
+    });
+    assert_eq!(got_diff, exp_diff);
+
+    // 3-way merge check
+    let merged = ProllyTree::three_way_merge(&base, &ours, &theirs);
+    assert_eq!(merged.conflicts.len(), 1);
+    assert_eq!(merged.conflicts[0].key, sorted_items[100].0);
+    assert_eq!(merged.tree.get(b"dir/00/added_ours.txt"), Some(&111));
+    assert_eq!(merged.tree.get(b"dir/07/added_theirs.txt"), Some(&222));
+    assert_eq!(merged.tree.get(&sorted_items[10].0), None);
+    assert_eq!(merged.tree.get(&sorted_items[200].0), Some(&7777));
+    assert_eq!(merged.tree.get(&sorted_items[50].0), Some(&5555));
+
+    // 4. Cryptographic Merkle inclusion proof verification + tamper rejection.
+    let target = &sorted_items[123];
+    let proof = base.prove_inclusion(&target.0).unwrap();
+    assert!(proof.verify(&base.root_hash(), &target.0, &target.1));
+    assert!(!proof.verify(&base.root_hash(), &target.0, &(target.1 + 1)));
+    assert!(!proof.verify(&ours.root_hash(), &target.0, &target.1));
+
+    // 5. Prefix & range scans match BTreeMap exactly.
+    let prefix_got: Vec<(Vec<u8>, u64)> = base
+        .prefix_scan(b"dir/03/")
+        .into_iter()
+        .map(|(k, &v)| (k.to_vec(), v))
+        .collect();
+    let prefix_exp: Vec<(Vec<u8>, u64)> = ref_base
+        .iter()
+        .filter(|(k, _)| k.starts_with(b"dir/03/"))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    assert_eq!(prefix_got, prefix_exp);
+    ref_base.clear();
+}
+
+// ============================================================================
+// 21. Rateless IBLT (SIGCOMM '24 Set Reconciliation)
+// ============================================================================
+
+#[test]
+fn rateless_iblt_reconciliation_overhead_and_exactness() {
+    use mouklib::prolly::blake3_hash;
+    use mouklib::reconcile::{RatelessDecoder, RatelessEncoder};
+
+    // Test d = 0, 1, 10, 250, 2000 on u64 keys!
+    for &(common, only_l, only_r) in &[(500, 0, 0), (500, 1, 0), (500, 5, 5), (2_000, 125, 125), (5_000, 1_000, 1_000)] {
+        let d = only_l + only_r;
+        let mut local = Vec::with_capacity(common + only_l);
+        let mut remote = Vec::with_capacity(common + only_r);
+        for i in 0..common as u64 {
+            local.push(i);
+            remote.push(i);
+        }
+        for i in 0..only_l as u64 {
+            local.push(1_000_000 + i);
+        }
+        for i in 0..only_r as u64 {
+            remote.push(2_000_000 + i);
+        }
+
+        let mut enc = RatelessEncoder::from_iter(remote.iter().copied());
+        let mut dec = RatelessDecoder::from_iter(local.iter().copied());
+        let mut sent = 0usize;
+        let max_budget = (d * 3).max(20);
+        while !dec.is_decoded() && sent < max_budget {
+            dec.add_remote_symbol(enc.next_symbol());
+            sent += 1;
+        }
+        assert!(dec.is_decoded(), "Rateless IBLT failed to decode for d={d} in {sent} symbols");
+        let (mut got_l, mut got_r) = dec.into_diff();
+        got_l.sort_unstable();
+        got_r.sort_unstable();
+        let exp_l: Vec<u64> = (0..only_l as u64).map(|i| 1_000_000 + i).collect();
+        let exp_r: Vec<u64> = (0..only_r as u64).map(|i| 2_000_000 + i).collect();
+        assert_eq!(got_l, exp_l);
+        assert_eq!(got_r, exp_r);
+        if d >= 250 {
+            let overhead = sent as f64 / d as f64;
+            assert!(
+                overhead < 1.85,
+                "Rateless IBLT overhead too high for d={d}: {overhead:.2}x ({sent} symbols)"
+            );
+        }
+    }
+
+    // Test 32-byte BLAKE3 chunk IDs!
+    let mut local_hashes = Vec::new();
+    let mut remote_hashes = Vec::new();
+    for i in 0..1_000u64 {
+        let h = blake3_hash(&i.to_le_bytes());
+        local_hashes.push(h);
+        remote_hashes.push(h);
+    }
+    let mut exp_l = Vec::new();
+    let mut exp_r = Vec::new();
+    for i in 0..40u64 {
+        let hl = blake3_hash(&(10_000 + i).to_le_bytes());
+        let hr = blake3_hash(&(20_000 + i).to_le_bytes());
+        local_hashes.push(hl);
+        remote_hashes.push(hr);
+        exp_l.push(hl);
+        exp_r.push(hr);
+    }
+    let mut enc = RatelessEncoder::from_iter(remote_hashes);
+    let mut dec = RatelessDecoder::from_iter(local_hashes);
+    while !dec.is_decoded() {
+        dec.add_remote_symbol(enc.next_symbol());
+    }
+    let (mut gl, mut gr) = dec.into_diff();
+    gl.sort_unstable();
+    gr.sort_unstable();
+    exp_l.sort_unstable();
+    exp_r.sort_unstable();
+    assert_eq!(gl, exp_l);
+    assert_eq!(gr, exp_r);
+}
+
+// ============================================================================
+// 22. Range Filters: Grafite (SIGMOD '24) & Memento Filter (SIGMOD '25)
+// ============================================================================
+
+#[test]
+fn range_filters_grafite_and_memento_zero_fn_and_adversarial_fpr() {
+    use mouklib::range_filter::{GrafiteFilter, MementoFilter, bytes_prefix_to_u64};
+
+    let mut rng = Rng::new(0x67AF_AEAE);
+    // Clustered keys (mimicking correlated timestamps/inodes) + sparse large keys.
+    let mut keys = Vec::with_capacity(20_000);
+    for c in 0..200u64 {
+        let base = c * 100_000_000;
+        for j in 0..100u64 {
+            keys.push(base + j * 10_000);
+        }
+    }
+
+    let grafite = GrafiteFilter::build(&keys, 14);
+    let mut memento = MementoFilter::new(keys.len(), 10, 14);
+    for &k in &keys {
+        memento.insert(k);
+    }
+
+    // 1. ZERO false negatives for all point queries & overlapping range queries!
+    for &k in keys.iter().step_by(5) {
+        assert!(grafite.may_contain(k), "Grafite point FN on {k}");
+        assert!(memento.may_contain(k), "Memento point FN on {k}");
+        assert!(
+            grafite.may_contain_range(k.saturating_sub(50), k + 50),
+            "Grafite range FN around {k}"
+        );
+        assert!(
+            memento.may_contain_range(k.saturating_sub(50), k + 50),
+            "Memento range FN around {k}"
+        );
+    }
+
+    // 2. Adversarial correlated empty queries RIGHT NEXT to real keys ([k+1, k+100])!
+    let mut g_fp = 0usize;
+    let mut m_fp = 0usize;
+    let trials = 5_000usize;
+    for i in 0..trials {
+        let k = keys[rng.next_usize(keys.len())];
+        let lo = k + 1 + (i as u64 % 50);
+        let hi = lo + 32; // strictly between k and k + 10_000 -> guaranteed empty!
+        if grafite.may_contain_range(lo, hi) {
+            g_fp += 1;
+        }
+        if memento.may_contain_range(lo, hi) {
+            m_fp += 1;
+        }
+    }
+    let g_fpr = g_fp as f64 / trials as f64;
+    let m_fpr = m_fp as f64 / trials as f64;
+    // Grafite theoretical worst-case bound for ell=33, B=14 is 33 / 2^12 = 0.00805!
+    assert!(g_fpr < 0.02, "Grafite adversarial correlated FPR too high: {g_fpr:.4}");
+    assert!(m_fpr < 0.02, "Memento adversarial correlated FPR too high: {m_fpr:.4}");
+
+    // 3. Dynamic Memento removal preserves zero FN on remaining keys.
+    for &k in keys.iter().take(500) {
+        assert!(memento.remove(k));
+    }
+    assert_eq!(memento.len(), keys.len() - 500);
+    for &k in keys.iter().skip(500).step_by(10) {
+        assert!(memento.may_contain(k), "Memento FN after remove on {k}");
+    }
+
+    // 4. Byte-prefix range filtering (`ListObjectsV2` / POSIX `readdir`).
+    let mut path_keys: Vec<u64> = (0..2_048u32)
+        .map(|i| {
+            let s = if i % 2 == 0 {
+                format!("alpha/{:02}", i % 100)
+            } else {
+                format!("gamma/{:02}", i % 100)
+            };
+            bytes_prefix_to_u64(s.as_bytes())
+        })
+        .collect();
+    path_keys.push(bytes_prefix_to_u64(b"alpha/01"));
+    let gf_paths = GrafiteFilter::build(&path_keys, 18);
+    assert!(gf_paths.may_contain_prefix_bytes(b"alpha/"));
+    assert!(gf_paths.may_contain_prefix_bytes(b"gamma/"));
+    assert!(!gf_paths.may_contain_prefix_bytes(b"beta/00"));
+    assert!(!gf_paths.may_contain_prefix_bytes(b"beta/"));
+}
+
+// ============================================================================
+// 23. Content-Defined Chunking (VectorCDC VRAM-512/AVX2 & FastCDC)
+// ============================================================================
+
+#[test]
+fn cdc_vram_and_fastcdc_partitioning_and_shift_invariance() {
+    use mouklib::cdc::{FastCdc, VramCdc};
+
+    let mut rng = Rng::new(0xCDC0_2025);
+    let n = 512 * 1024usize;
+    let data: Vec<u8> = (0..n).map(|_| rng.next_u32() as u8).collect();
+
+    // Shift test: prepend 43 arbitrary bytes at offset 0.
+    let mut shifted = Vec::with_capacity(n + 43);
+    shifted.extend_from_slice(&[0x42u8; 43]);
+    shifted.extend_from_slice(&data);
+
+    let vram = VramCdc::with_avg_size(8 * 1024);
+    let c1: Vec<_> = vram.chunks(&data).collect();
+    let c2: Vec<_> = vram.chunks(&shifted).collect();
+    assert_eq!(c1.iter().map(|c| c.len).sum::<usize>(), data.len());
+    assert_eq!(c2.iter().map(|c| c.len).sum::<usize>(), shifted.len());
+
+    // Measure chunk hash overlap after a 43-byte front insertion (true CDC shift-invariance!).
+    let set1: std::collections::HashSet<&[u8]> = c1.iter().map(|c| c.as_slice(&data)).collect();
+    let matched_bytes: usize = c2
+        .iter()
+        .filter(|c| set1.contains(c.as_slice(&shifted)))
+        .map(|c| c.len)
+        .sum();
+    let dedup_ratio = matched_bytes as f64 / data.len() as f64;
+    assert!(
+        dedup_ratio > 0.80,
+        "VramCdc shift-invariance dedup ratio too low: {dedup_ratio:.3}"
+    );
+
+    // Edge inputs: empty, tiny, all-zero, ASCII.
+    assert_eq!(vram.chunks(b"").count(), 0);
+    assert_eq!(vram.chunks(b"tiny").count(), 1);
+    let zeros = vec![0u8; 32_768];
+    assert_eq!(vram.chunks(&zeros).map(|c| c.len).sum::<usize>(), zeros.len());
+
+    // FastCDC partition + shift-invariance check.
+    let fast = FastCdc::with_avg_size(8 * 1024);
+    let f1: Vec<_> = fast.chunks(&data).collect();
+    let f2: Vec<_> = fast.chunks(&shifted).collect();
+    assert_eq!(f1.iter().map(|c| c.len).sum::<usize>(), data.len());
+    assert_eq!(f2.iter().map(|c| c.len).sum::<usize>(), shifted.len());
+    let fset1: std::collections::HashSet<&[u8]> = f1.iter().map(|c| c.as_slice(&data)).collect();
+    let fmatched: usize = f2
+        .iter()
+        .filter(|c| fset1.contains(c.as_slice(&shifted)))
+        .map(|c| c.len)
+        .sum();
+    let fdedup = fmatched as f64 / data.len() as f64;
+    assert!(
+        fdedup > 0.80,
+        "FastCdc shift-invariance dedup ratio too low: {fdedup:.3}"
+    );
+}
+
+// ============================================================================
+// 24. S3FifoCache (SOSP '23), KangarooCache (SOSP '21), & LeapPrefetcher (ATC '20)
+// ============================================================================
+
+#[test]
+fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
+    use mouklib::cache::{KangarooCache, S3FifoCache};
+    use mouklib::prefetch::LeapPrefetcher;
+
+    // 1. S3FifoCache: scan resistance + zero DropToken leaks!
+    let live = Arc::new(AtomicUsize::new(0));
+    {
+        let mut s3 = S3FifoCache::new(100);
+        // Warm up 20 hot keys with hits so they promote to Main.
+        for k in 0..20u64 {
+            s3.insert(k, DropToken::new(k, &live));
+            assert!(s3.get(&k).is_some());
+        }
+        // Flood with 500 one-hit scan items!
+        for k in 1_000..1_500u64 {
+            s3.insert(k, DropToken::new(k, &live));
+        }
+        assert!(s3.len() <= 100);
+        assert_eq!(live.load(Ordering::Relaxed), s3.len());
+        let survived = (0..20u64).filter(|k| s3.peek(k).is_some()).count();
+        assert!(
+            survived >= 15,
+            "S3FifoCache failed scan resistance: only {survived}/20 hot keys survived"
+        );
+
+        // Randomized churn & remove check.
+        let mut rng = Rng::new(0x53F1_F023);
+        for i in 0..20_000u64 {
+            let k = rng.next_u64() % 300;
+            match rng.next_u32() % 10 {
+                0..=4 => {
+                    let _ = s3.get(&k);
+                }
+                5..=8 => {
+                    s3.insert(k, DropToken::new(i, &live));
+                }
+                _ => {
+                    let _ = s3.remove(&k);
+                }
+            }
+            assert!(s3.len() <= 100);
+            assert_eq!(live.load(Ordering::Relaxed), s3.len());
+        }
+    }
+    assert_eq!(live.load(Ordering::Relaxed), 0, "Memory leak in S3FifoCache!");
+
+    // 2. KangarooCache: 3x-5x flash write reduction + zero DropToken leaks!
+    let klive = Arc::new(AtomicUsize::new(0));
+    {
+        // 64-entry KLog, 64 sets × 8 ways = 512 KSet capacity, threshold = 2
+        let mut kc = KangarooCache::new(64, 64, 8, 2);
+        let mut rng = Rng::new(0x4A96_A400);
+        for i in 0..5_000u64 {
+            let k = if rng.next_u32().is_multiple_of(4) {
+                rng.next_u64() % 50 // hot working set
+            } else {
+                100 + i // cold one-hit items
+            };
+            if kc.get(&k).is_none() {
+                kc.insert(k, DropToken::new(i, &klive));
+            }
+            assert_eq!(klive.load(Ordering::Relaxed), kc.len());
+        }
+        let st = kc.stats();
+        assert!(
+            st.write_reduction_factor() > 2.5,
+            "KangarooCache flash write reduction too low: {:.2}x (stats={st:?})",
+            st.write_reduction_factor()
+        );
+    }
+    assert_eq!(klive.load(Ordering::Relaxed), 0, "Memory leak in KangarooCache!");
+
+    // 3. LeapPrefetcher: sequential, reverse, noisy multi-threaded stride, and random!
+    let mut leap = LeapPrefetcher::new(8);
+    let mut plan = [0i64; 8];
+
+    // Noisy interleaved stride +4 (every 4th access is a random unrelated thread offset!)
+    let mut hits = 0usize;
+    for step in 0..40i64 {
+        let off = step * 4;
+        let n = leap.on_access(off, &mut plan);
+        if n > 0 && plan[..n].contains(&(off + 4)) {
+            hits += 1;
+        }
+        if step % 5 == 3 {
+            // Interleaved noise from another thread!
+            let _ = leap.on_access(999_999 + step * 73, &mut plan);
+        }
+    }
+    assert!(hits >= 20, "Leap failed to track noisy stride +4: hits={hits}");
+
+    // Reverse sequential (-1)
+    leap.reset();
+    for step in 0..12i64 {
+        let _ = leap.on_access(1_000 - step, &mut plan);
+    }
+    let n = leap.on_access(988, &mut plan);
+    assert!(n >= 2 && plan[0] == 987 && plan[1] == 986);
+
+    // Pure random accesses -> window must drop to 0 (no wasted WAN prefetches!)
+    let mut rng = Rng::new(0x1EAF_2020);
+    let mut rand_prefetches = 0usize;
+    for _ in 0..50 {
+        let off = (rng.next_u64() % 1_000_000) as i64;
+        rand_prefetches += leap.on_access(off, &mut plan);
+    }
+    assert!(
+        rand_prefetches <= 16,
+        "Leap over-prefetched on pure random stream: {rand_prefetches}"
+    );
+}

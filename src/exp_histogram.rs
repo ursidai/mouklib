@@ -37,8 +37,13 @@ struct Bucket {
     end_ts: u64,
 }
 
-/// Tiered sliding-window Exponential Histogram with provable $\varepsilon$ relative error
-/// for both unit and arbitrary positive weighted event streams.
+/// Tiered sliding-window Exponential Histogram (DGIM) with provable $\varepsilon$ relative
+/// error for both unit and arbitrary positive weighted event streams.
+///
+/// # Where It Shines
+/// - **Exact-Window Rate Limiters, Telemetry & Traffic Accounting:** Tracks counts or positive
+///   byte/cost sums over a sliding window $W$ in $O(\frac{1}{\varepsilon}\log^2(\varepsilon W))$
+///   space, returning exact `[lo, hi]` straddle bounds without storing individual timestamps.
 #[derive(Clone, Debug)]
 pub struct ExponentialHistogram {
     window: u64,

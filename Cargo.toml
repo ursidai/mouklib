@@ -1,20 +1,28 @@
 [package]
 name = "mouklib"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 readme = "README.md"
-description = "Algorithmically optimal native Rust data structures, streaming statistical sketches, and AVX-512/AVX2 processing kernels (F14, AMAC, SIEVE, STree, PGM-Index, BitTrie64, EliasFano, UltraLogLog, UDDSketch, KLL, T-Digest)."
+description = "Zero-dependency, algorithmically optimal native Rust data structures, streaming sketches, sync/CDC/range filters, and AVX-512/AVX2 kernels (F14, ArtMap, ProllyTree, Rateless IBLT, Grafite, Memento, VectorCDC, S3-FIFO, Kangaroo, Leap, STree, PGM, UltraLogLog)."
 repository = "https://github.com/ursidai/mouklib"
 documentation = "https://docs.rs/mouklib"
 keywords = ["data-structures", "simd", "algorithms", "sketches", "f14"]
 categories = ["algorithms", "data-structures", "science"]
 exclude = [".github/"]
 
+[features]
+default = []
+## Use the official `blake3` crate (AVX-512/AVX2 assembly) inside `mouklib::prolly`
+## while preserving 100% bit-identical Merkle roots with the zero-dependency default.
+blake3 = ["dep:blake3"]
+
 [dependencies]
+blake3 = { version = "1.8", optional = true }
 
 [dev-dependencies]
+blake3 = "1.8"
 foldhash = "0.2.0"
 divan = "0.1.21"
 hashbrown = "0.17.2"

@@ -359,6 +359,16 @@ unsafe fn hash_bytes_vaes_avx2(bytes: &[u8], seed: u64) -> u64 {
 /// *Note:* Like `ahash` and `gxhash`, [`FastHasher`] is intended for in-memory hashing;
 /// outputs may differ across CPU feature tiers. Use [`hash_bytes_seeded`] when portable
 /// cross-platform hashes are needed.
+///
+/// # Example
+/// ```
+/// use core::hash::BuildHasher;
+/// use mouklib::hash::FastBuildHasher;
+///
+/// let bh = FastBuildHasher::new();
+/// assert_ne!(bh.hash_one(42u64), bh.hash_one(43u64));
+/// assert_ne!(bh.hash_one("hello"), bh.hash_one("world"));
+/// ```
 #[derive(Clone, Debug)]
 pub struct FastHasher {
     state: u64,

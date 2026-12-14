@@ -31,6 +31,12 @@ use core::cmp::Ordering;
 
 /// Uniformly-Collapsing DDSketch (IEEE Access 2020) with strict bounded memory and
 /// provable worst-case relative value accuracy.
+///
+/// # Where It Shines
+/// - **Hard Memory Budgets & Signed Streams:** Unlike classic DDSketch (whose oldest-bucket
+///   collapse breaks tail guarantees) or T-Digest (rank-focused), `UddSketch` enforces a hard
+///   `max_buckets` cap via uniform $\gamma \to \gamma^2$ collapse with provable worst-case
+///   relative value error across positive, zero, and negative numbers, plus exact `merge`.
 #[derive(Clone, Debug)]
 pub struct UddSketch {
     /// Current relative error guarantee $\alpha \in (0, 1)$.

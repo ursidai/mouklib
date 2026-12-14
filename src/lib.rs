@@ -7,7 +7,7 @@
 //! Automatic runtime **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (22 High-Performance Modules)
+//! ## Complete Module Guide (26 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -16,9 +16,9 @@
 //! | [`f14`] | [`f14::F14ValueMap`], [`f14::F14VectorMap`], [`f14::F14Set`] | **Split-Header F14**: zero tombstones (beats `hashbrown` on churn), dense vector scans, dTLB-friendly headers |
 //! | [`elastic`] | [`elastic::ElasticHashMap`] | **Elastic Hashing (Jan 2025)**: $O(1)$ amortized probes at **95%+ load** with zero element reordering |
 //! | [`concurrent`] | [`concurrent::ConcurrentF14U64Map`], [`concurrent::ShardedF14Map`] | **Zero-RMW Optimistic Seqlock F14**: flat multi-core read scaling (**3.65× faster than `scc::HashMap`** at 8 threads) |
-//! | [`cache`] | [`cache::SieveCache`] | **NSDI '24 SIEVE** on F14 + flat slab: immutable `&self` hits, **1.6×–1.8× faster** than `lru` & `quick_cache` |
+//! | [`cache`] | [`cache::SieveCache`], [`cache::S3FifoCache`], [`cache::KangarooCache`] | **NSDI '24 SIEVE** + **SOSP '23 S3-FIFO** (scan-resistant 3-FIFO) + **SOSP '21 Kangaroo** (3×–5× SSD flash-wear reduction) |
 //!
-//! ### Ordered, Learned, Succinct & Prefix Indexes
+//! ### Ordered, Learned, Succinct, Merkle & Prefix Indexes
 //! | Module | Key Types | Where It Shines |
 //! |---|---|---|
 //! | [`stree`] | [`stree::STreeU32`], [`stree::STreeU64`], [`stree::STreeMapU32`] | 64-byte cache-line **AVX-512 Static B+ Tree** (**4.1× faster than `bbtree::get_many`**, **11.5× faster than `std`**) |
@@ -26,6 +26,7 @@
 //! | [`bit_trie`] | [`bit_trie::BitTrie64`] | 64-ary hardware **van Emde Boas Tree**: $O(1)$ `succ`/`pred` (**55× faster than `bbtree`**, **8× faster `contains` than `roaring`**) |
 //! | [`elias_fano`] | [`elias_fano::EliasFano`] | **Succinct Monotone Sequence**: **8.5× smaller than `Vec<u64>`** with BMI2 `pdep` $O(1)$ `get` & `next_geq` |
 //! | [`art`] | [`art::ArtMap`], [`art::ArtIter`] | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc leaves, zero-alloc `range`/`iter`/`prefix_iter`; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
+//! | [`prolly`] | [`prolly::ProllyTree`], [`prolly::blake3_hash`] | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): $O(1)$ CoW branches, $O(\|\Delta\|\log N)$ subtree-skipping `diff` & `three_way_merge`, Merkle proofs |
 //!
 //! ### Streaming Statistics, Quantiles, Cardinality & Sampling
 //! | Module | Key Types | Where It Shines |
@@ -39,13 +40,51 @@
 //! | [`count_min`] | [`count_min::CountMinCu`] | **Conservative-Update Count-Min Sketch**: 5×–10× lower error than classic CMS, mergeable, inner-product estimation |
 //! | [`alias_table`] | [`alias_table::AliasTable`] | **Walker–Vose Alias Table**: $O(n)$ build, **branchless $O(1)$ exact weighted discrete sampling** (~2 ns/sample) |
 //!
-//! ### Probabilistic Filters & SIMD Processing Kernels
+//! ### Sync, Range Filters, Dedup Chunking & Probabilistic Filters
 //! | Module | Key Types / Functions | Where It Shines |
 //! |---|---|---|
+//! | [`reconcile`] | [`reconcile::RatelessEncoder`], [`reconcile::RatelessDecoder`] | **MIT SIGCOMM '24 Rateless IBLT**: 1-RTT streaming set reconciliation in $\approx 1.35\cdot d$ coded symbols without knowing $d$ in advance |
+//! | [`range_filter`] | [`range_filter::GrafiteFilter`], [`range_filter::MementoFilter`] | **SIGMOD '24 Grafite** (static Elias-Fano optimal range filter) + **SIGMOD '25 Memento Filter** (dynamic range filter) — adversary-proof range emptiness |
+//! | [`cdc`] | [`cdc::VramCdc`], [`cdc::FastCdc`] | **USENIX FAST '25 VectorCDC** (AVX-512BW / AVX2 hashless RAM CDC @ 20–60+ GB/s) + **ATC '16 FastCDC** normalized Gear chunking |
 //! | [`filter`] | [`filter::BlockedSimdBloom`], [`filter::BinaryFuse8`], [`filter::BinaryFuse16`] | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**) + ~9-bit/key Binary Fuse (beats `xorf`) |
 //! | [`ops`] | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51 GB/s**), 3-pass 11-11-10 radix sort (**beats `radsort`**), AVX-512 prefix scan |
 //! | [`hash`] | [`hash::DefaultBuildHasher`], [`hash::FastHasher`], [`hash::mix64`] | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` + runtime VAES/AES-NI (**75 GB/s**, beats `foldhash`, `rapidhash`, & `xxh3`) |
-//! | [`prefetch`] | [`prefetch::prefetch_read_l1`], [`prefetch::CacheAligned`] | Cross-platform software prefetching & 64-byte alignment |
+//! | [`prefetch`] | [`prefetch::LeapPrefetcher`], [`prefetch::prefetch_read_l1`], [`prefetch::CacheAligned`] | **ATC '20 Leap** Boyer-Moore $O(1)$ strided WAN/NVMe prefetcher + software prefetching & 64-byte alignment |
+//!
+//! ## Choosing the Right Data Structure
+//! - **Hash Maps:** Use [`f14::F14ValueMap`] for high delete/insert churn or tight tail latency;
+//!   [`f14::F14VectorMap`] for large values or full scans; [`elastic::ElasticHashMap`] when you
+//!   need **95%+ load factor** with zero element movement; [`concurrent::ConcurrentF14U64Map`]
+//!   for read-heavy multi-core `u64` maps.
+//! - **Ordered / Prefix / Merkle Indexes:** Use [`art::ArtMap`] for mutable LSM MemTables and
+//!   shared-prefix byte keys (4.4× faster reads and 1.7× faster writes than `std::BTreeMap`);
+//!   [`prolly::ProllyTree`] when you need **$O(1)$ CoW branching, $O(|\Delta|\log N)$ subtree-skipping
+//!   diff/merge, or BLAKE3 Merkle proofs**; [`stree::STreeU32`] / [`stree::STreeU64`] for
+//!   static SIMD-searched sorted integer arrays; [`pgm::PgmIndex`] for tiny-footprint learned
+//!   indexes; [`elias_fano::EliasFano`] for 4×–10× compressed monotone `u64` sequences;
+//!   [`bit_trie::BitTrie64`] for $O(1)$ `successor`/`predecessor` over `[0, 2^24)`.
+//! - **Caches:** Use [`cache::SieveCache`] for peak throughput on skewed Zipf workloads;
+//!   [`cache::S3FifoCache`] when sequential scans/backups must not evict your hot set;
+//!   [`cache::KangarooCache`] for NVMe/SSD flash caches where reducing write wear (3×–5×) matters.
+//! - **Filters:** Use [`filter::BlockedSimdBloom`] for dynamic point membership (~1.1 ns);
+//!   [`filter::BinaryFuse8`] / [`filter::BinaryFuse16`] for static ~9-bit/key point membership;
+//!   [`range_filter::GrafiteFilter`] for static adversary-proof **range** emptiness (SSTables);
+//!   [`range_filter::MementoFilter`] for dynamic **range** emptiness (MemTables / dirty overlays).
+//! - **Quantiles & Streaming Stats:** Use [`tdigest::TDigest`] for extreme tail precision
+//!   (`p99.9` / `p99.99`) on numeric latencies; [`uddsketch::UddSketch`] for strict bounded
+//!   bucket memory + worst-case relative value error across `+/-` ranges; [`kll::KllSketch`] for
+//!   distribution-free rank-error quantiles on any `Ord + Clone` type; [`ultraloglog::UltraLogLog`]
+//!   for distinct counting (28% smaller than HLL); [`exp_histogram::ExponentialHistogram`] for
+//!   sliding-window counts/sums; [`heavy_hitters::WeightedHeavyHitters`] for Top-$k$ streams;
+//!   [`count_min::CountMinCu`] for point frequencies; [`alias_table::AliasTable`] for $O(1)$ sampling.
+//! - **CDC & Sync:** Use [`cdc::VramCdc`] for 100+ GB/s AVX-512 hashless dedup chunking,
+//!   [`cdc::FastCdc`] for normalized Gear-hash chunking, and [`reconcile::RatelessEncoder`] /
+//!   [`reconcile::RatelessDecoder`] for 1-RTT unknown-delta set reconciliation.
+//!
+//! ## Optional Cargo Features
+//! - **Default (`[]`):** **Zero runtime dependencies** (includes portable spec-exact BLAKE3-256).
+//! - **`blake3`:** Delegates [`prolly::Blake3Hasher`] to the official AVX-512/AVX2 assembly
+//!   `blake3` crate while producing 100% bit-identical Merkle roots.
 //!
 //! ## Quick Example
 //! ```
@@ -84,6 +123,7 @@ pub mod amac;
 pub mod art;
 pub mod bit_trie;
 pub mod cache;
+pub mod cdc;
 pub mod concurrent;
 pub mod count_min;
 pub mod elastic;
@@ -97,6 +137,9 @@ pub mod kll;
 pub mod ops;
 pub mod pgm;
 pub mod prefetch;
+pub mod prolly;
+pub mod range_filter;
+pub mod reconcile;
 pub mod stree;
 pub mod tdigest;
 pub mod uddsketch;

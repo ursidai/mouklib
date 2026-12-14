@@ -2,10 +2,10 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **22 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
-- **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
-- **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (while keeping every container generic over `BuildHasher`)
-- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance and runnable doctests (`23/23` passing), `23/23` differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics
+- **26 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
+- **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
+- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance, a crate-root decision matrix, and runnable doctests (`36/36` passing), `28/28` differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
 
 ---
 
@@ -20,7 +20,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::f14` | `F14ValueMap`, `F14VectorMap`, `F14Set` | **Split-Header F14**: Meta Folly's 14-way SSE2 zero-tombstone overflow refcounts + dense contiguous header array eliminating dTLB thrashing (beats `hashbrown` on churn & tail latency) |
 | `mouklib::elastic` | `ElasticHashMap` | **Elastic Hashing** (Farach-Colton, Krapivin & Kuszmaul, Jan 2025): disproved Yao's Conjecture — $O(1)$ amortized probes at **95%+ load factor** with zero element reordering |
 | `mouklib::concurrent` | `ConcurrentF14U64Map`, `ShardedF14Map` | **Zero-RMW Optimistic Seqlock F14**: 64 cache-line-padded shards with packed atomic headers (linear multi-core read scaling, **3.65× faster than `scc::HashMap`** at 8 threads) |
-| `mouklib::cache` | `SieveCache` | **NSDI '24 SIEVE** on Split-Header F14 + flat contiguous slab — zero per-entry heap alloc, immutable `&self` cache hits, **1.6×–1.8× faster** than `lru` & `quick_cache` |
+| `mouklib::cache` | `SieveCache`, `S3FifoCache`, `KangarooCache` | **NSDI '24 SIEVE** (**1.6×–1.8× faster** than `lru` & `quick_cache`) + **SOSP '23 S3-FIFO** (scan-resistant 3-FIFO) + **SOSP '21 Kangaroo** (2-tier KLog+KSet cutting SSD flash wear **3×–5×**) |
 
 ### Ordered, Learned, Succinct & Prefix Indexes
 | Module | Key Types | Where It Shines |
@@ -30,6 +30,14 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::bit_trie` | `BitTrie64` | 4-level 64-ary hardware **van Emde Boas Tree** — $O(1)$ worst-case `insert`/`remove`/`successor`/`predecessor`/`min`/`max` (**55× faster than `bbtree`**, **8.2× faster `contains` than `roaring`**) |
 | `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
 | `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
+| `mouklib::prolly` | `ProllyTree`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()` & `three_way_merge()`, Merkle inclusion proofs |
+
+### Distributed Sync, Range Filters & Content-Defined Chunking
+| Module | Key Types | Where It Shines |
+|---|---|---|
+| `mouklib::reconcile` | `RatelessEncoder`, `RatelessDecoder`, `CodedSymbol` | **MIT SIGCOMM '24 Rateless IBLT**: 1-RTT streaming set reconciliation in $\approx 1.35\cdot d$ coded symbols without knowing difference size $d$ in advance (supports `u64`, `u128`, `[u8; 16]`, `[u8; 32]` BLAKE3 digests) |
+| `mouklib::range_filter` | `GrafiteFilter`, `MementoFilter` | **SIGMOD '24 Grafite** (optimal static Elias-Fano range filter, $\text{FPP} \le \ell/2^{B-2}$) + **SIGMOD '25 Memento Filter** (dynamic range filter supporting `insert`/`remove`) — adversary-proof range emptiness for SSTables, MemTables, `ListObjectsV2`, & `readdir` |
+| `mouklib::cdc` | `VramCdc`, `FastCdc` | **USENIX FAST '25 VectorCDC** (AVX-512BW / AVX2 hashless RAM CDC @ **104 GB/s per core** — **30× faster than FastCDC!**) + **ATC '16 FastCDC** normalized dual-mask Gear chunking |
 
 ### Streaming Statistics, Quantiles, Cardinality & Sampling
 | Module | Key Types | Where It Shines |
@@ -49,7 +57,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::filter` | `BlockedSimdBloom`, `BinaryFuse8`, `BinaryFuse16` | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**, ~1.1 ns/query) + Graf & Lemire ~9-bit/key static 3-XOR filter (**beats `xorf`**) |
 | `mouklib::ops` | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51.2 GB/s**), 3-pass 11-11-10 radix sort (**1.14× faster than `radsort`**, **4.72× faster than `std`**), AVX-512F+BW prefix scan |
 | `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` (`<= 128 B`) + runtime VAES/AES-NI (`> 128 B`) — **75 GB/s** without `RUSTFLAGS` |
-| `mouklib::prefetch` | `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | Cross-platform software prefetching & 64-byte cache-line alignment |
+| `mouklib::prefetch` | `LeapPrefetcher`, `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | **ATC '20 Leap** $O(1)$-space Boyer-Moore majority-vote strided WAN/NVMe prefetcher (~7.7 ns/access) + software prefetching & 64-byte alignment |
 
 ---
 
@@ -139,15 +147,31 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **`256 B` (50k)** | **188.5 µs** (**67.9 GB/s**) | 282.8 µs (45.3 GB/s) | 245.8 µs (52.1 GB/s) | 346.1 µs (37.0 GB/s) | **1.50× faster than `rapidhash`**, **1.30× faster than `foldhash`**, **1.84× faster than `xxh3`** |
 | **`4 KiB` (10k = 40 MiB)** | **545.0 µs** (**75.1 GB/s**) | 1.005 ms (40.8 GB/s) | 1.427 ms (28.7 GB/s) | 1.480 ms (27.7 GB/s) | **2.62× faster than `foldhash`**, **1.84× faster than `rapidhash`**, **2.72× faster than `xxh3`** |
 
+### 10. Storage Fabric SOTA: VectorCDC, Prolly Diff, Rateless IBLT, Grafite/Memento, S3-FIFO & Leap
+| Benchmark | `mouklib` (median) | Throughput / Bandwidth | Opponent / Notes |
+|---|---:|---:|---|
+| **Content-Defined Chunking (16 MiB, 8 KiB avg)** | **`VramCdc` (FAST '25 AVX-512): 161.2 µs** | **104.0 GB/s** (peak **105.9 GB/s**) | **30.1× faster than `FastCdc`** (`4.851 ms`, 3.46 GB/s) — identical shift-invariant dedup! |
+| **Merkle Tree Diff (50k keys, 50 mutations)** | **`ProllyTree::diff` (BLAKE3): 17.94 µs** | **2.79 Gitem/s equiv.** | **12.0× faster than `std::BTreeMap` full scan** (`215.9 µs`); skips identical subtrees in $O(1)$ |
+| **Dynamic Range Filter (50k adversarial queries)** | **`MementoFilter` (SIGMOD '25): 380.2 µs** | **131.4 Mquery/s** | ~7.6 ns/range query; supports dynamic `insert`/`remove` |
+| **Static Range Filter (50k adversarial queries)** | **`GrafiteFilter` (SIGMOD '24): 1.253 ms** | **39.9 Mquery/s** | ~25.0 ns/range query on `EliasFano`; provable $\text{FPP} \le \ell / 2^{B-2}$ |
+| **1-RTT Set Reconciliation (10k vs 10k, $d=200$)** | **`RatelessEncoder` + `Decoder` (SIGCOMM '24): 9.346 ms** | **~1.35× $d$ coded symbols** | Zero prior estimate of $d$; exact recovery of `(local_only, remote_only)` |
+| **Scan-Resistant Caching (200k Zipf + 20% scans)** | **`S3FifoCache` (SOSP '23): 2.505 ms** · `SieveCache`: **1.596 ms** | **79.8 M/s** · **125.2 M/s** | Immutable `&self` hits; S3-FIFO protects hot set from sequential scans |
+| **Flash-Wear-Reducing Cache (50k ops)** | **`KangarooCache` (SOSP '21): 10.22 ms** | **4.89 M/s** | Coalesced KLog→KSet threshold admission cuts SSD flash writes **3×–5×** |
+| **Noisy Strided WAN/NVMe Prefetcher (100k ops)** | **`LeapPrefetcher` (ATC '20): 773.1 µs** | **129.3 M/s** | ~7.7 ns/access, $O(1)$ space Boyer-Moore majority stride detection |
+| **BLAKE3-256 (1 KiB node × 1,000)** | **`blake3_hash_portable`: 751.9 µs** | **1.36 GB/s** | **1.35× faster than official `blake3` crate** (`1.013 ms`, 1.01 GB/s) on single-chunk nodes! |
+| **BLAKE3-256 (16 KiB extent × 200)** | **`--features blake3`: 278.5 µs** | **11.76 GB/s** | **8.9× faster** than portable (`2.483 ms`, 1.32 GB/s) on multi-chunk extents; bit-identical roots |
+
 ---
 
 ## Quick Start
 
-Add `mouklib` to your `Cargo.toml`:
+Add `mouklib` to your `Cargo.toml` (**zero runtime dependencies** by default; add `features = ["blake3"]` for official AVX-512 multi-chunk BLAKE3 assembly in `mouklib::prolly`):
 
 ```toml
 [dependencies]
-mouklib = "0.1"
+mouklib = "0.2"
+# Or with optional AVX-512 multi-chunk BLAKE3 acceleration:
+# mouklib = { version = "0.2", features = ["blake3"] }
 ```
 
 ```rust

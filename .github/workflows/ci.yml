@@ -28,14 +28,20 @@ jobs:
         with:
           components: clippy
 
-      - name: Run release test suite
-        run: cargo test --release
+      - name: Run release test suite (default zero-dep + all features)
+        run: |
+          cargo test --release
+          cargo test --release --all-features
 
       - name: Run doctests
-        run: cargo test --doc
+        run: |
+          cargo test --doc
+          cargo test --doc --all-features
 
       - name: Clippy (strict)
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Rustdoc (strict)
         run: cargo doc --no-deps
