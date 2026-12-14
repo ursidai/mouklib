@@ -1638,7 +1638,7 @@ mod simd_ops_and_sort {
     #[divan::bench]
     fn hasher_64b_foldhash(bencher: Bencher) {
         let f = &*FIX;
-        let bh = DefaultBuildHasher::default();
+        let bh = foldhash::fast::FixedState::default();
         bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
             let mut s = 0u64;
             for b in &f.bytes_64 {
@@ -1668,6 +1668,195 @@ mod simd_ops_and_sort {
         bencher.counter(ItemsCount::new(f.bytes_64.len())).bench_local(|| {
             let mut s = 0u64;
             for b in &f.bytes_64 {
+                s ^= xxhash_rust::xxh3::xxh3_64(b);
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
+// 10b. Hashers Across Key Sizes: u64, 64B, 256B, 4KiB (FastHasher vs foldhash/rapidhash/xxh3)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod hashers_sota {
+    use super::*;
+    use divan::counter::BytesCount;
+
+    const NU64: usize = 200_000;
+    const N256: usize = 50_000;
+    const N4K: usize = 10_000;
+
+    struct Fixtures {
+        u64s: Vec<u64>,
+        b256: Vec<[u8; 256]>,
+        b4k: Vec<Vec<u8>>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(10_555);
+        let u64s: Vec<u64> = (0..NU64).map(|_| rng.next_u64()).collect();
+        let b256: Vec<[u8; 256]> = (0..N256)
+            .map(|i| {
+                let mut buf = [0u8; 256];
+                buf[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                buf[248..].copy_from_slice(&rng.next_u64().to_le_bytes());
+                buf
+            })
+            .collect();
+        let b4k: Vec<Vec<u8>> = (0..N4K)
+            .map(|i| {
+                let mut buf = vec![0xA5u8; 4096];
+                buf[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                buf[4088..].copy_from_slice(&rng.next_u64().to_le_bytes());
+                buf
+            })
+            .collect();
+        Fixtures { u64s, b256, b4k }
+    });
+
+    #[divan::bench]
+    fn u64_mouklib_fast(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = FastBuildHasher::new();
+        bencher.counter(ItemsCount::new(NU64)).bench_local(|| {
+            let mut s = 0u64;
+            for &x in &f.u64s {
+                s ^= bh.hash_one(x);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn u64_foldhash(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = foldhash::fast::FixedState::default();
+        bencher.counter(ItemsCount::new(NU64)).bench_local(|| {
+            let mut s = 0u64;
+            for &x in &f.u64s {
+                s ^= bh.hash_one(x);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn u64_rapidhash_fast(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = rapidhash::fast::RandomState::default();
+        bencher.counter(ItemsCount::new(NU64)).bench_local(|| {
+            let mut s = 0u64;
+            for &x in &f.u64s {
+                s ^= bh.hash_one(x);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_256_mouklib_fast_vaes(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = FastBuildHasher::new();
+        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b256 {
+                let mut h = bh.build_hasher();
+                h.write(b);
+                s ^= h.finish();
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_256_rapidhash(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b256 {
+                s ^= rapidhash::v3::rapidhash_v3(b);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_256_foldhash(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = foldhash::fast::FixedState::default();
+        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b256 {
+                let mut h = bh.build_hasher();
+                h.write(b);
+                s ^= h.finish();
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_256_xxh3(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(BytesCount::new(N256 * 256)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b256 {
+                s ^= xxhash_rust::xxh3::xxh3_64(b);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_4k_mouklib_fast_vaes(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = FastBuildHasher::new();
+        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b4k {
+                let mut h = bh.build_hasher();
+                h.write(b);
+                s ^= h.finish();
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_4k_rapidhash(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b4k {
+                s ^= rapidhash::v3::rapidhash_v3(b);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_4k_foldhash(bencher: Bencher) {
+        let f = &*FIX;
+        let bh = foldhash::fast::FixedState::default();
+        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b4k {
+                let mut h = bh.build_hasher();
+                h.write(b);
+                s ^= h.finish();
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn bytes_4k_xxh3(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(BytesCount::new(N4K * 4096)).bench_local(|| {
+            let mut s = 0u64;
+            for b in &f.b4k {
                 s ^= xxhash_rust::xxh3::xxh3_64(b);
             }
             black_box(s)

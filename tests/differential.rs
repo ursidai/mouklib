@@ -1674,3 +1674,117 @@ fn count_min_cu_and_alias_table_verification() {
         );
     }
 }
+
+// ============================================================================
+// 19. FastHasher Statistical Avalanche, Collision-Freedom & Uniformity
+// ============================================================================
+
+#[test]
+fn fast_hasher_avalanche_collisions_and_uniformity() {
+    use core::hash::BuildHasher;
+    use mouklib::hash::{FastBuildHasher, hash_bytes_seeded};
+
+    let bh = FastBuildHasher::new();
+    let bh2 = FastBuildHasher::with_seed(0x1234_5678_9ABC_DEF0);
+    let mut rng = Rng::new(0xFA57_4A54);
+
+    // 1. Strict Avalanche Criterion (SAC) on u64 across every input bit 0..64.
+    let samples = 1_000usize;
+    for bit in 0..64 {
+        let mut flipped_total = 0u64;
+        for _ in 0..samples {
+            let x = rng.next_u64();
+            let h0 = bh.hash_one(x);
+            let h1 = bh.hash_one(x ^ (1u64 << bit));
+            flipped_total += (h0 ^ h1).count_ones() as u64;
+        }
+        let avg = flipped_total as f64 / samples as f64;
+        assert!(
+            (28.0..=36.0).contains(&avg),
+            "FastHasher u64 SAC failed on bit {bit}: avg={avg:.2}"
+        );
+    }
+
+    // 2. Byte-slice SAC across EVERY length tier boundary (1..=4096, both portable & VAES/AES-NI).
+    let lengths = [
+        1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 32, 33, 48, 49, 63, 64, 65, 96, 127, 128, 129, 160,
+        192, 255, 256, 300, 1024, 4096,
+    ];
+    for &len in &lengths {
+        let mut buf = vec![0u8; len];
+        for b in &mut buf {
+            *b = rng.next_u32() as u8;
+        }
+        let h_base = {
+            let mut h = bh.build_hasher();
+            h.write(&buf);
+            h.finish()
+        };
+        let p_base = hash_bytes_seeded(&buf, 0);
+
+        // Seed sensitivity check.
+        let h_seed2 = {
+            let mut h = bh2.build_hasher();
+            h.write(&buf);
+            h.finish()
+        };
+        assert_ne!(h_base, h_seed2, "Seed collision at len={len}");
+
+        // Test bit flips at start, middle, and end positions.
+        let positions = [0, len / 2, len - 1];
+        let mut hw_flips = 0u64;
+        let mut port_flips = 0u64;
+        let mut trials = 0u64;
+        for &pos in &positions {
+            for bit in 0..8 {
+                buf[pos] ^= 1u8 << bit;
+                let h_mut = {
+                    let mut h = bh.build_hasher();
+                    h.write(&buf);
+                    h.finish()
+                };
+                let p_mut = hash_bytes_seeded(&buf, 0);
+                hw_flips += (h_base ^ h_mut).count_ones() as u64;
+                port_flips += (p_base ^ p_mut).count_ones() as u64;
+                trials += 1;
+                buf[pos] ^= 1u8 << bit;
+            }
+        }
+        let avg_hw = hw_flips as f64 / trials as f64;
+        let avg_port = port_flips as f64 / trials as f64;
+        assert!(
+            (25.0..=39.0).contains(&avg_hw),
+            "FastHasher byte SAC failed at len={len}: avg_hw={avg_hw:.2}"
+        );
+        assert!(
+            (25.0..=39.0).contains(&avg_port),
+            "hash_bytes_seeded SAC failed at len={len}: avg_port={avg_port:.2}"
+        );
+    }
+
+    // 3. Zero-byte length sensitivity (0..=512 all-zero slices produce distinct hashes).
+    let mut seen = std::collections::HashSet::with_capacity(513);
+    for len in 0..=512usize {
+        let buf = vec![0u8; len];
+        let mut h = bh.build_hasher();
+        h.write(&buf);
+        assert!(seen.insert(h.finish()), "All-zero collision at len={len}");
+    }
+
+    // 4. Tuple prefix-freedom & F14 top-7-bit tag uniformity on sequential integers.
+    assert_ne!(bh.hash_one(("ab", "c")), bh.hash_one(("a", "bc")));
+    let mut tag_counts = [0usize; 128];
+    let n = 128_000u64;
+    for i in 0..n {
+        let h = bh.hash_one(i);
+        tag_counts[(h >> 57) as usize] += 1;
+    }
+    let expected = (n / 128) as f64;
+    for (t, &c) in tag_counts.iter().enumerate() {
+        let rel = ((c as f64) - expected).abs() / expected;
+        assert!(
+            rel < 0.15,
+            "FastHasher top-7-bit skew on sequential u64 at tag {t}: count={c} expected={expected}"
+        );
+    }
+}

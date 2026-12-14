@@ -1,6 +1,6 @@
 [package]
 name = "mouklib"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -10,11 +10,12 @@ repository = "https://github.com/ursidai/mouklib"
 documentation = "https://docs.rs/mouklib"
 keywords = ["data-structures", "simd", "algorithms", "sketches", "f14"]
 categories = ["algorithms", "data-structures", "science"]
+exclude = [".github/"]
 
 [dependencies]
-foldhash = "0.2.0"
 
 [dev-dependencies]
+foldhash = "0.2.0"
 divan = "0.1.21"
 hashbrown = "0.17.2"
 indexmap = "2.15.0"

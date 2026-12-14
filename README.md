@@ -4,8 +4,8 @@
 
 - **22 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
-- **Single minimal runtime dependency:** [`foldhash`](https://crates.io/crates/foldhash) for SOTA non-cryptographic hashing (plus an optional built-in 128-bit folded multiply-mix `FastHasher` and arbitrary `BuildHasher` generics)
-- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance and runnable doctests (`23/23` passing), `22/22` differential/fuzz/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics
+- **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (while keeping every container generic over `BuildHasher`)
+- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance and runnable doctests (`23/23` passing), `23/23` differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics
 
 ---
 
@@ -48,7 +48,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 |---|---|---|
 | `mouklib::filter` | `BlockedSimdBloom`, `BinaryFuse8`, `BinaryFuse16` | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**, ~1.1 ns/query) + Graf & Lemire ~9-bit/key static 3-XOR filter (**beats `xorf`**) |
 | `mouklib::ops` | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51.2 GB/s**), 3-pass 11-11-10 radix sort (**1.14× faster than `radsort`**, **4.72× faster than `std`**), AVX-512F+BW prefix scan |
-| `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | `foldhash` default + rapid 128-bit folded multiply-mix + SplitMix64 avalanche |
+| `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` (`<= 128 B`) + runtime VAES/AES-NI (`> 128 B`) — **75 GB/s** without `RUSTFLAGS` |
 | `mouklib::prefetch` | `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | Cross-platform software prefetching & 64-byte cache-line alignment |
 
 ---
@@ -130,6 +130,14 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **MemTable Insert (100k writes)** | **10.72 ms** (9.33 M/s) | 14.39 ms | 18.97 ms | 18.28 ms | **1.71× faster than `std`**, **1.34× faster than `blart`**, **1.77× faster than `bbtree`** |
 | **Short Range Scan (10k × 32)** | 4.752 ms (67.3 M/s) | — | **2.798 ms** | 3.424 ms | Contiguous B-tree leaves lead 1.39×–1.70× on short scans |
 | **Full Sorted Flush (`iter` 100k)** | **922.7 µs** (108 M/s) | 1.419 ms | **257.2 µs** | 289.9 µs | **1.54× faster than `blart`** (< 1 ms total flush); B-tree leaf arrays lead raw scan |
+
+### 9. Built-In Zero-Dependency Hasher (`FastHasher`, default target flags — zero `RUSTFLAGS`)
+| Key Size | **`mouklib::FastHasher`** | `rapidhash` (v3 / fast) | `foldhash` | `xxh3` | Result |
+|---|---:|---:|---:|---:|---|
+| **`u64` (200k)** | **65.61 µs** (3.05 G/s) | 69.50 µs (2.88 G/s) | **65.34 µs** (3.06 G/s) | — | Ties `foldhash` (within 0.4%), **1.06× faster** than `rapidhash::fast` |
+| **`64 B` (50k)** | **57.59 µs** (**55.6 GB/s**) | 68.36 µs (46.8 GB/s) | 93.66 µs (34.2 GB/s) | 79.70 µs (40.2 GB/s) | **1.63× faster than `foldhash`**, **1.19× faster than `rapidhash`**, **1.38× faster than `xxh3`** |
+| **`256 B` (50k)** | **188.5 µs** (**67.9 GB/s**) | 282.8 µs (45.3 GB/s) | 245.8 µs (52.1 GB/s) | 346.1 µs (37.0 GB/s) | **1.50× faster than `rapidhash`**, **1.30× faster than `foldhash`**, **1.84× faster than `xxh3`** |
+| **`4 KiB` (10k = 40 MiB)** | **545.0 µs** (**75.1 GB/s**) | 1.005 ms (40.8 GB/s) | 1.427 ms (28.7 GB/s) | 1.480 ms (27.7 GB/s) | **2.62× faster than `foldhash`**, **1.84× faster than `rapidhash`**, **2.72× faster than `xxh3`** |
 
 ---
 

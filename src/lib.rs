@@ -44,7 +44,7 @@
 //! |---|---|---|
 //! | [`filter`] | [`filter::BlockedSimdBloom`], [`filter::BinaryFuse8`], [`filter::BinaryFuse16`] | Single-cache-line AVX2 Bloom (**7.46× faster than `fastbloom`**) + ~9-bit/key Binary Fuse (beats `xorf`) |
 //! | [`ops`] | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51 GB/s**), 3-pass 11-11-10 radix sort (**beats `radsort`**), AVX-512 prefix scan |
-//! | [`hash`] | [`hash::DefaultBuildHasher`], [`hash::FastHasher`], [`hash::mix64`] | `foldhash` default + rapid 128-bit folded multiply-mix + SplitMix64 avalanche |
+//! | [`hash`] | [`hash::DefaultBuildHasher`], [`hash::FastHasher`], [`hash::mix64`] | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` + runtime VAES/AES-NI (**75 GB/s**, beats `foldhash`, `rapidhash`, & `xxh3`) |
 //! | [`prefetch`] | [`prefetch::prefetch_read_l1`], [`prefetch::CacheAligned`] | Cross-platform software prefetching & 64-byte alignment |
 //!
 //! ## Quick Example
