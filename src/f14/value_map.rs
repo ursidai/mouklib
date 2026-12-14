@@ -137,7 +137,7 @@ impl<K, V, S> F14ValueMap<K, V, S> {
         self.len == 0
     }
 
-    /// Maximum number of elements the map can hold before growing (85.7% load factor).
+    /// Maximum number of elements the map can hold before growing (`9 / 14 = 64.3%` load factor).
     #[inline(always)]
     pub fn capacity(&self) -> usize {
         self.headers.len() * MAX_LOAD_PER_CHUNK
@@ -296,7 +296,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14ValueMap<K, V, S> {
         None
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
@@ -309,12 +309,13 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14ValueMap<K, V, S> {
         let h = hash_one(&self.hash_builder, key);
         let tag = make_tag(h);
         let mask = n_chunks - 1;
-        let stride = make_stride(h);
         let mut c_idx = (h as usize) & mask;
 
-        for _ in 0..n_chunks {
-            let hdr = unsafe { self.headers.get_unchecked(c_idx) };
-            let mut m = hdr.match_tag(tag);
+        // Fast path: check home chunk first (95%+ of all lookups finish here!).
+        // SAFETY: `c_idx <= mask < n_chunks`.
+        let hdr0 = unsafe { self.headers.get_unchecked(c_idx) };
+        let mut m = hdr0.match_tag(tag);
+        if m != 0 {
             while m != 0 {
                 let s = m.trailing_zeros() as usize;
                 m &= m - 1;
@@ -326,12 +327,75 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14ValueMap<K, V, S> {
                     return Some(&mut unsafe { self.slots.get_unchecked_mut(c_idx).get_mut(s) }.1);
                 }
             }
+        }
+        if !hdr0.has_overflow() {
+            return None;
+        }
+
+        let stride = make_stride(h);
+        for _ in 1..n_chunks {
+            c_idx = c_idx.wrapping_add(stride) & mask;
+            let hdr = unsafe { self.headers.get_unchecked(c_idx) };
+            let mut om = hdr.match_tag(tag);
+            while om != 0 {
+                let s = om.trailing_zeros() as usize;
+                om &= om - 1;
+                if unsafe { self.slots.get_unchecked(c_idx).get_ref(s) }
+                    .0
+                    .borrow()
+                    == key
+                {
+                    return Some(&mut unsafe { self.slots.get_unchecked_mut(c_idx).get_mut(s) }.1);
+                }
+            }
             if !hdr.has_overflow() {
                 return None;
             }
-            c_idx = c_idx.wrapping_add(stride) & mask;
         }
         None
+    }
+
+    /// Retains only the elements specified by the predicate, decrementing F14 overflow
+    /// counters cleanly for every removed entry (zero tombstones).
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        let n_chunks = self.headers.len();
+        if self.len == 0 || n_chunks == 0 {
+            return;
+        }
+        let mask = n_chunks - 1;
+        for c_idx in 0..n_chunks {
+            let mut occ = unsafe { self.headers.get_unchecked(c_idx) }.match_occupied();
+            while occ != 0 {
+                let s = occ.trailing_zeros() as usize;
+                occ &= occ - 1;
+                let keep = {
+                    let kv = unsafe { self.slots.get_unchecked_mut(c_idx).get_mut(s) };
+                    f(&kv.0, &mut kv.1)
+                };
+                if !keep {
+                    let kv = unsafe { self.slots.get_unchecked_mut(c_idx).take(s) };
+                    let hdr = unsafe { self.headers.get_unchecked_mut(c_idx) };
+                    hdr.tags[s] = 0;
+                    hdr.occupied -= 1;
+                    self.len -= 1;
+
+                    let h = hash_one(&self.hash_builder, &kv.0);
+                    let home = (h as usize) & mask;
+                    if home != c_idx {
+                        let stride = make_stride(h);
+                        let mut walk = home;
+                        while walk != c_idx {
+                            unsafe { self.headers.get_unchecked_mut(walk) }.dec_overflow();
+                            walk = walk.wrapping_add(stride) & mask;
+                        }
+                    }
+                    drop(kv);
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -385,9 +449,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14ValueMap<K, V, S> {
 
         // General path: home chunk either has overflow or is full.
         let stride = make_stride(h);
-        let mut first_empty: Option<(usize, usize, usize)> = hdr0
-            .first_empty_slot()
-            .map(|s| (home, s, 0usize));
+        let mut first_empty: Option<(usize, usize, usize)> =
+            hdr0.first_empty_slot().map(|s| (home, s, 0usize));
         let mut c_idx = home.wrapping_add(stride) & mask;
 
         for depth in 1..n_chunks {
@@ -610,9 +673,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14ValueMap<K, V, S> {
                 masks[j] = m;
                 if m != 0 {
                     let s = m.trailing_zeros() as usize;
-                    prefetch_read_l1(unsafe {
-                        self.slots.get_unchecked(c).0.as_ptr().add(s)
-                    });
+                    prefetch_read_l1(unsafe { self.slots.get_unchecked(c).0.as_ptr().add(s) });
                 }
             }
             // Stage 3: Verify matched keys (and rare overflow chains).
@@ -633,9 +694,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14ValueMap<K, V, S> {
                         }
                     }
                 }
-                if found.is_none()
-                    && unsafe { self.headers.get_unchecked(c_idx) }.has_overflow()
-                {
+                if found.is_none() && unsafe { self.headers.get_unchecked(c_idx) }.has_overflow() {
                     let h = hashes[j];
                     let tag = make_tag(h);
                     let stride = make_stride(h);
@@ -813,6 +872,17 @@ impl<'a, K, V, S> Entry<'a, K, V, S> {
     }
 
     #[inline]
+    pub fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        match self {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(V::default()),
+        }
+    }
+
+    #[inline]
     pub fn and_modify<F: FnOnce(&mut V)>(mut self, f: F) -> Self {
         if let Entry::Occupied(ref mut e) = self {
             f(e.get_mut());
@@ -833,12 +903,24 @@ pub struct OccupiedEntry<'a, K, V, S = DefaultBuildHasher> {
 impl<'a, K, V, S> OccupiedEntry<'a, K, V, S> {
     #[inline]
     pub fn key(&self) -> &K {
-        &unsafe { self.map.slots.get_unchecked(self.chunk_idx).get_ref(self.slot_idx) }.0
+        &unsafe {
+            self.map
+                .slots
+                .get_unchecked(self.chunk_idx)
+                .get_ref(self.slot_idx)
+        }
+        .0
     }
 
     #[inline]
     pub fn get(&self) -> &V {
-        &unsafe { self.map.slots.get_unchecked(self.chunk_idx).get_ref(self.slot_idx) }.1
+        &unsafe {
+            self.map
+                .slots
+                .get_unchecked(self.chunk_idx)
+                .get_ref(self.slot_idx)
+        }
+        .1
     }
 
     #[inline]
@@ -1219,6 +1301,18 @@ impl<K: Eq + Hash, S: BuildHasher> F14Set<K, S> {
         Self {
             map: F14ValueMap::with_hasher(hash_builder),
         }
+    }
+
+    #[inline]
+    pub fn with_capacity_and_hasher(capacity: usize, hash_builder: S) -> Self {
+        Self {
+            map: F14ValueMap::with_capacity_and_hasher(capacity, hash_builder),
+        }
+    }
+
+    /// Retains only the elements specified by the predicate.
+    pub fn retain<F: FnMut(&K) -> bool>(&mut self, mut f: F) {
+        self.map.retain(|k, _| f(k));
     }
 
     #[inline]

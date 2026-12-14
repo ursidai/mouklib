@@ -152,6 +152,12 @@ impl<K, V, S> F14VectorMap<K, V, S> {
         self.entries.get(index)
     }
 
+    /// Mutable value access to the `i`-th stored entry in $O(1)$ (key remains immutable).
+    #[inline(always)]
+    pub fn get_index_mut(&mut self, index: usize) -> Option<(&K, &mut V)> {
+        self.entries.get_mut(index).map(|(k, v)| (&*k, v))
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -165,6 +171,12 @@ impl<K, V, S> F14VectorMap<K, V, S> {
         self.entries.iter()
     }
 
+    /// Mutable contiguous slice iteration over `(&K, &mut V)` in dense vector order.
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (&K, &mut V)> {
+        self.entries.iter_mut().map(|(k, v)| (&*k, v))
+    }
+
     #[inline]
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> {
         self.entries.iter().map(|(k, _)| k)
@@ -174,11 +186,21 @@ impl<K, V, S> F14VectorMap<K, V, S> {
     pub fn values(&self) -> impl ExactSizeIterator<Item = &V> {
         self.entries.iter().map(|(_, v)| v)
     }
+
+    /// Mutable contiguous slice iteration over values in dense vector order.
+    #[inline]
+    pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut V> {
+        self.entries.iter_mut().map(|(_, v)| v)
+    }
 }
 
 impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
     pub fn reserve(&mut self, additional: usize) {
-        let needed = self.entries.len().checked_add(additional).expect("overflow");
+        let needed = self
+            .entries
+            .len()
+            .checked_add(additional)
+            .expect("overflow");
         self.entries.reserve(additional);
         if needed > self.capacity() {
             self.rehash(chunks_for_capacity(needed));
@@ -216,7 +238,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
         self.find_entry_index(key).is_some()
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_entry_index<Q>(&self, key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
@@ -229,16 +251,32 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
         let h = hash_one(&self.hash_builder, key);
         let tag = make_tag(h);
         let mask = n_chunks - 1;
-        let stride = make_stride(h);
         let mut c_idx = (h as usize) & mask;
 
-        for _ in 0..n_chunks {
+        // Fast path: check home chunk first.
+        let chunk0 = unsafe { self.chunks.get_unchecked(c_idx) };
+        let mut m = chunk0.header.match_tag(tag);
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let e_idx = chunk0.indices[s] as usize;
+            if unsafe { self.entries.get_unchecked(e_idx) }.0.borrow() == key {
+                return Some(e_idx);
+            }
+        }
+        if !chunk0.header.has_overflow() {
+            return None;
+        }
+
+        let stride = make_stride(h);
+        for _ in 1..n_chunks {
+            c_idx = c_idx.wrapping_add(stride) & mask;
             // SAFETY: `c_idx < n_chunks`.
             let chunk = unsafe { self.chunks.get_unchecked(c_idx) };
-            let mut m = chunk.header.match_tag(tag);
-            while m != 0 {
-                let s = m.trailing_zeros() as usize;
-                m &= m - 1;
+            let mut om = chunk.header.match_tag(tag);
+            while om != 0 {
+                let s = om.trailing_zeros() as usize;
+                om &= om - 1;
                 let e_idx = chunk.indices[s] as usize;
                 // SAFETY: `e_idx < self.entries.len()`.
                 if unsafe { self.entries.get_unchecked(e_idx) }.0.borrow() == key {
@@ -248,9 +286,87 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
             if !chunk.header.has_overflow() {
                 return None;
             }
-            c_idx = c_idx.wrapping_add(stride) & mask;
         }
         None
+    }
+
+    /// Retains only entries matching `f(&k, &mut v)` via contiguous slice scan and
+    /// $O(1)$ swap-remove (zero hashing for retained entries, deterministic swap-remove order).
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        let n_chunks = self.chunks.len();
+        if self.entries.is_empty() || n_chunks == 0 {
+            return;
+        }
+        let mask = n_chunks - 1;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let keep = {
+                let (k, v) = unsafe { self.entries.get_unchecked_mut(i) };
+                f(k, v)
+            };
+            if keep {
+                i += 1;
+                continue;
+            }
+            // Locate entry `i` in index chunks by tag + exact entry index (zero `K::eq`!).
+            let h = hash_one(&self.hash_builder, &self.entries[i].0);
+            let tag = make_tag(h);
+            let stride = make_stride(h);
+            let home = (h as usize) & mask;
+            let mut c_idx = home;
+            let target_idx = i as u32;
+            for depth in 0..n_chunks {
+                let chunk = unsafe { self.chunks.get_unchecked_mut(c_idx) };
+                let mut m = chunk.header.match_tag(tag);
+                let mut found_slot = None;
+                while m != 0 {
+                    let s = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if chunk.indices[s] == target_idx {
+                        found_slot = Some(s);
+                        break;
+                    }
+                }
+                if let Some(s) = found_slot {
+                    chunk.clear_slot(s);
+                    let mut walk = home;
+                    for _ in 0..depth {
+                        unsafe { self.chunks.get_unchecked_mut(walk) }
+                            .header
+                            .dec_overflow();
+                        walk = walk.wrapping_add(stride) & mask;
+                    }
+                    break;
+                }
+                c_idx = c_idx.wrapping_add(stride) & mask;
+            }
+
+            let old_last_idx = (self.entries.len() - 1) as u32;
+            self.entries.swap_remove(i);
+
+            if i < self.entries.len() {
+                let moved_h = hash_one(&self.hash_builder, &self.entries[i].0);
+                let moved_tag = make_tag(moved_h);
+                let moved_stride = make_stride(moved_h);
+                let mut mc = (moved_h as usize) & mask;
+                'patch: loop {
+                    let mchunk = unsafe { self.chunks.get_unchecked_mut(mc) };
+                    let mut mm = mchunk.header.match_tag(moved_tag);
+                    while mm != 0 {
+                        let ms = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        if mchunk.indices[ms] == old_last_idx {
+                            mchunk.indices[ms] = target_idx;
+                            break 'patch;
+                        }
+                    }
+                    mc = mc.wrapping_add(moved_stride) & mask;
+                }
+            }
+        }
     }
 
     /// Insert `(key, value)`, returning the previous value if `key` already existed.
@@ -414,7 +530,10 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
             }
 
             // SAFETY: `c_idx < n_chunks`.
-            if !unsafe { self.chunks.get_unchecked(c_idx) }.header.has_overflow() {
+            if !unsafe { self.chunks.get_unchecked(c_idx) }
+                .header
+                .has_overflow()
+            {
                 return None;
             }
             c_idx = c_idx.wrapping_add(stride) & mask;
@@ -498,7 +617,10 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
 enum VectorProbeStage {
     WaitChunk,
     ScanChunk,
-    VerifyEntry { entry_idx: usize, remaining_mask: u32 },
+    VerifyEntry {
+        entry_idx: usize,
+        remaining_mask: u32,
+    },
 }
 
 struct F14VectorProbeJob<'a, 'q, K, V, Q: ?Sized> {

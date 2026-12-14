@@ -16,7 +16,7 @@
 //! | [`f14`] | [`f14::F14ValueMap`], [`f14::F14VectorMap`], [`f14::F14Set`] | **Split-Header F14**: zero tombstones (beats `hashbrown` on churn), dense vector scans, dTLB-friendly headers |
 //! | [`elastic`] | [`elastic::ElasticHashMap`] | **Elastic Hashing (Jan 2025)**: $O(1)$ amortized probes at **95%+ load** with zero element reordering |
 //! | [`concurrent`] | [`concurrent::ConcurrentF14U64Map`], [`concurrent::ShardedF14Map`] | **Zero-RMW Optimistic Seqlock F14**: flat multi-core read scaling (**3.65× faster than `scc::HashMap`** at 8 threads) |
-//! | [`cache`] | [`cache::SieveCache`], [`cache::S3FifoCache`], [`cache::KangarooCache`] | **NSDI '24 SIEVE** + **SOSP '23 S3-FIFO** (scan-resistant 3-FIFO) + **SOSP '21 Kangaroo** (3×–5× SSD flash-wear reduction) |
+//! | [`cache`] | [`cache::SieveCache`], [`cache::WeightedSieveCache`], [`cache::S3FifoCache`], [`cache::WeightedS3FifoCache`], [`cache::KangarooCache`] | `Sync` **NSDI '24 SIEVE** + **SOSP '23 S3-FIFO** (count- and byte-weighted) + $O(1)$-indexed **SOSP '21 Kangaroo** |
 //!
 //! ### Ordered, Learned, Succinct, Merkle & Prefix Indexes
 //! | Module | Key Types | Where It Shines |

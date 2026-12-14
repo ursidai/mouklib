@@ -110,7 +110,9 @@ fn f14_value_map_differential_and_churn() {
             assert_eq!(map.get(&k), reference.get(&k));
         } else {
             let delta = rng.next_u64() % 100;
-            *map.entry(k).and_modify(|x| *x = x.wrapping_add(delta)).or_insert(delta) += 1;
+            *map.entry(k)
+                .and_modify(|x| *x = x.wrapping_add(delta))
+                .or_insert(delta) += 1;
             *reference
                 .entry(k)
                 .and_modify(|x| *x = x.wrapping_add(delta))
@@ -196,7 +198,11 @@ fn f14_value_map_drop_and_leak_safety() {
         }
         // `it` drops here and must drop remaining 350 items!
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "Memory leak in F14ValueMap!");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "Memory leak in F14ValueMap!"
+    );
 }
 
 #[test]
@@ -297,7 +303,11 @@ fn sieve_cache_semantics_and_drop_safety() {
             assert_eq!(live.load(Ordering::Relaxed), c.len());
         }
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "Memory leak in SieveCache!");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "Memory leak in SieveCache!"
+    );
 }
 
 // ============================================================================
@@ -307,7 +317,9 @@ fn sieve_cache_semantics_and_drop_safety() {
 #[test]
 fn stree_u32_and_u64_exact_match_across_all_boundaries() {
     let mut rng = Rng::new(0x57EE_0032);
-    let sizes = [0, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 257, 4096, 4097, 20_000];
+    let sizes = [
+        0, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 257, 4096, 4097, 20_000,
+    ];
 
     for &n in &sizes {
         let mut data: Vec<u32> = (0..n).map(|_| rng.next_u32()).collect();
@@ -554,7 +566,10 @@ fn art_map_differential_prefixes_growth_shrink_and_amac() {
         b"https://example.org/api/v1/users/profile/settings/alpha",
     ];
     for (i, &k) in special_keys.iter().enumerate() {
-        assert_eq!(art.insert(k, i as u64), reference.insert(k.to_vec(), i as u64));
+        assert_eq!(
+            art.insert(k, i as u64),
+            reference.insert(k.to_vec(), i as u64)
+        );
     }
 
     // Force Node4 -> Node16 -> Node48 -> Node256 promotion on a single branch!
@@ -609,7 +624,12 @@ fn art_map_differential_prefixes_growth_shrink_and_amac() {
     assert_eq!(art_ordered, ref_ordered);
 
     // Prefix scan check!
-    for p in ["users/", "orders/2026/", "https://example.com/api/v1/", "nonexistent/"] {
+    for p in [
+        "users/",
+        "orders/2026/",
+        "https://example.com/api/v1/",
+        "nonexistent/",
+    ] {
         let got: Vec<(Vec<u8>, u64)> = art
             .prefix_scan(p.as_bytes())
             .into_iter()
@@ -674,7 +694,12 @@ fn art_map_differential_prefixes_growth_shrink_and_amac() {
 
     // Test all bound combinations (Included/Excluded/Unbounded) against BTreeMap::range.
     use std::ops::Bound;
-    type BoundCase<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>, Bound<Vec<u8>>, Bound<Vec<u8>>);
+    type BoundCase<'a> = (
+        Bound<&'a [u8]>,
+        Bound<&'a [u8]>,
+        Bound<Vec<u8>>,
+        Bound<Vec<u8>>,
+    );
     for a in &probe_keys[..12] {
         for b in &probe_keys[..12] {
             if a <= b {
@@ -710,8 +735,10 @@ fn art_map_differential_prefixes_growth_shrink_and_amac() {
                         assert_eq!(art.range((*sa, *eb)).count(), 0);
                         continue;
                     }
-                    let got: Vec<(Vec<u8>, u64)> =
-                        art.range((*sa, *eb)).map(|(k, &v)| (k.to_vec(), v)).collect();
+                    let got: Vec<(Vec<u8>, u64)> = art
+                        .range((*sa, *eb))
+                        .map(|(k, &v)| (k.to_vec(), v))
+                        .collect();
                     let exp: Vec<(Vec<u8>, u64)> = reference
                         .range((ra.clone(), rb.clone()))
                         .map(|(k, &v)| (k.clone(), v))
@@ -797,8 +824,13 @@ fn art_map_drop_leak_clone_deep_stack_and_special_value_types() {
         let cloned = art.clone();
         assert_eq!(live.load(Ordering::Relaxed), art.len() + cloned.len());
         assert_eq!(
-            art.iter().map(|(k, v)| (k.to_vec(), v.id)).collect::<Vec<_>>(),
-            cloned.iter().map(|(k, v)| (k.to_vec(), v.id)).collect::<Vec<_>>()
+            art.iter()
+                .map(|(k, v)| (k.to_vec(), v.id))
+                .collect::<Vec<_>>(),
+            cloned
+                .iter()
+                .map(|(k, v)| (k.to_vec(), v.id))
+                .collect::<Vec<_>>()
         );
         drop(cloned);
         assert_eq!(live.load(Ordering::Relaxed), art.len());
@@ -888,7 +920,10 @@ fn filters_zero_false_negatives_and_empirical_fpr() {
     assert!(batch_hits.iter().all(|&b| b));
     let fp_bloom = absent.iter().filter(|&&k| bloom.contains(&k)).count();
     let fpr_bloom = fp_bloom as f64 / absent.len() as f64;
-    assert!(fpr_bloom < 0.025, "BlockedSimdBloom FPR too high: {fpr_bloom}");
+    assert!(
+        fpr_bloom < 0.025,
+        "BlockedSimdBloom FPR too high: {fpr_bloom}"
+    );
 
     // BinaryFuse8 (including duplicate input keys!)
     let mut keys_with_dups = keys.clone();
@@ -930,7 +965,9 @@ fn filters_zero_false_negatives_and_empirical_fpr() {
 #[test]
 fn ops_filter_partition_intersect_radix_sort_and_prefix_sum() {
     let mut rng = Rng::new(0x0F50_51AD);
-    let lengths = [0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1000, 20_003];
+    let lengths = [
+        0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1000, 20_003,
+    ];
 
     for &n in &lengths {
         let data: Vec<u32> = (0..n)
@@ -974,7 +1011,11 @@ fn ops_filter_partition_intersect_radix_sort_and_prefix_sum() {
             .filter(|(i, _)| (bitmask[i >> 6] & (1u64 << (i & 63))) != 0)
             .map(|(_, &x)| x)
             .collect();
-        assert_eq!(&out[..k_cm], exp_cm.as_slice(), "compress_u32_by_bitmask n={n}");
+        assert_eq!(
+            &out[..k_cm],
+            exp_cm.as_slice(),
+            "compress_u32_by_bitmask n={n}"
+        );
 
         // Two-way partition
         let mut part = data.clone();
@@ -985,7 +1026,10 @@ fn ops_filter_partition_intersect_radix_sort_and_prefix_sum() {
         let mut sorted_orig = data.clone();
         sorted_part.sort_unstable();
         sorted_orig.sort_unstable();
-        assert_eq!(sorted_part, sorted_orig, "partition multiset mismatch n={n}");
+        assert_eq!(
+            sorted_part, sorted_orig,
+            "partition multiset mismatch n={n}"
+        );
 
         // Radix sort u32 & i32
         let mut r32 = data.clone();
@@ -1112,10 +1156,7 @@ fn tdigest_tail_accuracy_and_associative_merge() {
     // Verify CDF inverse consistency.
     let p99 = td.quantile(0.99);
     let cdf_at_p99 = td.cdf(p99);
-    assert!(
-        (cdf_at_p99 - 0.99).abs() < 0.005,
-        "CDF(p99) = {cdf_at_p99}"
-    );
+    assert!((cdf_at_p99 - 0.99).abs() < 0.005, "CDF(p99) = {cdf_at_p99}");
 
     // Verify associative parallel merge matches single-digest accuracy!
     let mut td_a = TDigest::new(150.0);
@@ -1179,7 +1220,10 @@ fn ultraloglog_accuracy_across_orders_of_magnitude_and_merge() {
         combined.add(&x);
     }
     a.merge(&b);
-    assert_eq!(a, combined, "UltraLogLog merge must be an exact homomorphism!");
+    assert_eq!(
+        a, combined,
+        "UltraLogLog merge must be an exact homomorphism!"
+    );
 }
 
 // ============================================================================
@@ -1273,7 +1317,10 @@ fn elastic_hashmap_95_percent_load_differential_and_drop() {
     }
     for i in 0..15_000u64 {
         let k = rng.next_u64();
-        assert_eq!(emap.insert(k, i + 100_000), reference.insert(k, i + 100_000));
+        assert_eq!(
+            emap.insert(k, i + 100_000),
+            reference.insert(k, i + 100_000)
+        );
     }
 
     assert_eq!(emap.len(), reference.len());
@@ -1302,7 +1349,11 @@ fn elastic_hashmap_95_percent_load_differential_and_drop() {
         }
         assert_eq!(live.load(Ordering::Relaxed), 400);
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "Memory leak in ElasticHashMap!");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "Memory leak in ElasticHashMap!"
+    );
 }
 
 // ============================================================================
@@ -1410,7 +1461,9 @@ fn uddsketch_signed_collapse_and_merge_guarantees() {
 
     let alpha = udd.current_alpha();
     for &q in &[0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 0.999] {
-        let exact = sorted[((q * (n as f64)).ceil() as usize).saturating_sub(1).min(n - 1)];
+        let exact = sorted[((q * (n as f64)).ceil() as usize)
+            .saturating_sub(1)
+            .min(n - 1)];
         let est = udd.quantile(q);
         if exact.abs() > 1e-6 {
             let rel_err = (est - exact).abs() / exact.abs();
@@ -1633,7 +1686,11 @@ fn count_min_cu_and_alias_table_verification() {
     let mut cms_b = CountMinCu::with_error(0.001, 0.01);
     let mut exact: HashMap<u64, u64> = HashMap::new();
     for i in 0..20_000u64 {
-        let k = if i % 4 == 0 { i % 10 } else { 100 + (i % 5_000) };
+        let k = if i % 4 == 0 {
+            i % 10
+        } else {
+            100 + (i % 5_000)
+        };
         let w = 1 + (i % 5);
         if i % 2 == 0 {
             cms_a.add(&k, w);
@@ -1646,7 +1703,10 @@ fn count_min_cu_and_alias_table_verification() {
     let eps_bound = (cms_a.total_weight() as f64 * 0.002) as u64 + 10;
     for (&k, &true_w) in &exact {
         let est = cms_a.estimate(&k);
-        assert!(est >= true_w, "CountMinCu underestimated key {k}: {est} < {true_w}");
+        assert!(
+            est >= true_w,
+            "CountMinCu underestimated key {k}: {est} < {true_w}"
+        );
         assert!(
             est - true_w <= eps_bound,
             "CountMinCu error too large for key {k}: est={est} true={true_w}"
@@ -1802,14 +1862,27 @@ fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
     for &len in &[0usize, 1, 63, 64, 65, 1023, 1024, 1025, 2048, 4096, 16_385] {
         let buf: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let expected = *blake3::hash(&buf).as_bytes();
-        assert_eq!(blake3_hash_portable(&buf), expected, "portable BLAKE3 mismatch at len={len}");
-        assert_eq!(blake3_hash(&buf), expected, "blake3_hash mismatch at len={len}");
+        assert_eq!(
+            blake3_hash_portable(&buf),
+            expected,
+            "portable BLAKE3 mismatch at len={len}"
+        );
+        assert_eq!(
+            blake3_hash(&buf),
+            expected,
+            "blake3_hash mismatch at len={len}"
+        );
     }
 
     // 2. Strict history-independence across sorted, reverse, random permutations & insert+delete!
     let n = 400usize;
     let items: Vec<(Vec<u8>, u64)> = (0..n)
-        .map(|i| (format!("dir/{:02}/file_{:04}.dat", i % 16, i).into_bytes(), i as u64 * 13))
+        .map(|i| {
+            (
+                format!("dir/{:02}/file_{:04}.dat", i % 16, i).into_bytes(),
+                i as u64 * 13,
+            )
+        })
         .collect();
 
     let mut sorted_items = items.clone();
@@ -1827,13 +1900,21 @@ fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
     for (k, v) in &sorted_items {
         t_sorted.insert(k, *v);
     }
-    assert_eq!(t_sorted.root_hash(), expected_root, "sorted insert root mismatch");
+    assert_eq!(
+        t_sorted.root_hash(),
+        expected_root,
+        "sorted insert root mismatch"
+    );
 
     let mut t_rev = ProllyTree::with_fanout_bits(3);
     for (k, v) in sorted_items.iter().rev() {
         t_rev.insert(k, *v);
     }
-    assert_eq!(t_rev.root_hash(), expected_root, "reverse insert root mismatch");
+    assert_eq!(
+        t_rev.root_hash(),
+        expected_root,
+        "reverse insert root mismatch"
+    );
 
     let mut rng = Rng::new(0x9401_1700);
     for trial in 0..3 {
@@ -1892,7 +1973,10 @@ fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
     let mut exp_diff = Vec::new();
     for (k, &v) in &ref_base {
         match ref_ours.get(k) {
-            None => exp_diff.push(ProllyDiff::Removed { key: k.clone(), old: v }),
+            None => exp_diff.push(ProllyDiff::Removed {
+                key: k.clone(),
+                old: v,
+            }),
             Some(&nv) if nv != v => exp_diff.push(ProllyDiff::Modified {
                 key: k.clone(),
                 old: v,
@@ -1903,7 +1987,10 @@ fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
     }
     for (k, &v) in &ref_ours {
         if !ref_base.contains_key(k) {
-            exp_diff.push(ProllyDiff::Added { key: k.clone(), new: v });
+            exp_diff.push(ProllyDiff::Added {
+                key: k.clone(),
+                new: v,
+            });
         }
     }
     exp_diff.sort_by(|a, b| {
@@ -1963,7 +2050,13 @@ fn rateless_iblt_reconciliation_overhead_and_exactness() {
     use mouklib::reconcile::{RatelessDecoder, RatelessEncoder};
 
     // Test d = 0, 1, 10, 250, 2000 on u64 keys!
-    for &(common, only_l, only_r) in &[(500, 0, 0), (500, 1, 0), (500, 5, 5), (2_000, 125, 125), (5_000, 1_000, 1_000)] {
+    for &(common, only_l, only_r) in &[
+        (500, 0, 0),
+        (500, 1, 0),
+        (500, 5, 5),
+        (2_000, 125, 125),
+        (5_000, 1_000, 1_000),
+    ] {
         let d = only_l + only_r;
         let mut local = Vec::with_capacity(common + only_l);
         let mut remote = Vec::with_capacity(common + only_r);
@@ -1986,7 +2079,10 @@ fn rateless_iblt_reconciliation_overhead_and_exactness() {
             dec.add_remote_symbol(enc.next_symbol());
             sent += 1;
         }
-        assert!(dec.is_decoded(), "Rateless IBLT failed to decode for d={d} in {sent} symbols");
+        assert!(
+            dec.is_decoded(),
+            "Rateless IBLT failed to decode for d={d} in {sent} symbols"
+        );
         let (mut got_l, mut got_r) = dec.into_diff();
         got_l.sort_unstable();
         got_r.sort_unstable();
@@ -2091,8 +2187,14 @@ fn range_filters_grafite_and_memento_zero_fn_and_adversarial_fpr() {
     let g_fpr = g_fp as f64 / trials as f64;
     let m_fpr = m_fp as f64 / trials as f64;
     // Grafite theoretical worst-case bound for ell=33, B=14 is 33 / 2^12 = 0.00805!
-    assert!(g_fpr < 0.02, "Grafite adversarial correlated FPR too high: {g_fpr:.4}");
-    assert!(m_fpr < 0.02, "Memento adversarial correlated FPR too high: {m_fpr:.4}");
+    assert!(
+        g_fpr < 0.02,
+        "Grafite adversarial correlated FPR too high: {g_fpr:.4}"
+    );
+    assert!(
+        m_fpr < 0.02,
+        "Memento adversarial correlated FPR too high: {m_fpr:.4}"
+    );
 
     // 3. Dynamic Memento removal preserves zero FN on remaining keys.
     for &k in keys.iter().take(500) {
@@ -2162,7 +2264,10 @@ fn cdc_vram_and_fastcdc_partitioning_and_shift_invariance() {
     assert_eq!(vram.chunks(b"").count(), 0);
     assert_eq!(vram.chunks(b"tiny").count(), 1);
     let zeros = vec![0u8; 32_768];
-    assert_eq!(vram.chunks(&zeros).map(|c| c.len).sum::<usize>(), zeros.len());
+    assert_eq!(
+        vram.chunks(&zeros).map(|c| c.len).sum::<usize>(),
+        zeros.len()
+    );
 
     // FastCDC partition + shift-invariance check.
     let fast = FastCdc::with_avg_size(8 * 1024);
@@ -2232,7 +2337,11 @@ fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
             assert_eq!(live.load(Ordering::Relaxed), s3.len());
         }
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "Memory leak in S3FifoCache!");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "Memory leak in S3FifoCache!"
+    );
 
     // 2. KangarooCache: 3x-5x flash write reduction + zero DropToken leaks!
     let klive = Arc::new(AtomicUsize::new(0));
@@ -2258,7 +2367,11 @@ fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
             st.write_reduction_factor()
         );
     }
-    assert_eq!(klive.load(Ordering::Relaxed), 0, "Memory leak in KangarooCache!");
+    assert_eq!(
+        klive.load(Ordering::Relaxed),
+        0,
+        "Memory leak in KangarooCache!"
+    );
 
     // 3. LeapPrefetcher: sequential, reverse, noisy multi-threaded stride, and random!
     let mut leap = LeapPrefetcher::new(8);
@@ -2277,7 +2390,10 @@ fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
             let _ = leap.on_access(999_999 + step * 73, &mut plan);
         }
     }
-    assert!(hits >= 20, "Leap failed to track noisy stride +4: hits={hits}");
+    assert!(
+        hits >= 20,
+        "Leap failed to track noisy stride +4: hits={hits}"
+    );
 
     // Reverse sequential (-1)
     leap.reset();
@@ -2297,5 +2413,197 @@ fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
     assert!(
         rand_prefetches <= 16,
         "Leap over-prefetched on pure random stream: {rand_prefetches}"
+    );
+}
+
+#[test]
+fn v030_f14_retain_iter_mut_and_zero_tombstone_invariants() {
+    let mut rng = Rng::new(0x0300_F141);
+    let live_val = Arc::new(AtomicUsize::new(0));
+    let live_vec = Arc::new(AtomicUsize::new(0));
+
+    {
+        let mut val_map = F14ValueMap::with_capacity_and_hasher(64, AdversarialZeroBuildHasher);
+        let mut vec_map = F14VectorMap::new();
+        let mut ref_map: HashMap<u64, u64> = HashMap::new();
+
+        for step in 0..5_000u64 {
+            let k = rng.next_u64() % 300;
+            let v = rng.next_u64();
+            val_map.insert(k, (v, DropToken::new(step, &live_val)));
+            vec_map.insert(k, (v, DropToken::new(step, &live_vec)));
+            ref_map.insert(k, v);
+
+            if step % 250 == 249 {
+                let rem = (step / 250) % 5;
+                val_map.retain(|&k, (v, _)| {
+                    *v = v.wrapping_add(1);
+                    k % 5 != rem
+                });
+                vec_map.retain(|&k, (v, _)| {
+                    *v = v.wrapping_add(1);
+                    k % 5 != rem
+                });
+                ref_map.retain(|&k, v| {
+                    *v = v.wrapping_add(1);
+                    k % 5 != rem
+                });
+
+                assert_eq!(val_map.len(), ref_map.len());
+                assert_eq!(vec_map.len(), ref_map.len());
+                assert_eq!(live_val.load(Ordering::Relaxed), ref_map.len());
+                assert_eq!(live_vec.load(Ordering::Relaxed), ref_map.len());
+
+                for (&k, &v) in &ref_map {
+                    assert_eq!(val_map.get(&k).map(|x| x.0), Some(v));
+                    assert_eq!(vec_map.get(&k).map(|x| x.0), Some(v));
+                }
+
+                // Verify `F14VectorMap::iter_mut` mutates values in place safely.
+                for (_, (v, _)) in vec_map.iter_mut() {
+                    *v ^= 0x55AA;
+                }
+                for (_, (v, _)) in val_map.iter_mut() {
+                    *v ^= 0x55AA;
+                }
+                for v in ref_map.values_mut() {
+                    *v ^= 0x55AA;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        live_val.load(Ordering::Relaxed),
+        0,
+        "F14ValueMap::retain drop leak!"
+    );
+    assert_eq!(
+        live_vec.load(Ordering::Relaxed),
+        0,
+        "F14VectorMap::retain drop leak!"
+    );
+}
+
+#[test]
+fn v030_weighted_caches_sync_aba_and_eviction_callbacks() {
+    use mouklib::cache::{S3FifoCache, WeightedS3FifoCache, WeightedSieveCache};
+    use std::sync::RwLock;
+
+    // 1. Verify Send + Sync on all caches (concurrent RwLock::read `&self` hits).
+    fn assert_sync<T: Send + Sync>() {}
+    assert_sync::<SieveCache<u64, u64>>();
+    assert_sync::<S3FifoCache<u64, u64>>();
+    assert_sync::<WeightedSieveCache<u64, u64>>();
+    assert_sync::<WeightedS3FifoCache<u64, u64>>();
+    assert_sync::<mouklib::cache::KangarooCache<u64, u64>>();
+
+    let shared = Arc::new(RwLock::new(WeightedS3FifoCache::<u64, u64>::new(10_000)));
+    {
+        let mut g = shared.write().unwrap();
+        for i in 0..100u64 {
+            g.insert(i, i * 10, 50);
+        }
+    }
+    std::thread::scope(|sc| {
+        for tid in 0..4u64 {
+            let s = Arc::clone(&shared);
+            sc.spawn(move || {
+                let g = s.read().unwrap();
+                for i in 0..100u64 {
+                    assert_eq!(g.get(&((i + tid) % 100)), Some(&(((i + tid) % 100) * 10)));
+                }
+            });
+        }
+    });
+
+    // 2. S3FifoCache remove + reinsert ABA regression test.
+    let mut s3 = S3FifoCache::<u64, u64>::new(16);
+    for i in 0..16u64 {
+        s3.insert(i, i);
+    }
+    for round in 0..200u64 {
+        let base = round * 16;
+        for j in 0..8u64 {
+            s3.remove(&(base + j));
+        }
+        for j in 0..16u64 {
+            let k = base + 16 + j;
+            s3.insert(k, k * 2);
+            assert_eq!(s3.get(&k), Some(&(k * 2)));
+        }
+        assert!(s3.len() <= 16);
+    }
+
+    // 3. WeightedSieveCache & WeightedS3FifoCache weight budget, callbacks, and drop leaks.
+    let live_ws = Arc::new(AtomicUsize::new(0));
+    let live_w3 = Arc::new(AtomicUsize::new(0));
+    {
+        let mut ws = WeightedSieveCache::<u64, DropToken>::new(2_000);
+        let mut w3 = WeightedS3FifoCache::<u64, DropToken>::new(2_000);
+        let mut rng = Rng::new(0xCACE_0300);
+        let mut evicted_ws = 0usize;
+        let mut evicted_w3 = 0usize;
+
+        // Oversized entry refused cleanly without corrupting cache.
+        assert!(
+            ws.insert(999_999, DropToken::new(0, &live_ws), 2_001)
+                .is_none()
+        );
+        assert!(
+            w3.insert(999_999, DropToken::new(0, &live_w3), 2_001)
+                .is_none()
+        );
+        assert_eq!(ws.len(), 0);
+        assert_eq!(w3.len(), 0);
+
+        for step in 0..10_000u64 {
+            let k = if step % 4 == 0 {
+                rng.next_u64() % 20
+            } else {
+                rng.next_u64() % 500
+            };
+            let w = ((rng.next_u64() % 250) + 1) as usize;
+            let op = rng.next_u32() % 10;
+            if op < 5 {
+                let _ = ws.get(&k);
+                let _ = w3.get(&k);
+            } else if op < 8 {
+                ws.insert_with_evict(k, DropToken::new(step, &live_ws), w, |_, _, ew| {
+                    assert!(ew > 0);
+                    evicted_ws += 1;
+                });
+                w3.insert_with_evict(k, DropToken::new(step, &live_w3), w, |_, _, ew| {
+                    assert!(ew > 0);
+                    evicted_w3 += 1;
+                });
+            } else {
+                let _ = ws.remove(&k);
+                let _ = w3.remove(&k);
+            }
+            assert!(
+                ws.weight() <= 2_000,
+                "WeightedSieve exceeded budget: {}",
+                ws.weight()
+            );
+            assert!(
+                w3.weight() <= 2_000,
+                "WeightedS3Fifo exceeded budget: {}",
+                w3.weight()
+            );
+            assert_eq!(live_ws.load(Ordering::Relaxed), ws.len());
+            assert_eq!(live_w3.load(Ordering::Relaxed), w3.len());
+        }
+        assert!(evicted_ws > 100);
+        assert!(evicted_w3 > 100);
+    }
+    assert_eq!(
+        live_ws.load(Ordering::Relaxed),
+        0,
+        "WeightedSieveCache drop leak!"
+    );
+    assert_eq!(
+        live_w3.load(Ordering::Relaxed),
+        0,
+        "WeightedS3FifoCache drop leak!"
     );
 }

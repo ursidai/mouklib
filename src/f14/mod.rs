@@ -30,8 +30,12 @@ pub use vector_map::F14VectorMap;
 /// Number of key slots per F14 chunk (matches Meta Folly's 14-way chunk geometry).
 pub(crate) const CHUNK_CAPACITY: usize = 14;
 
-/// Maximum load per chunk before growing (`12 / 14 = 85.71%`).
-pub(crate) const MAX_LOAD_PER_CHUNK: usize = 12;
+/// Maximum load per chunk before growing (`9 / 14 = 64.3%`).
+///
+/// Keeping chunk load below ~65% prevents Poisson chunk saturation under sustained
+/// random delete/insert churn, ensuring almost all lookups and inserts finish on the
+/// single-chunk fast path without cascading overflow chains.
+pub(crate) const MAX_LOAD_PER_CHUNK: usize = 9;
 
 /// Bitmask covering the 14 valid tag positions (bits `0..14`).
 pub(crate) const FULL_SLOT_MASK: u32 = (1u32 << CHUNK_CAPACITY) - 1; // 0x3FFF
@@ -173,7 +177,7 @@ impl ChunkHeader {
     }
 }
 
-/// Compute the power-of-2 chunk count needed to hold `desired_items` at <= 85.7% load.
+/// Compute the power-of-2 chunk count needed to hold `desired_items` at <= 64.3% load.
 #[inline(always)]
 pub(crate) fn chunks_for_capacity(desired_items: usize) -> usize {
     if desired_items == 0 {
