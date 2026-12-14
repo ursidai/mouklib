@@ -92,7 +92,18 @@ Implements Farach-Colton, Krapivin & Kuszmaul's non-reordering open addressing:
 
 ---
 
-## 8. SIMD Processing Kernels (`src/ops.rs`)
+## 8. Tagged-Pointer Optimistic Adaptive Radix Tree (`src/art.rs`)
+
+`ArtMap<V>` implements Leis et al. (ICDE 2013) engineered specifically for LSM MemTables and URL/path indexes:
+- **8-Byte Strict-Provenance Tagged `NodePtr`:** Encodes `Leaf = 0`, `N4 = 1`, `N16 = 2`, `N48 = 3`, `N256 = 4` in the bottom 3 bits via Rust strict-provenance `addr` / `map_addr` (zero masking needed to dereference a `Leaf`; halves every child array vs 16-byte `Option<Box<Enum>>`).
+- **Cache-Line Geometry:** Common 24-byte `InnerHeader` (`exact_leaf`, 8-byte aligned inline `prefix`, `prefix_len`, `num_children`) sits at offset 0 of every inner node, enabling uniform prefix checks without node-type branching. `Node4` is **exact 64 bytes** (1 cache line), `Node16` is **192 bytes** (header + all 16 SSE2 keys + first 3 children in Cache Line 0), `Node48` is **704 bytes** (with 1-instruction `(!occupied_mask).trailing_zeros()` allocation and SSE2 16-byte skip iteration), and `Node256` is **2,112 bytes**.
+- **Single-Allocation Trailing-Key `Leaf`:** Packs `LeafHeader<V>` + `[u8; key_len]` into one contiguous allocation (`leaf_layout::<V>`), eliminating the extra `Box<[u8]>` pointer chase on every hit and reusing existing leaves in-place during splits.
+- **Hybrid Optimistic Path Compression & Fast-Path Insert:** Prefixes `<= 8` bytes are verified branchlessly via masked `u64` XOR; longer prefixes skip directly and verify once at the leaf via inline SSE2 `fast_bytes_eq` (zero heap prefix allocations). `insert()` also descends optimistically and falls back to a `#[cold]` pessimistic split only when a `> 8`-byte ancestor prefix diverges.
+- **Zero-Allocation MemTable Iterators (`iter`, `range`, `prefix_iter`, `lower_bound`):** Uses a zero-`memset` `[MaybeUninit<IterFrame>; 16]` inline stack with tail-frame replacement, direct leaf returns, and sibling prefetching — achieving **4.40×–5.74× faster lookups** and **1.71× faster inserts** than `std::BTreeMap` while beating `blart` by **1.82×–2.38×** on lookups, **1.34×** on inserts, and **1.54×** on full iteration.
+
+---
+
+## 9. SIMD Processing Kernels (`src/ops.rs`)
 
 - **Filter (`filter_gt_u32`, `filter_range_u32`, `compress_u32_by_bitmask`):** AVX-512F `_mm512_cmpgt_epu32_mask` + `_mm512_mask_compressstoreu_epi32` (`VPCOMPRESSD` writes *only* `popcnt(mask)` elements contiguously, hitting **51.2 GB/s** at 50% selectivity — **34.7× faster** than scalar!). Falls back to an L1-resident 8 KiB 256-entry AVX2 `vpermvar8x32` LUT, then scalar.
 - **Two-Way In-Place Partition (`partition_u32`):** Double-ended buffered VQSort-style AVX-512 partition compressing `< pivot` left and `>= pivot` right simultaneously with zero branch mispredictions (**11.7×–15.6× faster** than scalar).

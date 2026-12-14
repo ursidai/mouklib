@@ -54,10 +54,18 @@ impl BuildHasher for AdversarialZeroBuildHasher {
 }
 
 /// Tracks exact live allocations to catch memory leaks or double drops.
-#[derive(Clone)]
 struct DropToken {
     id: u64,
     live: Arc<AtomicUsize>,
+}
+impl Clone for DropToken {
+    fn clone(&self) -> Self {
+        self.live.fetch_add(1, Ordering::Relaxed);
+        Self {
+            id: self.id,
+            live: Arc::clone(&self.live),
+        }
+    }
 }
 impl DropToken {
     fn new(id: u64, live: &Arc<AtomicUsize>) -> Self {
@@ -538,7 +546,12 @@ fn art_map_differential_prefixes_growth_shrink_and_amac() {
         b"https://example.com/api/v1/users/profile/settings/alpha",
         b"https://example.com/api/v1/users/profile/settings/beta",
         b"https://example.com/api/v1/users/profile/other",
+        b"https://example.com/api/v1/users/profile",
+        b"https://example.com/api/v1/users/profile_extra",
+        b"https://example.com/api/v1/x",
+        b"https://example.com/api/v1",
         b"https://example.com/api/v2/items",
+        b"https://example.org/api/v1/users/profile/settings/alpha",
     ];
     for (i, &k) in special_keys.iter().enumerate() {
         assert_eq!(art.insert(k, i as u64), reference.insert(k.to_vec(), i as u64));
@@ -620,6 +633,234 @@ fn art_map_differential_prefixes_growth_shrink_and_amac() {
     let batch = art.get_batch(&batch_keys);
     for (k, res) in batch_keys.iter().zip(batch.iter()) {
         assert_eq!(*res, reference.get(k));
+    }
+
+    // first(), last(), lower_bound(), range() exhaustive differential checks!
+    assert_eq!(
+        art.first().map(|(k, &v)| (k.to_vec(), v)),
+        reference.first_key_value().map(|(k, &v)| (k.clone(), v))
+    );
+    assert_eq!(
+        art.last().map(|(k, &v)| (k.to_vec(), v)),
+        reference.last_key_value().map(|(k, &v)| (k.clone(), v))
+    );
+
+    let all_keys: Vec<Vec<u8>> = reference.keys().cloned().collect();
+    let mut probe_keys: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"\0".to_vec(),
+        b"a".to_vec(),
+        b"ab".to_vec(),
+        b"abb".to_vec(),
+        b"https://example.com/api/v1/users/profile/settings/alpha".to_vec(),
+        b"https://example.com/api/v1/users/profile/settings/alphb".to_vec(),
+        b"users/".to_vec(),
+        b"users/admin/0050".to_vec(),
+        b"users/guest/9999".to_vec(),
+        b"zzzzz".to_vec(),
+    ];
+    for i in (0..all_keys.len()).step_by((all_keys.len() / 25).max(1)) {
+        probe_keys.push(all_keys[i].clone());
+    }
+
+    for k in &probe_keys {
+        let got_lb = art.lower_bound(k).map(|(bk, &v)| (bk.to_vec(), v));
+        let exp_lb = reference
+            .range(k.clone()..)
+            .next()
+            .map(|(bk, &v)| (bk.clone(), v));
+        assert_eq!(got_lb, exp_lb, "lower_bound mismatch for {k:?}");
+    }
+
+    // Test all bound combinations (Included/Excluded/Unbounded) against BTreeMap::range.
+    use std::ops::Bound;
+    type BoundCase<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>, Bound<Vec<u8>>, Bound<Vec<u8>>);
+    for a in &probe_keys[..12] {
+        for b in &probe_keys[..12] {
+            if a <= b {
+                let pairs: &[BoundCase<'_>] = &[
+                    (
+                        Bound::Included(a.as_slice()),
+                        Bound::Included(b.as_slice()),
+                        Bound::Included(a.clone()),
+                        Bound::Included(b.clone()),
+                    ),
+                    (
+                        Bound::Included(a.as_slice()),
+                        Bound::Excluded(b.as_slice()),
+                        Bound::Included(a.clone()),
+                        Bound::Excluded(b.clone()),
+                    ),
+                    (
+                        Bound::Excluded(a.as_slice()),
+                        Bound::Included(b.as_slice()),
+                        Bound::Excluded(a.clone()),
+                        Bound::Included(b.clone()),
+                    ),
+                    (
+                        Bound::Excluded(a.as_slice()),
+                        Bound::Excluded(b.as_slice()),
+                        Bound::Excluded(a.clone()),
+                        Bound::Excluded(b.clone()),
+                    ),
+                ];
+                for (sa, eb, ra, rb) in pairs {
+                    if matches!((sa, eb), (Bound::Excluded(_), Bound::Excluded(_))) && a == b {
+                        // BTreeMap panics on (Excluded(x), Excluded(x)); ArtMap returns empty.
+                        assert_eq!(art.range((*sa, *eb)).count(), 0);
+                        continue;
+                    }
+                    let got: Vec<(Vec<u8>, u64)> =
+                        art.range((*sa, *eb)).map(|(k, &v)| (k.to_vec(), v)).collect();
+                    let exp: Vec<(Vec<u8>, u64)> = reference
+                        .range((ra.clone(), rb.clone()))
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    assert_eq!(got, exp, "range({sa:?}, {eb:?}) mismatch");
+                }
+            } else {
+                // Reversed range: ArtMap returns empty without panicking.
+                assert_eq!(art.range(a.as_slice()..=b.as_slice()).count(), 0);
+            }
+        }
+    }
+    // Unbounded start and end ranges.
+    assert_eq!(
+        art.range(..b"users/".as_slice())
+            .map(|(k, &v)| (k.to_vec(), v))
+            .collect::<Vec<_>>(),
+        reference
+            .range(..b"users/".to_vec())
+            .map(|(k, &v)| (k.clone(), v))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        art.range(b"users/".as_slice()..)
+            .map(|(k, &v)| (k.to_vec(), v))
+            .collect::<Vec<_>>(),
+        reference
+            .range(b"users/".to_vec()..)
+            .map(|(k, &v)| (k.clone(), v))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn art_map_drop_leak_clone_deep_stack_and_special_value_types() {
+    use mouklib::prefetch::CacheAligned;
+
+    // 1. Exhaustive DropToken leak / double-drop test across splits, overwrites, shrinks, clone, clear.
+    let live = Arc::new(AtomicUsize::new(0));
+    {
+        let mut art = ArtMap::new();
+        let mut rng = Rng::new(0xA470_D409);
+
+        // Prefix chain & long >16B shared prefix keys.
+        for k in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"long/shared/prefix/exceeding/sixteen/bytes/one",
+            b"long/shared/prefix/exceeding/sixteen/bytes/two",
+            b"long/shared/prefix/exceeding/eight/branch",
+        ] {
+            art.insert(k, DropToken::new(1, &live));
+        }
+
+        // Grow to Node256 then shrink back down.
+        for b in 0..=255u8 {
+            art.insert(&[b'p', b'r', b'e', b], DropToken::new(b as u64, &live));
+        }
+        assert_eq!(live.load(Ordering::Relaxed), art.len());
+
+        for i in 0..10_000u64 {
+            let bucket = rng.next_u32() % 300;
+            let k = format!("k/{bucket:04}/sub/{:02}", rng.next_u32() % 5).into_bytes();
+            match rng.next_u32() % 10 {
+                0..=5 => {
+                    art.insert(&k, DropToken::new(i, &live));
+                }
+                6..=8 => {
+                    let _ = art.remove(&k);
+                }
+                _ => {
+                    if let Some(v) = art.get_mut(&k) {
+                        v.id = i;
+                    }
+                }
+            }
+            assert_eq!(live.load(Ordering::Relaxed), art.len());
+        }
+
+        // Deep clone + drop clone!
+        let cloned = art.clone();
+        assert_eq!(live.load(Ordering::Relaxed), art.len() + cloned.len());
+        assert_eq!(
+            art.iter().map(|(k, v)| (k.to_vec(), v.id)).collect::<Vec<_>>(),
+            cloned.iter().map(|(k, v)| (k.to_vec(), v.id)).collect::<Vec<_>>()
+        );
+        drop(cloned);
+        assert_eq!(live.load(Ordering::Relaxed), art.len());
+
+        for b in 0..=255u8 {
+            let _ = art.remove(&[b'p', b'r', b'e', b]);
+        }
+        assert_eq!(live.load(Ordering::Relaxed), art.len());
+
+        art.clear();
+        assert_eq!(art.len(), 0);
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+
+        // Re-insert after clear to ensure clean reuse.
+        art.insert(b"after_clear", DropToken::new(99, &live));
+        assert_eq!(live.load(Ordering::Relaxed), 1);
+    }
+    assert_eq!(live.load(Ordering::Relaxed), 0, "Memory leak in ArtMap!");
+
+    // 2. Deep > 40-level tree spilling FrameStack inline buffer.
+    {
+        let mut deep = ArtMap::new();
+        let mut ref_bt = BTreeMap::new();
+        for len in 1..=60usize {
+            let mut k1 = vec![b'a'; len];
+            let mut k2 = vec![b'a'; len];
+            k2[len - 1] = b'b';
+            deep.insert(&k1, len as u64);
+            ref_bt.insert(k1.clone(), len as u64);
+            deep.insert(&k2, (len + 100) as u64);
+            ref_bt.insert(k2, (len + 100) as u64);
+            k1.push(b'c');
+            deep.insert(&k1, (len + 200) as u64);
+            ref_bt.insert(k1, (len + 200) as u64);
+        }
+        let got: Vec<(Vec<u8>, u64)> = deep.iter().map(|(k, &v)| (k.to_vec(), v)).collect();
+        let exp: Vec<(Vec<u8>, u64)> = ref_bt.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        assert_eq!(got, exp, "deep FrameStack spill iter mismatch");
+    }
+
+    // 3. Zero-sized value `V = ()` and over-aligned 64B `V = CacheAligned<u64>`.
+    {
+        let mut zst = ArtMap::<()>::new();
+        zst.insert(b"", ());
+        zst.insert(b"hello", ());
+        zst.insert(b"hello/world", ());
+        assert_eq!(zst.get(b""), Some(&()));
+        assert_eq!(zst.get(b"hello"), Some(&()));
+        assert_eq!(zst.remove(b"hello"), Some(()));
+        assert_eq!(zst.len(), 2);
+
+        let mut aligned = ArtMap::<CacheAligned<u64>>::new();
+        for i in 0..100u64 {
+            let k = format!("aligned/{i:04}");
+            aligned.insert(k.as_bytes(), CacheAligned(i * 7));
+        }
+        for i in 0..100u64 {
+            let k = format!("aligned/{i:04}");
+            let v = aligned.get(k.as_bytes()).unwrap();
+            assert_eq!((v as *const CacheAligned<u64>).addr() % 64, 0);
+            assert_eq!(v.0, i * 7);
+        }
     }
 }
 

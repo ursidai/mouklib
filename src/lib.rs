@@ -25,7 +25,7 @@
 //! | [`pgm`] | [`pgm::PgmIndex`] | **VLDB '20 Optimal Learned PGM-Index**: **2.2 KiB total index for 1M keys** (3,750× smaller than data) + AVX-512 scan |
 //! | [`bit_trie`] | [`bit_trie::BitTrie64`] | 64-ary hardware **van Emde Boas Tree**: $O(1)$ `succ`/`pred` (**55× faster than `bbtree`**, **8× faster `contains` than `roaring`**) |
 //! | [`elias_fano`] | [`elias_fano::EliasFano`] | **Succinct Monotone Sequence**: **8.5× smaller than `Vec<u64>`** with BMI2 `pdep` $O(1)$ `get` & `next_geq` |
-//! | [`art`] | [`art::ArtMap`] | Single-indirection **Adaptive Radix Tree** (SSE2 `Node16`, inline path compression, prefix scans, arbitrary prefix keys) |
+//! | [`art`] | [`art::ArtMap`], [`art::ArtIter`] | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc leaves, zero-alloc `range`/`iter`/`prefix_iter`; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 //!
 //! ### Streaming Statistics, Quantiles, Cardinality & Sampling
 //! | Module | Key Types | Where It Shines |

@@ -5,7 +5,7 @@
 - **22 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Single minimal runtime dependency:** [`foldhash`](https://crates.io/crates/foldhash) for SOTA non-cryptographic hashing (plus an optional built-in 128-bit folded multiply-mix `FastHasher` and arbitrary `BuildHasher` generics)
-- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance and runnable doctests (`23/23` passing), `21/21` differential/fuzz/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics
+- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance and runnable doctests (`23/23` passing), `22/22` differential/fuzz/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics
 
 ---
 
@@ -29,7 +29,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::pgm` | `PgmIndex` | **VLDB '20 Optimal Learned PGM-Index**: $O(n)$ exact `i128` shrinking-cone piecewise-linear CDF + branchless AVX-512 scan (**2.2 KiB total index for 1M keys!**) |
 | `mouklib::bit_trie` | `BitTrie64` | 4-level 64-ary hardware **van Emde Boas Tree** — $O(1)$ worst-case `insert`/`remove`/`successor`/`predecessor`/`min`/`max` (**55× faster than `bbtree`**, **8.2× faster `contains` than `roaring`**) |
 | `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
-| `mouklib::art` | `ArtMap` | Single-indirection **Adaptive Radix Tree** (`Node4`/SSE2-`Node16`/`Node48`/`Node256`) + inline path compression + arbitrary prefix/empty keys + prefix scans + AMAC batch lookup |
+| `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 
 ### Streaming Statistics, Quantiles, Cardinality & Sampling
 | Module | Key Types | Where It Shines |
@@ -122,11 +122,14 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **`ops::intersect_sorted_u32` (AVX-512 + gallop)** | **316.6 µs (1.54 Gitem/s)** | Scalar merge: 1.440 ms (`roaring`: 107 µs compressed) | **4.55× faster than scalar** |
 | **`ops::prefix_sum_u32_in_place` (AVX-512F+BW)** | **172.0 µs (5.81 Gitem/s)** | Scalar: 241.5 µs | **1.40× faster** |
 
-### 8. Prefix Maps (100k 68-byte shared-prefix URLs, 50k queries)
-- `blart::TreeMap` (raw tagged-pointer optimistic ART): `3.32 ms`
-- `bbtree::unsync::BBTreeMap`: `5.48 ms`
-- `std::collections::BTreeMap`: `8.43 ms`
-- `mouklib::ArtMap` (100% safe-Box single-indirection ART supporting arbitrary prefix & empty keys): `9.39 ms` AMAC / `10.45 ms` scalar *(safe-Rust ergonomics & prefix-key generality vs `blart`'s raw-pointer optimistic path skipping)*.
+### 8. Prefix Maps & Storage Engine MemTable Workloads (100k 67-byte shared-prefix URLs)
+| Workload | `mouklib::ArtMap` | `blart::TreeMap` | `bbtree::BBTreeMap` | `std::BTreeMap` | Verdict |
+|---|---:|---:|---:|---:|---|
+| **Point Lookup (50k AMAC)** | **1.632 ms** (30.6 M/s) | — | — | — | **5.74× faster than `std`**, **2.38× faster than `blart`**, **4.55× faster than `bbtree`** |
+| **Point Lookup (50k scalar)** | **2.129 ms** (23.5 M/s) | 3.885 ms | 7.424 ms | 9.366 ms | **4.40× faster than `std`**, **1.82× faster than `blart`**, **3.49× faster than `bbtree`** |
+| **MemTable Insert (100k writes)** | **10.72 ms** (9.33 M/s) | 14.39 ms | 18.97 ms | 18.28 ms | **1.71× faster than `std`**, **1.34× faster than `blart`**, **1.77× faster than `bbtree`** |
+| **Short Range Scan (10k × 32)** | 4.752 ms (67.3 M/s) | — | **2.798 ms** | 3.424 ms | Contiguous B-tree leaves lead 1.39×–1.70× on short scans |
+| **Full Sorted Flush (`iter` 100k)** | **922.7 µs** (108 M/s) | 1.419 ms | **257.2 µs** | 289.9 µs | **1.54× faster than `blart`** (< 1 ms total flush); B-tree leaf arrays lead raw scan |
 
 ---
 

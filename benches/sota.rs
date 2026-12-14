@@ -965,6 +965,212 @@ mod prefix_map_urls {
 }
 
 // ============================================================================
+// 7b. Storage Engine MemTable Workloads (Insert, Range Scan 32, Full Flush Iter)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod memtable_workloads {
+    use super::*;
+
+    const N: usize = 100_000;
+    const SCANS: usize = 10_000;
+    const TAKE_K: usize = 32;
+
+    struct Fixtures {
+        keys: Vec<Vec<u8>>,
+        blart_keys: Vec<Box<[u8]>>,
+        scan_starts: Vec<Vec<u8>>,
+        art: ArtMap<u64>,
+        blart_map: blart::TreeMap<Box<[u8]>, u64>,
+        bb: bbtree::unsync::BBTreeMap<Vec<u8>, u64>,
+        std_bt: BTreeMap<Vec<u8>, u64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(7777);
+        let keys: Vec<Vec<u8>> = (0..N)
+            .map(|i| {
+                format!(
+                    "https://api.service.internal/v2/tenants/{:03}/resources/{:08x}/meta",
+                    i % 64,
+                    rng.next_u32()
+                )
+                .into_bytes()
+            })
+            .collect();
+        let blart_keys: Vec<Box<[u8]>> =
+            keys.iter().map(|k| k.clone().into_boxed_slice()).collect();
+        let scan_starts: Vec<Vec<u8>> = (0..SCANS)
+            .map(|_| keys[rng.next_u64() as usize % N].clone())
+            .collect();
+
+        let mut art = ArtMap::new();
+        let mut blart_map = blart::TreeMap::new();
+        let mut bb = bbtree::unsync::BBTreeMap::new();
+        let mut std_bt = BTreeMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            art.insert(k, i as u64);
+            let _ = blart_map.try_insert(k.clone().into_boxed_slice(), i as u64);
+            bb.insert(k.clone(), i as u64);
+            std_bt.insert(k.clone(), i as u64);
+        }
+        Fixtures {
+            keys,
+            blart_keys,
+            scan_starts,
+            art,
+            blart_map,
+            bb,
+            std_bt,
+        }
+    });
+
+    #[divan::bench]
+    fn insert_100k_mouklib_art(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut art = ArtMap::new();
+            for (i, k) in f.keys.iter().enumerate() {
+                art.insert(k, i as u64);
+            }
+            black_box(art.len())
+        });
+    }
+
+    #[divan::bench]
+    fn insert_100k_sota_blart(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut m = blart::TreeMap::new();
+            for (i, k) in f.blart_keys.iter().enumerate() {
+                let _ = m.try_insert(k.clone(), i as u64);
+            }
+            black_box(m.len())
+        });
+    }
+
+    #[divan::bench]
+    fn insert_100k_sota_bbtree(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut m = bbtree::unsync::BBTreeMap::new();
+            for (i, k) in f.keys.iter().enumerate() {
+                m.insert(k.clone(), i as u64);
+            }
+            black_box(m.len())
+        });
+    }
+
+    #[divan::bench]
+    fn insert_100k_std_btreemap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut m = BTreeMap::new();
+            for (i, k) in f.keys.iter().enumerate() {
+                m.insert(k.clone(), i as u64);
+            }
+            black_box(m.len())
+        });
+    }
+
+    #[divan::bench]
+    fn range_scan32_10k_mouklib_art(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(SCANS * TAKE_K))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for start in &f.scan_starts {
+                    for (k, &v) in f.art.range(start.as_slice()..).take(TAKE_K) {
+                        s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+                    }
+                }
+                black_box(s)
+            });
+    }
+
+    #[divan::bench]
+    fn range_scan32_10k_sota_bbtree(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(SCANS * TAKE_K))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for start in &f.scan_starts {
+                    for (k, &v) in f.bb.range::<Vec<u8>, _>(start..).take(TAKE_K) {
+                        s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+                    }
+                }
+                black_box(s)
+            });
+    }
+
+    #[divan::bench]
+    fn range_scan32_10k_std_btreemap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(SCANS * TAKE_K))
+            .bench_local(|| {
+                let mut s = 0u64;
+                for start in &f.scan_starts {
+                    for (k, &v) in f.std_bt.range::<Vec<u8>, _>(start..).take(TAKE_K) {
+                        s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+                    }
+                }
+                black_box(s)
+            });
+    }
+
+    #[divan::bench]
+    fn full_flush_iter_100k_mouklib_art(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (k, &v) in f.art.iter() {
+                s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn full_flush_iter_100k_sota_blart(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (k, &v) in f.blart_map.iter() {
+                s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn full_flush_iter_100k_sota_bbtree(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (k, &v) in f.bb.iter() {
+                s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+            }
+            black_box(s)
+        });
+    }
+
+    #[divan::bench]
+    fn full_flush_iter_100k_std_btreemap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut s = 0u64;
+            for (k, &v) in f.std_bt.iter() {
+                s = s.wrapping_add(v).wrapping_add(k[k.len() - 1] as u64);
+            }
+            black_box(s)
+        });
+    }
+}
+
+// ============================================================================
 // 8. Eviction Cache: SieveCache vs quick_cache (SOTA) vs lru
 // ============================================================================
 
