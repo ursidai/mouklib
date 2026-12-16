@@ -2,6 +2,34 @@
 
 Dates use UTC. Benchmark results come from each version’s README.
 
+## [0.4.0](https://github.com/ursidai/mouklib/compare/v0.3.1...v0.4.0) - 2026-12-16
+
+### Added
+
+- `dynamic_graph::{EulerTourForest, DynamicGraph, DTree, Monoid, SumU64}` for fully-dynamic undirected connectivity and whole-component commutative monoid aggregation. `EulerTourForest<M>` uses a flat-arena randomized Treap ETT with O(log V) `link`/`cut`/`update_weight` and O(k log(V/k)) monotone-predicate sparse descent (`for_each_matching`). `DynamicGraph<M>` layers lazy-level HDT (JACM '01 + PVLDB '24/'25) with O(1) non-tree edge deletion and an O(log V) `BIT_NONTREE` fast-skip that avoids tree-edge promotion on non-cyclic cuts. `DTree` implements Chen, Böhlen & Helmer's shallow spanning forest (PVLDB '22 / SIGMOD '25) with $S_d$-minimizing shortcuts.
+- `cow_btree::CowBTreeMap<K, V>` for non-cryptographic path-copying persistent B+ trees (`B = 32`) with inline `Arc` nodes, right-biased 3/4 splits on sequential appends, auto-vectorized small-key node scans, zero-alloc unique mutations, and `update_sorted_batch`.
+- `ufo_tree::{UfoForest, UfoMonoid, SumU64, MinU64, MaxU64}` implementing Unbounded Fan-Out dynamic trees (Acar, Anderson, Blelloch & Dhulipala, 2025) supporting O(log V) path aggregates, `&self` rooted subtree aggregates (including non-invertible `min`/`max`), `path_len`, `kth_on_path`, `lca`, `nearest_marked`, and `link_batch`/`cut_batch` without binary ternarization.
+- `graph::{CsrGraph, PackedGraph, DynamicDag, CycleError, bridges, articulation_points, biconnected_components, dijkstra_radix}` providing Sortledton/CPMA-style sorted-block dynamic adjacency lists, flat CSR with AVX-512/AVX2 `common_neighbors_count` and degree-oriented L1-bitset triangle counting (Schank–Wagner), bidirectional Pearce–Kelly/BFGT incremental cycle detection with warm-start order hints, iterative Tarjan fault-point analysis, and 65-bucket `lzcnt` Radix-Heap Dijkstra.
+- Added per-module `# Where to Use What` / `# Where It Shines` guidance and an updated crate-level selection guide in `src/lib.rs`, `README.md`, and `ARCHITECTURE.md`.
+
+### Benchmarks (median)
+
+| Workload | Result | Reference |
+| --- | --- | --- |
+| Factory 4,096 cols / 1M sinks (gen off + on + 1 far wake) | `DynamicGraph` + `CowBTreeMap` 640.8 ns | DFS rebuild + `Arc<BTreeMap>` 49.51 ms (77,260×) |
+| Line 65,536 cols (cut + rejoin middle) | `DynamicGraph` 671.8 ns (13.75 µs max) | DFS rebuild 323.8 µs · `DTree` 213.0 µs |
+| Mesh 4,096 cols (interior cycle edge edit) | `DynamicGraph` 60.8 ns · `DTree` 369.8 ns | DFS rebuild 25.61 µs |
+| Persistent map: 10,000 lookups in 65,536 keys | `CowBTreeMap` 274.6 µs | `imbl::OrdMap` 337.5 µs · `std::BTreeMap` 557.5 µs |
+| Persistent map: 256 sorted writes (shared 65k snapshot) | `CowBTreeMap::update_sorted_batch` 23.89 µs | `imbl::OrdMap` 35.64 µs |
+| Persistent map: 1 write (shared 65k snapshot) | `CowBTreeMap` 330.8 ns | `Arc<std::BTreeMap>` 130.2 µs · `imbl` 310.8 ns |
+| UFO Tree: path min + LCA + nearest marked (32k) | `UfoForest<MinU64>` 811.8 ns | Linear path scan alone 8.044 µs |
+| UFO Tree: 10,000-leaf hub cut + relink + nearest | `UfoForest<SumU64>` 110.8 ns | — |
+| Dijkstra (25,600 V, 128k weighted E) | `dijkstra_radix` 1.733 ms | `petgraph` 3.000 ms · `BinaryHeap` 2.255 ms |
+| Incremental DAG cycle check (500 V, 2k E) | `DynamicDag` warm 36.81 µs · cold 87.05 µs | `petgraph::is_cyclic_directed` 4.798 ms |
+| Triangle counting (4,000 V, 88k E) | `CsrGraph::count_triangles` 1.388 ms | Scalar merge-join 2.572 ms |
+
+Release [17b8104](https://github.com/ursidai/mouklib/commit/17b8104) · [Benchmark tables](https://github.com/ursidai/mouklib/blob/v0.4.0/README.md)
+
 ## [0.3.1](https://github.com/ursidai/mouklib/compare/v0.3.0...v0.3.1) - 2026-12-14
 
 ### Added
