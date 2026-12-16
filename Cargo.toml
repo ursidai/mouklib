@@ -1,11 +1,11 @@
 [package]
 name = "mouklib"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 readme = "README.md"
-description = "Zero-dependency, algorithmically optimal native Rust data structures, streaming sketches, sync/CDC/range filters, and AVX-512/AVX2 kernels (F14, ArtMap, ProllyTree, Rateless IBLT, Grafite, Memento, VectorCDC, S3-FIFO, Kangaroo, Leap, STree, PGM, UltraLogLog)."
+description = "Zero-dependency, algorithmically optimal native Rust data structures, dynamic graphs, UFO trees, CoW B+ trees, streaming sketches, sync/CDC/range filters, and AVX-512/AVX2 kernels."
 repository = "https://github.com/ursidai/mouklib"
 documentation = "https://docs.rs/mouklib"
 keywords = ["data-structures", "simd", "algorithms", "sketches", "f14"]
@@ -39,6 +39,8 @@ radsort = "0.1.1"
 tdigest = "1.1.0"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 rapidhash = "4.5.1"
+petgraph = "0.8.3"
+imbl = "7.1.0"
 
 [profile.release]
 opt-level = 3

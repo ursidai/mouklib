@@ -2,10 +2,10 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **27 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **31 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
-- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` guidance, a crate-root decision matrix, and runnable doctests (`36/36` passing), `28/28` differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
+- **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` / `# Where to Use What` guidance, a crate-root decision matrix, runnable doctests, exhaustive differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
 
 ---
 
@@ -31,6 +31,14 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
 | `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 | `mouklib::prolly` | `ProllyTree`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()` & `three_way_merge()`, Merkle inclusion proofs |
+| `mouklib::cow_btree` | `CowBTreeMap` | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`, right-biased splits, vectorized intra-node scan): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes (**394× faster than `Arc<BTreeMap>`**), **1.23× faster lookups & 1.49× faster sorted batch writes than `imbl::OrdMap`**, **2.03× faster lookups than `std::BTreeMap`** |
+
+### Dynamic Graphs, Dynamic Trees & Graph Kernels
+| Module | Key Types / Functions | Where It Shines |
+|---|---|---|
+| `mouklib::dynamic_graph` | `DynamicGraph`, `EulerTourForest`, `DTree` | **Lazy-Level HDT** (PVLDB '24/'25 + JACM '01) over flat-arena Treap ETT: **$O(1)$ cycle-edge delete**, **$O(\log V)$ component monoid updates**, **$O(k \log(V/k))$ monoid-guided sparse descent**, **$O(\log^2 V)$ worst-case cuts** + **PVLDB '22 / SIGMOD '25 `DTree`** for lightweight mesh connectivity |
+| `mouklib::ufo_tree` | `UfoForest`, `UfoMonoid` | **2025 Unbounded Fan-Out Dynamic Tree** (Acar, Anderson, Blelloch & Dhulipala): $O(\log V)$ **path + rooted subtree** aggregates (even non-invertible `min`/`max`!), LCA, $k$-th on path, nearest marked vertex, batch `link`/`cut`, **no binary ternarization** (110 ns leaf cut+relink on a 10,000-leaf star!) |
+| `mouklib::graph` | `CsrGraph`, `PackedGraph`, `DynamicDag`, `dijkstra_radix`, `bridges` | **Sortledton/CPMA-style** sorted-block dynamic graph + flat CSR with AVX-512/AVX2 neighbor intersection & L1-bitset Schank–Wagner triangle counting (**1.85× faster than scalar merge**), **BFGT/Pearce–Kelly** incremental DAG cycle detection (**55×–130× faster than `petgraph`**), iterative Tarjan bridges/BCC, **65-bucket `lzcnt` Radix-Heap Dijkstra** (**1.73× faster than `petgraph`**) |
 
 ### Distributed Sync, Range Filters & Content-Defined Chunking
 | Module | Key Types | Where It Shines |
@@ -174,6 +182,34 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **56B S3 keys (80k)** | **`mouklib::merge::PrefixLoserTree`** | **1.619 ms** | **49.39 Mitem/s** | **139.7** | **0.111** | **2.83× faster than `BinaryHeap`** (16B prefix nodes, stationary payloads) |
 | **56B S3 keys (80k)** | `std::collections::BinaryHeap` | 4.575 ms | 17.48 Mitem/s | 332.1 | 1.242 | Full slice `memcmp` + payload swaps |
 
+### 12. Dynamic Graphs, UFO Trees, Persistent CoW B+ Tree & Graph Kernels
+| Benchmark | `mouklib` (median) | SOTA / Baseline (median) | Speedup / Verdict |
+|---|---:|---:|---|
+| **Factory 4,096 cols / 1M sinks (gen off + on + 1 far wake)** | **`DynamicGraph` + `CowBTreeMap`: 640.8 ns** | Full DFS rebuild + `Arc<BTreeMap>`: 49.51 ms | **77,260× faster** (`DynamicGraph` monoid update + $O(k \log(V/k))$ sparse wakeup + $O(\log_{32} N)$ CoW balance write) |
+| **Line 65,536 cols (cut + rejoin middle)** | **`DynamicGraph`: 671.8 ns** (13.75 µs max) | Full DFS: 323.8 µs · `DTree`: 213.0 µs | **482× faster than DFS**, **317× faster than `DTree`** (HDT Phase A fast-skip keeps worst-case < 14 µs!) |
+| **Mesh 4,096 cols (interior cycle edge edit)** | **`DynamicGraph`: 60.8 ns** · **`DTree`: 369.8 ns** | Full DFS: 25.61 µs | **421× faster (`DynamicGraph`) / 69× faster (`DTree`)** |
+| **CoW Map: 10k lookups in 65k keys** | **`CowBTreeMap`: 274.6 µs** (36.4 M/s) | `imbl::OrdMap`: 337.5 µs · `std::BTreeMap`: 557.5 µs | **1.23× faster than `imbl`**, **2.03× faster than `std`** |
+| **CoW Map: 256 sorted writes (shared 65k snap)** | **`CowBTreeMap::update_sorted_batch`: 23.89 µs** | `imbl::OrdMap`: 35.64 µs | **1.49× faster than `imbl::OrdMap`** (10.71 Mitem/s) |
+| **CoW Map: 1 write (shared 65k snap)** | **`CowBTreeMap`: 330.8 ns** | `Arc<std::BTreeMap>`: 130.2 µs · `imbl`: 310.8 ns | **394× faster than `Arc<std::BTreeMap>`**, matches `imbl` |
+| **UFO Tree: path min + LCA + nearest marked (32k)** | **`UfoForest<MinU64>`: 811.8 ns** | Linear scan (path only): 8.044 µs | **9.9× faster while running 3 queries at once** |
+| **UFO Tree: 10,000-leaf hub cut + relink + nearest** | **`UfoForest<SumU64>`: 110.8 ns** | — | Unbounded fan-out `raked_treap` avoids touching 9,999 sibling leaves |
+| **Shortest Paths (25,600 V, 128k weighted E)** | **`dijkstra_radix` (`CsrGraph`): 1.733 ms** | `petgraph::dijkstra`: 3.000 ms · `BinaryHeap`: 2.255 ms | **1.73× faster than `petgraph`**, **1.30× faster than `BinaryHeap`** |
+| **Incremental DAG Cycle Check (500 V, 2k E)** | **`DynamicDag` warm: 36.81 µs** · **cold: 87.05 µs** | `petgraph::is_cyclic_directed`: 4.798 ms | **130× faster (warm hints)** / **55× faster (cold)** than `petgraph` |
+| **Triangle Counting (4,000 V, 88k E)** | **`CsrGraph::count_triangles`: 1.388 ms** | Scalar merge-join: 2.572 ms | **1.85× faster** via degree-oriented L1 bitset (Schank–Wagner) |
+
+---
+
+## Where to Use What (Quick Selection Guide)
+
+| Problem | Reach For | Why (and When to Pick the Alternative) |
+|---|---|---|
+| Fully-dynamic graph **with cycles** + component totals (`supply`, `active_sinks`) or adversarial long lines | `mouklib::dynamic_graph::DynamicGraph` | $O(1)$ cycle-edge delete, $O(\log V)$ monoid update, $O(k \log(V/k))$ sparse predicate descent, $O(\log^2 V)$ worst-case cuts. Use `EulerTourForest` if your graph is always acyclic. |
+| Connectivity-only dense meshes / spatial grids with minimum RAM | `mouklib::dynamic_graph::DTree` | ~24 B/vertex single-level spanning forest with $S_d$-minimizing shortcuts. Avoid on adversarial long lines (use `DynamicGraph`). |
+| Dynamic **tree/forest** needing **path queries** (resistance, bottleneck `min`), **rooted subtree queries**, LCA, or **nearest marked vertex** | `mouklib::ufo_tree::UfoForest` | $O(\log V)$ for all queries simultaneously, handles 10k-degree hubs without ternarization, supports batch `link`/`cut`. Use `DynamicGraph` if cycles exist. |
+| In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
+| Incremental DAG cycle detection & live topological order (plugin call graphs, recipe/build DAGs) | `mouklib::graph::DynamicDag` | $O(1)$ forward edges + warm-start order hints (**130× faster than `petgraph`**). |
+| Mutable sorted-neighborhood graphs or static CSR analytics (Dijkstra, bridges, triangles) | `mouklib::graph::PackedGraph` / `CsrGraph` | Sortledton/CPMA-style 64-elem hub blocks (`PackedGraph`) freezing cleanly into `CsrGraph` for `dijkstra_radix`, iterative Tarjan `bridges`/`articulation_points`/`biconnected_components`, and `count_triangles`. |
+
 ---
 
 ## Quick Start
@@ -182,9 +218,9 @@ Add `mouklib` to your `Cargo.toml` (**zero runtime dependencies** by default; ad
 
 ```toml
 [dependencies]
-mouklib = "0.3"
+mouklib = "0.4"
 # Or with optional AVX-512 multi-chunk BLAKE3 acceleration:
-# mouklib = { version = "0.3", features = ["blake3"] }
+# mouklib = { version = "0.4", features = ["blake3"] }
 ```
 
 ```rust

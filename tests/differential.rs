@@ -2775,3 +2775,809 @@ fn v031_loser_tree_and_prefix_loser_tree_differential_and_drop_safety() {
         "PrefixLoserTree DropToken leak!"
     );
 }
+
+
+// ============================================================================
+// Graph, Dynamic Connectivity, UFO Tree & CoW B+ Tree Differential Oracles
+// ============================================================================
+
+#[test]
+fn dynamic_graph_and_dtree_differential_oracle() {
+    use mouklib::dynamic_graph::{DTree, DynamicGraph, Monoid};
+    use std::collections::{BTreeSet, VecDeque};
+
+    #[derive(Clone, Default, Debug, PartialEq, Eq)]
+    struct GridAgg {
+        supply: u64,
+        active_sinks: u32,
+    }
+    impl Monoid for GridAgg {
+        fn combine(&self, o: &Self) -> Self {
+            Self {
+                supply: self.supply + o.supply,
+                active_sinks: self.active_sinks + o.active_sinks,
+            }
+        }
+        fn combine_assign(&mut self, o: &Self) {
+            self.supply += o.supply;
+            self.active_sinks += o.active_sinks;
+        }
+    }
+
+    fn bfs_component(n: usize, adj: &[BTreeSet<u32>], start: u32) -> Vec<u32> {
+        let mut seen = vec![false; n];
+        let mut q = VecDeque::new();
+        seen[start as usize] = true;
+        q.push_back(start);
+        let mut comp = Vec::new();
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            for &v in &adj[u as usize] {
+                if !seen[v as usize] {
+                    seen[v as usize] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comp
+    }
+
+    fn count_components(n: usize, adj: &[BTreeSet<u32>]) -> usize {
+        let mut seen = vec![false; n];
+        let mut comps = 0;
+        let mut q = VecDeque::new();
+        for s in 0..n as u32 {
+            if seen[s as usize] {
+                continue;
+            }
+            comps += 1;
+            seen[s as usize] = true;
+            q.push_back(s);
+            while let Some(u) = q.pop_front() {
+                for &v in &adj[u as usize] {
+                    if !seen[v as usize] {
+                        seen[v as usize] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+        comps
+    }
+
+    let mut rng = Rng::new(0xD7A0_0001);
+    let mut n = 64usize;
+    let mut weights: Vec<GridAgg> = (0..n)
+        .map(|i| GridAgg {
+            supply: (i as u64 % 5) * 10,
+            active_sinks: u32::from(i % 7 == 0),
+        })
+        .collect();
+    let mut dg = DynamicGraph::with_weights(weights.clone());
+    let mut dt = DTree::new(n);
+    let mut adj: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+    let mut edge_list: Vec<(u32, u32)> = Vec::new();
+
+    // Seed with a dense 8x8 mesh + extra random chords so HDT promotions fire heavily on deletes.
+    for r in 0..8u32 {
+        for c in 0..8u32 {
+            let u = r * 8 + c;
+            if c + 1 < 8 {
+                let v = u + 1;
+                assert!(dg.insert_edge(u, v));
+                assert!(dt.insert_edge(u, v));
+                adj[u as usize].insert(v);
+                adj[v as usize].insert(u);
+                edge_list.push((u, v));
+            }
+            if r + 1 < 8 {
+                let v = u + 8;
+                assert!(dg.insert_edge(u, v));
+                assert!(dt.insert_edge(u, v));
+                adj[u as usize].insert(v);
+                adj[v as usize].insert(u);
+                edge_list.push((u, v));
+            }
+        }
+    }
+
+    let mut saw_upper_level = false;
+    for step in 0..3_000 {
+        let op = rng.next_u32() % 100;
+        if op < 42 {
+            // Insert random edge
+            let u = rng.next_u32() % (n as u32);
+            let v = rng.next_u32() % (n as u32);
+            let expected = u != v && !adj[u as usize].contains(&v);
+            assert_eq!(dg.insert_edge(u, v), expected, "dg insert at step {step}");
+            assert_eq!(dt.insert_edge(u, v), expected, "dt insert at step {step}");
+            if expected {
+                adj[u as usize].insert(v);
+                adj[v as usize].insert(u);
+                edge_list.push((u, v));
+            }
+        } else if op < 86 && !edge_list.is_empty() {
+            // Delete existing edge (forces HDT replacement searches and promotions)
+            let idx = (rng.next_u32() as usize) % edge_list.len();
+            let (u, v) = edge_list.swap_remove(idx);
+            assert!(dg.delete_edge(u, v), "dg delete at step {step}");
+            assert!(dt.delete_edge(u, v), "dt delete at step {step}");
+            adj[u as usize].remove(&v);
+            adj[v as usize].remove(&u);
+            if dg.stats().materialized_upper_levels > 0 {
+                saw_upper_level = true;
+            }
+        } else if op < 97 {
+            // Update vertex weight
+            let v = rng.next_u32() % (n as u32);
+            let w = GridAgg {
+                supply: (rng.next_u64() % 100) * 4,
+                active_sinks: if rng.next_u32().is_multiple_of(6) {
+                    1 + (rng.next_u32() % 3)
+                } else {
+                    0
+                },
+            };
+            weights[v as usize] = w.clone();
+            dg.update_weight(v, w);
+        } else if n < 80 {
+            // Add vertex dynamically
+            let w = GridAgg {
+                supply: 12,
+                active_sinks: 1,
+            };
+            let v_dg = dg.add_vertex(w.clone());
+            let v_dt = dt.add_vertex();
+            assert_eq!(v_dg, n as u32);
+            assert_eq!(v_dt, n as u32);
+            weights.push(w);
+            adj.push(BTreeSet::new());
+            n += 1;
+        }
+
+        if step % 25 == 0 {
+            let comps = count_components(n, &adj);
+            assert_eq!(dg.num_components(), comps, "dg comps at step {step}");
+            assert_eq!(dt.num_components(), comps, "dt comps at step {step}");
+            assert_eq!(dg.num_edges(), edge_list.len());
+            assert_eq!(dt.num_edges(), edge_list.len());
+
+            for _ in 0..8 {
+                let u = rng.next_u32() % (n as u32);
+                let v = rng.next_u32() % (n as u32);
+                let comp = bfs_component(n, &adj, u);
+                let exp_conn = comp.contains(&v);
+                assert_eq!(dg.connected(u, v), exp_conn, "dg conn ({u},{v}) step {step}");
+                assert_eq!(dt.connected(u, v), exp_conn, "dt conn ({u},{v}) step {step}");
+                assert_eq!(dg.component_size(u) as usize, comp.len());
+                assert_eq!(dt.component_size(u) as usize, comp.len());
+
+                let mut exp_agg = GridAgg::default();
+                let mut exp_active = Vec::new();
+                for &x in &comp {
+                    exp_agg.combine_assign(&weights[x as usize]);
+                    if weights[x as usize].active_sinks > 0 {
+                        exp_active.push(x);
+                    }
+                }
+                exp_active.sort_unstable();
+                assert_eq!(dg.component_aggregate(u), &exp_agg, "agg step {step}");
+
+                let mut got_active = Vec::new();
+                dg.for_each_matching(u, |m| m.active_sinks > 0, |x, _| got_active.push(x));
+                got_active.sort_unstable();
+                assert_eq!(got_active, exp_active, "matching step {step}");
+            }
+        }
+    }
+    assert!(
+        saw_upper_level,
+        "expected HDT upper levels to materialize under mesh deletion churn"
+    );
+}
+
+#[test]
+fn cow_btree_differential_and_drop_leak_oracle() {
+    use mouklib::cow_btree::CowBTreeMap;
+    use std::collections::BTreeMap;
+
+    let live = Arc::new(AtomicUsize::new(0));
+    {
+        let mut rng = Rng::new(0xC0B7_EE01);
+        let mut cow: CowBTreeMap<u32, DropToken> = CowBTreeMap::new();
+        let mut oracle: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut snapshots: Vec<(CowBTreeMap<u32, DropToken>, BTreeMap<u32, u64>)> = Vec::new();
+
+        for step in 0..8_000u64 {
+            let op = rng.next_u32() % 100;
+            let k = rng.next_u32() % 600;
+            if op < 50 {
+                let old_c = cow.insert(k, DropToken::new(step, &live)).map(|t| t.id);
+                let old_o = oracle.insert(k, step);
+                assert_eq!(old_c, old_o, "insert mismatch step {step}");
+            } else if op < 85 {
+                let old_c = cow.remove(&k).map(|t| t.id);
+                let old_o = oracle.remove(&k);
+                assert_eq!(old_c, old_o, "remove mismatch step {step}");
+            } else if op < 95 {
+                let c_ref = cow.get_mut(&k).map(|t| {
+                    t.id = t.id.wrapping_add(1);
+                    t.id
+                });
+                let o_ref = oracle.get_mut(&k).map(|v| {
+                    *v = v.wrapping_add(1);
+                    *v
+                });
+                assert_eq!(c_ref, o_ref, "get_mut mismatch step {step}");
+            } else {
+                // Retain a persistent snapshot (cap at 12 snapshots)
+                if snapshots.len() == 12 {
+                    snapshots.remove(0);
+                }
+                snapshots.push((cow.clone(), oracle.clone()));
+            }
+
+            if step % 250 == 0 {
+                assert_eq!(cow.len(), oracle.len());
+                let c_vec: Vec<(u32, u64)> = cow.iter().map(|(&k, t)| (k, t.id)).collect();
+                let o_vec: Vec<(u32, u64)> = oracle.iter().map(|(&k, &v)| (k, v)).collect();
+                assert_eq!(c_vec, o_vec, "iter mismatch step {step}");
+
+                // Verify range query
+                let lo = rng.next_u32() % 600;
+                let hi = lo + (rng.next_u32() % 200);
+                let cr: Vec<(u32, u64)> = cow.range(lo..=hi).map(|(&k, t)| (k, t.id)).collect();
+                let or: Vec<(u32, u64)> = oracle.range(lo..=hi).map(|(&k, &v)| (k, v)).collect();
+                assert_eq!(cr, or, "range mismatch step {step}");
+            }
+        }
+
+        // Verify sorted batch update against oracle while snapshots remain active!
+        let batch: Vec<(u32, u64)> = (0..150u32).map(|i| (i * 4, 900_000 + i as u64)).collect();
+        cow.update_sorted_batch(
+            &batch,
+            |&(k, _)| k,
+            |tok, &(_, nv)| tok.id = nv,
+            |&(_, nv)| DropToken::new(nv, &live),
+        );
+        for &(k, v) in &batch {
+            oracle.insert(k, v);
+        }
+        let c_vec: Vec<(u32, u64)> = cow.iter().map(|(&k, t)| (k, t.id)).collect();
+        let o_vec: Vec<(u32, u64)> = oracle.iter().map(|(&k, &v)| (k, v)).collect();
+        assert_eq!(c_vec, o_vec, "batch update mismatch");
+
+        // Verify every retained snapshot is still 100% intact!
+        for (idx, (sc, so)) in snapshots.iter().enumerate() {
+            let sv: Vec<(u32, u64)> = sc.iter().map(|(&k, t)| (k, t.id)).collect();
+            let ov: Vec<(u32, u64)> = so.iter().map(|(&k, &v)| (k, v)).collect();
+            assert_eq!(sv, ov, "snapshot {idx} corrupted!");
+        }
+
+        // Drain everything down to empty to exercise full tree collapse!
+        let all_keys: Vec<u32> = oracle.keys().copied().collect();
+        for k in all_keys {
+            assert_eq!(cow.remove(&k).map(|t| t.id), oracle.remove(&k));
+        }
+        assert!(cow.is_empty());
+        drop(snapshots);
+        drop(cow);
+    }
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "CowBTreeMap DropToken memory leak!"
+    );
+}
+
+#[test]
+fn ufo_tree_differential_oracle() {
+    use mouklib::ufo_tree::{MinU64, SumU64, UfoForest};
+    use std::collections::VecDeque;
+
+    fn oracle_path(
+        n: usize,
+        adj: &[Vec<(u32, u64)>],
+        u: u32,
+        v: u32,
+    ) -> Option<Vec<(u32, Option<u64>)>> {
+        let mut parent: Vec<Option<(u32, u64)>> = vec![None; n];
+        let mut seen = vec![false; n];
+        let mut q = VecDeque::new();
+        seen[u as usize] = true;
+        q.push_back(u);
+        while let Some(x) = q.pop_front() {
+            if x == v {
+                let mut path = Vec::new();
+                let mut cur = v;
+                while cur != u {
+                    let (p, ew) = parent[cur as usize].unwrap();
+                    path.push((cur, Some(ew)));
+                    cur = p;
+                }
+                path.push((u, None));
+                path.reverse();
+                return Some(path);
+            }
+            for &(nb, w) in &adj[x as usize] {
+                if !seen[nb as usize] {
+                    seen[nb as usize] = true;
+                    parent[nb as usize] = Some((x, w));
+                    q.push_back(nb);
+                }
+            }
+        }
+        None
+    }
+
+    fn oracle_subtree(
+        n: usize,
+        adj: &[Vec<(u32, u64)>],
+        v_w: &[u64],
+        u: u32,
+        blocked: Option<u32>,
+    ) -> (u64, u64, usize) {
+        let mut seen = vec![false; n];
+        let mut q = VecDeque::new();
+        seen[u as usize] = true;
+        if let Some(b) = blocked {
+            seen[b as usize] = true;
+        }
+        q.push_back(u);
+        let mut sum = 0u64;
+        let mut min_v = u64::MAX;
+        let mut count = 0usize;
+        while let Some(x) = q.pop_front() {
+            count += 1;
+            sum += v_w[x as usize];
+            min_v = min_v.min(v_w[x as usize]);
+            for &(nb, ew) in &adj[x as usize] {
+                if !seen[nb as usize] {
+                    seen[nb as usize] = true;
+                    sum += ew;
+                    min_v = min_v.min(ew);
+                    q.push_back(nb);
+                }
+            }
+        }
+        (sum, min_v, count)
+    }
+
+    fn oracle_nearest_marked(
+        n: usize,
+        adj: &[Vec<(u32, u64)>],
+        marked: &[bool],
+        u: u32,
+    ) -> Option<(u32, u32)> {
+        let mut dist = vec![u32::MAX; n];
+        let mut q = VecDeque::new();
+        dist[u as usize] = 0;
+        q.push_back(u);
+        let mut best: Option<(u32, u32)> = None; // (dist, v)
+        while let Some(x) = q.pop_front() {
+            let d = dist[x as usize];
+            if marked[x as usize]
+                && best.is_none_or(|(bd, bv)| d < bd || (d == bd && x < bv))
+            {
+                best = Some((d, x));
+            }
+            for &(nb, _) in &adj[x as usize] {
+                if dist[nb as usize] == u32::MAX {
+                    dist[nb as usize] = d + 1;
+                    q.push_back(nb);
+                }
+            }
+        }
+        best.map(|(d, v)| (v, d))
+    }
+
+    let mut rng = Rng::new(0x0F07_0001);
+    let n = 48usize;
+    let mut v_w: Vec<u64> = (0..n).map(|i| 10 + (i as u64) * 3).collect();
+    let mut marked = vec![false; n];
+    let mut adj: Vec<Vec<(u32, u64)>> = vec![Vec::new(); n];
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+
+    let mut f_sum = UfoForest::with_weights(v_w.iter().map(|&w| SumU64(w)).collect());
+    let mut f_min = UfoForest::with_weights(v_w.iter().map(|&w| MinU64(w)).collect());
+
+    for step in 0..1_200 {
+        let op = rng.next_u32() % 100;
+        if op < 38 {
+            // Single link
+            let u = rng.next_u32() % (n as u32);
+            let v = rng.next_u32() % (n as u32);
+            let w = 1 + (rng.next_u64() % 500);
+            let can_link = u != v && oracle_path(n, &adj, u, v).is_none();
+            assert_eq!(f_sum.link_weighted(u, v, SumU64(w)), can_link, "link step {step}");
+            assert_eq!(f_min.link_weighted(u, v, MinU64(w)), can_link, "min link step {step}");
+            if can_link {
+                adj[u as usize].push((v, w));
+                adj[v as usize].push((u, w));
+                edges.push((u, v));
+            }
+        } else if op < 65 && !edges.is_empty() {
+            // Single cut
+            let idx = (rng.next_u32() as usize) % edges.len();
+            let (u, v) = edges.swap_remove(idx);
+            assert!(f_sum.cut(u, v), "cut step {step}");
+            assert!(f_min.cut(u, v), "min cut step {step}");
+            adj[u as usize].retain(|&(x, _)| x != v);
+            adj[v as usize].retain(|&(x, _)| x != u);
+        } else if op < 75 {
+            // Batch link of 4 random edges
+            let mut batch_s = Vec::new();
+            let mut batch_m = Vec::new();
+            let mut expected_linked = 0usize;
+            for _ in 0..4 {
+                let u = rng.next_u32() % (n as u32);
+                let v = rng.next_u32() % (n as u32);
+                let w = 1 + (rng.next_u64() % 500);
+                batch_s.push((u, v, SumU64(w)));
+                batch_m.push((u, v, MinU64(w)));
+                if u != v && oracle_path(n, &adj, u, v).is_none() {
+                    adj[u as usize].push((v, w));
+                    adj[v as usize].push((u, w));
+                    edges.push((u, v));
+                    expected_linked += 1;
+                }
+            }
+            assert_eq!(f_sum.link_batch(&batch_s), expected_linked, "batch link step {step}");
+            assert_eq!(f_min.link_batch(&batch_m), expected_linked, "min batch link step {step}");
+        } else if op < 83 && edges.len() >= 3 {
+            // Batch cut of 3 edges
+            let mut batch = Vec::new();
+            for _ in 0..3 {
+                let idx = (rng.next_u32() as usize) % edges.len();
+                let (u, v) = edges.swap_remove(idx);
+                adj[u as usize].retain(|&(x, _)| x != v);
+                adj[v as usize].retain(|&(x, _)| x != u);
+                batch.push((u, v));
+            }
+            assert_eq!(f_sum.cut_batch(&batch), 3, "batch cut step {step}");
+            assert_eq!(f_min.cut_batch(&batch), 3, "min batch cut step {step}");
+        } else if op < 90 {
+            // Update vertex weight
+            let v = rng.next_u32() % (n as u32);
+            let w = 1 + (rng.next_u64() % 500);
+            v_w[v as usize] = w;
+            f_sum.update_vertex(v, SumU64(w));
+            f_min.update_vertex(v, MinU64(w));
+        } else if op < 95 && !edges.is_empty() {
+            // Update edge weight
+            let idx = (rng.next_u32() as usize) % edges.len();
+            let (u, v) = edges[idx];
+            let w = 1 + (rng.next_u64() % 500);
+            for (nb, ew) in &mut adj[u as usize] {
+                if *nb == v {
+                    *ew = w;
+                }
+            }
+            for (nb, ew) in &mut adj[v as usize] {
+                if *nb == u {
+                    *ew = w;
+                }
+            }
+            assert!(f_sum.update_edge(u, v, SumU64(w)));
+            assert!(f_min.update_edge(u, v, MinU64(w)));
+        } else {
+            // Toggle mark
+            let v = rng.next_u32() % (n as u32);
+            marked[v as usize] = !marked[v as usize];
+            f_sum.set_marked(v, marked[v as usize]);
+            f_min.set_marked(v, marked[v as usize]);
+        }
+
+        if step % 10 == 0 {
+            assert_eq!(f_sum.num_edges(), edges.len());
+            assert_eq!(f_sum.num_components(), n - edges.len());
+            for _ in 0..8 {
+                let u = rng.next_u32() % (n as u32);
+                let v = rng.next_u32() % (n as u32);
+                let r = rng.next_u32() % (n as u32);
+
+                let p = oracle_path(n, &adj, u, v);
+                assert_eq!(f_sum.connected(u, v), p.is_some());
+                assert_eq!(f_min.connected(u, v), p.is_some());
+
+                if let Some(ref path) = p {
+                    let mut exp_sum = 0u64;
+                    let mut exp_min = u64::MAX;
+                    for &(vert, ew) in path {
+                        exp_sum += v_w[vert as usize];
+                        exp_min = exp_min.min(v_w[vert as usize]);
+                        if let Some(w) = ew {
+                            exp_sum += w;
+                            exp_min = exp_min.min(w);
+                        }
+                    }
+                    assert_eq!(f_sum.path_aggregate(u, v), Some(SumU64(exp_sum)), "path sum step {step}");
+                    assert_eq!(f_min.path_aggregate(u, v), Some(MinU64(exp_min)), "path min step {step}");
+                    let plen = (path.len() - 1) as u32;
+                    assert_eq!(f_sum.path_len(u, v), Some(plen));
+                    let k = rng.next_u32() % (plen + 1);
+                    assert_eq!(f_sum.kth_on_path(u, v, k), Some(path[k as usize].0));
+
+                    // Subtree aggregate of u when rooted at v!
+                    let blocked = if u == v { None } else { Some(path[1].0) };
+                    let (sub_sum, sub_min, _) = oracle_subtree(n, &adj, &v_w, u, blocked);
+                    assert_eq!(
+                        f_sum.subtree_aggregate(u, v),
+                        Some(SumU64(sub_sum)),
+                        "subtree sum u={u} root={v} step {step}"
+                    );
+                    assert_eq!(
+                        f_min.subtree_aggregate(u, v),
+                        Some(MinU64(sub_min)),
+                        "subtree min u={u} root={v} step {step}"
+                    );
+
+                    // LCA(u, v, r) if r is also connected!
+                    if let Some(pr) = oracle_path(n, &adj, u, r)
+                        && let Some(pvr) = oracle_path(n, &adj, v, r)
+                    {
+                        let lca_idx = (path.len() - 1 + pr.len() - 1 - (pvr.len() - 1)) / 2;
+                        let exp_lca = path[lca_idx].0;
+                        assert_eq!(f_sum.lca(u, v, r), Some(exp_lca), "lca step {step}");
+                    }
+                }
+
+                // Component aggregate & nearest marked
+                let (csum, cmin, csz) = oracle_subtree(n, &adj, &v_w, u, None);
+                assert_eq!(f_sum.component_size(u) as usize, csz);
+                assert_eq!(f_sum.component_aggregate(u), SumU64(csum));
+                assert_eq!(f_min.component_aggregate(u), MinU64(cmin));
+                assert_eq!(
+                    f_sum.nearest_marked(u),
+                    oracle_nearest_marked(n, &adj, &marked, u),
+                    "nearest_marked u={u} step {step}"
+                );
+            }
+        }
+    }
+
+    // High-degree hub test (star of 150 leaves: exercises try_fast_leaf_link & try_fast_leaf_cut).
+    let mut star = UfoForest::with_weights((0..151u64).map(SumU64).collect());
+    for leaf in 1..=150u32 {
+        assert!(star.link_weighted(0, leaf, SumU64(1)));
+    }
+    star.set_marked(75, true);
+    assert_eq!(star.nearest_marked(12), Some((75, 2)));
+    assert_eq!(star.path_aggregate(10, 20), Some(SumU64(32)));
+    assert!(star.cut(0, 75));
+    assert_eq!(star.nearest_marked(12), None);
+    assert!(star.link_weighted(0, 75, SumU64(1)));
+    assert_eq!(star.nearest_marked(12), Some((75, 2)));
+}
+
+#[test]
+fn dynamic_dag_differential_oracle() {
+    use mouklib::graph::DynamicDag;
+    use std::collections::{BTreeSet, VecDeque};
+
+    fn can_reach(n: usize, adj: &[BTreeSet<u32>], src: u32, dst: u32) -> bool {
+        let mut seen = vec![false; n];
+        let mut q = VecDeque::new();
+        seen[src as usize] = true;
+        q.push_back(src);
+        while let Some(u) = q.pop_front() {
+            if u == dst {
+                return true;
+            }
+            for &v in &adj[u as usize] {
+                if !seen[v as usize] {
+                    seen[v as usize] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        false
+    }
+
+    let mut rng = Rng::new(0xDA60_0001);
+    let n = 60usize;
+    let hints: Vec<u32> = (0..n as u32).rev().collect();
+    let mut dag = DynamicDag::with_order_hints(n, &hints);
+    let mut adj: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    let mut cycles_caught = 0usize;
+
+    for step in 0..2_500 {
+        let op = rng.next_u32() % 100;
+        if op < 75 {
+            let u = rng.next_u32() % (n as u32);
+            let v = rng.next_u32() % (n as u32);
+            if u == v {
+                assert!(dag.add_edge(u, v).is_err());
+                continue;
+            }
+            if adj[u as usize].contains(&v) {
+                assert_eq!(dag.add_edge(u, v), Ok(false));
+                continue;
+            }
+            let would_cycle = can_reach(n, &adj, v, u);
+            let res = dag.add_edge(u, v);
+            if would_cycle {
+                assert!(res.is_err(), "missed cycle ({u}->{v}) at step {step}");
+                cycles_caught += 1;
+            } else {
+                assert_eq!(res, Ok(true), "false cycle ({u}->{v}) at step {step}");
+                adj[u as usize].insert(v);
+                edges.push((u, v));
+            }
+        } else if !edges.is_empty() {
+            let idx = (rng.next_u32() as usize) % edges.len();
+            let (u, v) = edges.swap_remove(idx);
+            assert!(dag.remove_edge(u, v));
+            adj[u as usize].remove(&v);
+        }
+
+        if step % 50 == 0 {
+            assert_eq!(dag.num_edges(), edges.len());
+            let topo = dag.topological_order();
+            assert_eq!(topo.len(), n);
+            let mut seen = vec![false; n];
+            for (pos, &v) in topo.iter().enumerate() {
+                assert_eq!(dag.rank(v) as usize, pos);
+                assert!(!seen[v as usize]);
+                seen[v as usize] = true;
+            }
+            for &(u, v) in &edges {
+                assert!(dag.rank(u) < dag.rank(v), "broken topo order {u}->{v}");
+            }
+        }
+    }
+    assert!(cycles_caught > 100, "expected cycle rejections in random DAG test");
+}
+
+#[test]
+fn packed_graph_csr_tarjan_dijkstra_oracle() {
+    use mouklib::graph::{
+        CsrGraph, PackedGraph, articulation_points, biconnected_components, bridges, dijkstra_radix,
+    };
+    use petgraph::algo::dijkstra as pg_dijkstra;
+    use petgraph::graph::{DiGraph, NodeIndex};
+    use std::collections::{BTreeSet, VecDeque};
+
+    let mut rng = Rng::new(0x6AAF_0001);
+    let n = 120usize;
+    let mut pg = PackedGraph::new(n);
+    let mut ref_adj: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n];
+
+    // Create high-degree hub at vertex 0 (> BLOCK_CAP=64) + random edges!
+    for v in 1..95u32 {
+        assert!(pg.insert_undirected(0, v));
+        ref_adj[0].insert(v);
+        ref_adj[v as usize].insert(0);
+    }
+    for _ in 0..450 {
+        let u = rng.next_u32() % (n as u32);
+        let v = rng.next_u32() % (n as u32);
+        if u != v && !ref_adj[u as usize].contains(&v) {
+            assert!(pg.insert_undirected(u, v));
+            ref_adj[u as usize].insert(v);
+            ref_adj[v as usize].insert(u);
+        }
+    }
+    // Remove some hub edges too.
+    for v in (10..50u32).step_by(2) {
+        assert!(pg.remove_undirected(0, v));
+        ref_adj[0].remove(&v);
+        ref_adj[v as usize].remove(&0);
+    }
+
+    // Check PackedGraph common neighbors & to_csr match exact BTreeSet oracle.
+    let csr = pg.to_csr();
+    for u in 0..n as u32 {
+        let exp: Vec<u32> = ref_adj[u as usize].iter().copied().collect();
+        assert_eq!(csr.neighbors(u), exp.as_slice());
+    }
+    for _ in 0..60 {
+        let u = rng.next_u32() % (n as u32);
+        let v = rng.next_u32() % (n as u32);
+        let exp = ref_adj[u as usize].intersection(&ref_adj[v as usize]).count();
+        assert_eq!(pg.common_neighbors_count(u, v), exp);
+        assert_eq!(csr.common_neighbors_count(u, v), exp);
+    }
+
+    // Brute-force triangle oracle.
+    let mut exp_tri = 0u64;
+    for u in 0..n as u32 {
+        for &v in &ref_adj[u as usize] {
+            if v <= u {
+                continue;
+            }
+            for &w in &ref_adj[v as usize] {
+                if w > v && ref_adj[u as usize].contains(&w) {
+                    exp_tri += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(csr.count_triangles(), exp_tri);
+
+    // Tarjan bridges & articulation points vs brute-force connectivity oracle on a smaller graph.
+    let bn = 45usize;
+    let mut b_edges = Vec::new();
+    let mut b_set = BTreeSet::new();
+    for _ in 0..60 {
+        let u = rng.next_u32() % (bn as u32);
+        let v = rng.next_u32() % (bn as u32);
+        if u != v {
+            let e = (u.min(v), u.max(v));
+            if b_set.insert(e) {
+                b_edges.push(e);
+            }
+        }
+    }
+    let b_csr = CsrGraph::from_undirected_edges(bn, &b_edges);
+    let comp_count = |skip_v: Option<u32>, skip_e: Option<(u32, u32)>| -> usize {
+        let mut seen = vec![false; bn];
+        if let Some(sv) = skip_v {
+            seen[sv as usize] = true;
+        }
+        let mut comps = 0;
+        let mut q = VecDeque::new();
+        for s in 0..bn as u32 {
+            if seen[s as usize] {
+                continue;
+            }
+            comps += 1;
+            seen[s as usize] = true;
+            q.push_back(s);
+            while let Some(u) = q.pop_front() {
+                for &v in b_csr.neighbors(u) {
+                    if seen[v as usize] {
+                        continue;
+                    }
+                    if skip_e == Some((u.min(v), u.max(v))) {
+                        continue;
+                    }
+                    seen[v as usize] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        comps
+    };
+    let base_comps = comp_count(None, None);
+    let mut exp_bridges: Vec<(u32, u32)> = b_edges
+        .iter()
+        .copied()
+        .filter(|&e| comp_count(None, Some(e)) > base_comps)
+        .collect();
+    exp_bridges.sort_unstable();
+    assert_eq!(bridges(&b_csr), exp_bridges);
+
+    let exp_aps: Vec<u32> = (0..bn as u32)
+        .filter(|&v| comp_count(Some(v), None) > base_comps)
+        .collect();
+    assert_eq!(articulation_points(&b_csr), exp_aps);
+
+    // Every edge appears in exactly one biconnected component.
+    let bccs = biconnected_components(&b_csr);
+    let total_bcc_edges: usize = bccs.iter().map(Vec::len).sum();
+    assert_eq!(total_bcc_edges, b_edges.len());
+
+    // Dijkstra vs petgraph::algo::dijkstra on random weighted directed graph!
+    let dn = 200usize;
+    let mut w_edges = Vec::new();
+    let mut pet = DiGraph::<(), u64>::new();
+    let nodes: Vec<NodeIndex> = (0..dn).map(|_| pet.add_node(())).collect();
+    for _ in 0..1_200 {
+        let u = rng.next_u32() % (dn as u32);
+        let v = rng.next_u32() % (dn as u32);
+        let w = 1 + (rng.next_u64() % 10_000);
+        w_edges.push((u, v, w));
+        pet.add_edge(nodes[u as usize], nodes[v as usize], w);
+    }
+    let d_csr = CsrGraph::from_weighted_directed_edges(dn, &w_edges);
+    for src in [0u32, 17, 101] {
+        let (dist, _par) = dijkstra_radix(&d_csr, src);
+        let pet_dist = pg_dijkstra(&pet, nodes[src as usize], None, |e| *e.weight());
+        for v in 0..dn {
+            let exp = pet_dist.get(&nodes[v]).copied().unwrap_or(u64::MAX);
+            assert_eq!(dist[v], exp, "dijkstra mismatch src={src} v={v}");
+        }
+    }
+}

@@ -2669,3 +2669,826 @@ mod kway_merge_32 {
         });
     }
 }
+
+
+// ============================================================================
+// 17. Dynamic Connectivity & NetGraph Drop-In Benchmark (Thermine 00300fd5)
+//     Models exact ADR 0019 workloads:
+//     - line 65536 (cut / rejoin 65,536-column chain)
+//     - mesh 4096 (64x64 column mesh, non-disconnecting interior edit)
+//     - factory 4096 (4,096 cols, 1,048,576 sinks: source off / source on / 1 debit)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod dynamic_connectivity_and_netgraph {
+    use super::*;
+    use mouklib::cow_btree::CowBTreeMap;
+    use mouklib::dynamic_graph::{DTree, DynamicGraph, Monoid};
+    use std::sync::Arc;
+
+    #[derive(Clone, Default, Debug, PartialEq, Eq)]
+    struct PowerAgg {
+        supply: u64,
+        active_sinks: u32,
+    }
+    impl Monoid for PowerAgg {
+        #[inline]
+        fn combine(&self, o: &Self) -> Self {
+            Self {
+                supply: self.supply + o.supply,
+                active_sinks: self.active_sinks + o.active_sinks,
+            }
+        }
+        #[inline]
+        fn combine_assign(&mut self, o: &Self) {
+            self.supply += o.supply;
+            self.active_sinks += o.active_sinks;
+        }
+    }
+
+    // ---- Workload A: line 65536 (cut & rejoin middle edge) ----
+
+    #[divan::bench]
+    fn line_65536_cut_rejoin_mouklib_dynamic_graph(bencher: Bencher) {
+        const N: usize = 65_536;
+        let mut weights = vec![PowerAgg::default(); N];
+        weights[0].supply = 4;
+        weights[N - 1].active_sinks = 1;
+        let mut g = DynamicGraph::with_weights(weights);
+        for i in 0..(N - 1) as u32 {
+            g.insert_edge(i, i + 1);
+        }
+        let mid = (N / 2) as u32;
+        bencher.bench_local(|| {
+            g.delete_edge(mid - 1, mid);
+            let s_off = g.component_aggregate(N as u32 - 1).supply;
+            g.insert_edge(mid - 1, mid);
+            let s_on = g.component_aggregate(N as u32 - 1).supply;
+            black_box((s_off, s_on))
+        });
+    }
+
+    #[divan::bench]
+    fn line_65536_cut_rejoin_mouklib_dtree(bencher: Bencher) {
+        const N: usize = 65_536;
+        let mut dt = DTree::new(N);
+        for i in 0..(N - 1) as u32 {
+            dt.insert_edge(i, i + 1);
+        }
+        let mid = (N / 2) as u32;
+        bencher.bench_local(|| {
+            dt.delete_edge(mid - 1, mid);
+            let c1 = dt.connected(0, N as u32 - 1);
+            dt.insert_edge(mid - 1, mid);
+            let c2 = dt.connected(0, N as u32 - 1);
+            black_box((c1, c2))
+        });
+    }
+
+    #[divan::bench]
+    fn line_65536_cut_rejoin_baseline_dfs_rebuild(bencher: Bencher) {
+        const N: usize = 65_536;
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); N];
+        for i in 0..(N - 1) as u32 {
+            adj[i as usize].push(i + 1);
+            adj[i as usize + 1].push(i);
+        }
+        let mid = (N / 2) as u32;
+        let mut roots = vec![u32::MAX; N];
+        let mut stack = Vec::with_capacity(N);
+        bencher.bench_local(|| {
+            // Cut (mid-1, mid) -> full DFS rebuild of both halves (as in Grid::rebuild)
+            adj[mid as usize - 1].retain(|&x| x != mid);
+            adj[mid as usize].retain(|&x| x != mid - 1);
+            roots.fill(u32::MAX);
+            for seed in [0u32, mid] {
+                if roots[seed as usize] != u32::MAX {
+                    continue;
+                }
+                roots[seed as usize] = seed;
+                stack.push(seed);
+                while let Some(u) = stack.pop() {
+                    for &v in &adj[u as usize] {
+                        if roots[v as usize] == u32::MAX {
+                            roots[v as usize] = seed;
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+            let c1 = roots[0] == roots[N - 1];
+            // Rejoin -> full DFS rebuild of whole line
+            adj[mid as usize - 1].push(mid);
+            adj[mid as usize].push(mid - 1);
+            roots.fill(u32::MAX);
+            roots[0] = 0;
+            stack.push(0);
+            while let Some(u) = stack.pop() {
+                for &v in &adj[u as usize] {
+                    if roots[v as usize] == u32::MAX {
+                        roots[v as usize] = 0;
+                        stack.push(v);
+                    }
+                }
+            }
+            let c2 = roots[0] == roots[N - 1];
+            black_box((c1, c2))
+        });
+    }
+
+    // ---- Workload B: mesh 4096 (64x64 column mesh, non-disconnecting interior edge edit) ----
+
+    #[divan::bench]
+    fn mesh_4096_cycle_edit_mouklib_dynamic_graph(bencher: Bencher) {
+        const SIDE: u32 = 64;
+        const N: usize = (SIDE * SIDE) as usize;
+        let mut g = DynamicGraph::<PowerAgg>::new(N);
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                let u = r * SIDE + c;
+                if c + 1 < SIDE {
+                    g.insert_edge(u, u + 1);
+                }
+                if r + 1 < SIDE {
+                    g.insert_edge(u, u + SIDE);
+                }
+            }
+        }
+        let u = 32 * SIDE + 32;
+        let v = u + 1;
+        bencher.bench_local(|| {
+            g.delete_edge(u, v);
+            let c1 = g.connected(0, N as u32 - 1);
+            g.insert_edge(u, v);
+            let c2 = g.connected(0, N as u32 - 1);
+            black_box((c1, c2))
+        });
+    }
+
+    #[divan::bench]
+    fn mesh_4096_cycle_edit_mouklib_dtree(bencher: Bencher) {
+        const SIDE: u32 = 64;
+        const N: usize = (SIDE * SIDE) as usize;
+        let mut dt = DTree::new(N);
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                let u = r * SIDE + c;
+                if c + 1 < SIDE {
+                    dt.insert_edge(u, u + 1);
+                }
+                if r + 1 < SIDE {
+                    dt.insert_edge(u, u + SIDE);
+                }
+            }
+        }
+        let u = 32 * SIDE + 32;
+        let v = u + 1;
+        bencher.bench_local(|| {
+            dt.delete_edge(u, v);
+            let c1 = dt.connected(0, N as u32 - 1);
+            dt.insert_edge(u, v);
+            let c2 = dt.connected(0, N as u32 - 1);
+            black_box((c1, c2))
+        });
+    }
+
+    #[divan::bench]
+    fn mesh_4096_cycle_edit_baseline_dfs_rebuild(bencher: Bencher) {
+        const SIDE: u32 = 64;
+        const N: usize = (SIDE * SIDE) as usize;
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); N];
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                let u = r * SIDE + c;
+                if c + 1 < SIDE {
+                    adj[u as usize].push(u + 1);
+                    adj[u as usize + 1].push(u);
+                }
+                if r + 1 < SIDE {
+                    adj[u as usize].push(u + SIDE);
+                    adj[(u + SIDE) as usize].push(u);
+                }
+            }
+        }
+        let u = 32 * SIDE + 32;
+        let v = u + 1;
+        let mut roots = vec![u32::MAX; N];
+        let mut stack = Vec::with_capacity(N);
+        bencher.bench_local(|| {
+            adj[u as usize].retain(|&x| x != v);
+            adj[v as usize].retain(|&x| x != u);
+            roots.fill(u32::MAX);
+            roots[0] = 0;
+            stack.push(0);
+            while let Some(x) = stack.pop() {
+                for &y in &adj[x as usize] {
+                    if roots[y as usize] == u32::MAX {
+                        roots[y as usize] = 0;
+                        stack.push(y);
+                    }
+                }
+            }
+            let c1 = roots[N - 1] == 0;
+            adj[u as usize].push(v);
+            adj[v as usize].push(u);
+            roots.fill(u32::MAX);
+            roots[0] = 0;
+            stack.push(0);
+            while let Some(x) = stack.pop() {
+                for &y in &adj[x as usize] {
+                    if roots[y as usize] == u32::MAX {
+                        roots[y as usize] = 0;
+                        stack.push(y);
+                    }
+                }
+            }
+            let c2 = roots[N - 1] == 0;
+            black_box((c1, c2))
+        });
+    }
+
+    // ---- Workload C: factory 4096 (4,096 cols, 1,048,576 sinks: generator off/on + 1 debit) ----
+
+    #[divan::bench]
+    fn factory_4096_gen_off_on_mouklib_dropin(bencher: Bencher) {
+        const SIDE: u32 = 64;
+        const COLS: usize = (SIDE * SIDE) as usize; // 4,096 columns = 1,048,576 sinks (256/col)
+        let mut weights = vec![PowerAgg::default(); COLS];
+        weights[0].supply = 2_097_152;
+        weights[COLS - 1].active_sinks = 1; // 1 hungry far sink among 1,048,576 sinks!
+        let mut g = DynamicGraph::with_weights(weights);
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                let u = r * SIDE + c;
+                if c + 1 < SIDE {
+                    g.insert_edge(u, u + 1);
+                }
+                if r + 1 < SIDE {
+                    g.insert_edge(u, u + SIDE);
+                }
+            }
+        }
+        // CoW column balance directory (4,096 columns, 256 sinks/page)
+        let mut balances: CowBTreeMap<u32, Arc<Vec<(u32, u32)>>> = CowBTreeMap::new();
+        for col in 0..COLS as u32 {
+            let page: Vec<(u32, u32)> = (0..256u32).map(|i| (col * 256 + i, 128)).collect();
+            balances.insert(col, Arc::new(page));
+        }
+        let mut active_cols = Vec::with_capacity(16);
+
+        bencher.bench_local(|| {
+            // Retain tick snapshot (as in split-world Power::clone)
+            let snap = balances.clone();
+
+            // 1. Source OFF: only O(log 4096) vertex weight update!
+            g.mutate_weight(0, |w| w.supply = 0);
+            let off_supply = g.component_aggregate(0).supply;
+
+            // 2. Source ON: O(log 4096) vertex weight update + O(k log(V/k)) sparse wakeup of ONLY hungry column!
+            g.mutate_weight(0, |w| w.supply = 2_097_152);
+            let on_agg = g.component_aggregate(0).clone();
+            active_cols.clear();
+            if on_agg.supply > 0 && on_agg.active_sinks > 0 {
+                g.for_each_matching(0, |m| m.active_sinks > 0, |col, _| active_cols.push(col));
+            }
+            // Charge the 1 hungry sink on the CoW balance directory (path-copies 3 nodes, NOT 4,096 cols!)
+            for &col in &active_cols {
+                if let Some(page_arc) = balances.get_mut(&col) {
+                    let page = Arc::make_mut(page_arc);
+                    page[255].1 = 128;
+                }
+            }
+            black_box((off_supply, on_agg, active_cols.len(), snap))
+        });
+    }
+
+    #[divan::bench]
+    fn factory_4096_gen_off_on_baseline_00300fd5(bencher: Bencher) {
+        const SIDE: u32 = 64;
+        const COLS: usize = (SIDE * SIDE) as usize;
+        const SINKS_PER_COL: usize = 256;
+        // Faithful mirror of Grid::rebuild + Arc<BTreeMap<Column, Arc<Charges>>> in 00300fd5:
+        // Dismantling & re-DFS'ing all 4,096 groups + re-indexing & sorting 1,048,576 sinks!
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); COLS];
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                let u = r * SIDE + c;
+                if c + 1 < SIDE {
+                    adj[u as usize].push(u + 1);
+                    adj[u as usize + 1].push(u);
+                }
+                if r + 1 < SIDE {
+                    adj[u as usize].push(u + SIDE);
+                    adj[(u + SIDE) as usize].push(u);
+                }
+            }
+        }
+        let mut group_sinks: Vec<Vec<u32>> = Vec::with_capacity(COLS);
+        for col in 0..COLS as u32 {
+            group_sinks.push((0..SINKS_PER_COL as u32).map(|i| col * 256 + i).collect());
+        }
+        type Page = Arc<Vec<(u32, u32)>>;
+        let mut balances: Arc<BTreeMap<u32, Page>> = Arc::new(
+            (0..COLS as u32)
+                .map(|col| {
+                    let page: Vec<(u32, u32)> = (0..256u32).map(|i| (col * 256 + i, 128)).collect();
+                    (col, Arc::new(page))
+                })
+                .collect(),
+        );
+        let mut roots = F14ValueMap::<u32, u32>::with_capacity(COLS * (SINKS_PER_COL + 1));
+
+        bencher.bench_local(|| {
+            let snap = Arc::clone(&balances);
+            // Mirrors `source off` + `source on`: full Grid::rebuild over 4,096 groups & 1M sinks!
+            let mut total_sinks = 0usize;
+            for supply in [0u64, 2_097_152] {
+                roots.clear();
+                let mut stack = vec![0u32];
+                roots.insert(0, 0);
+                let mut circuit_sinks = Vec::with_capacity(COLS * SINKS_PER_COL);
+                while let Some(u) = stack.pop() {
+                    for &spos in &group_sinks[u as usize] {
+                        roots.insert(spos + 10_000, 0);
+                        circuit_sinks.push(spos);
+                    }
+                    for &v in &adj[u as usize] {
+                        if roots.insert(v, 0).is_none() {
+                            stack.push(v);
+                        }
+                    }
+                }
+                if supply > 0 {
+                    circuit_sinks.sort_unstable();
+                    // Clone Arc<BTreeMap> directory on shared snapshot write
+                    let map = Arc::make_mut(&mut balances);
+                    let page = Arc::make_mut(map.get_mut(&(COLS as u32 - 1)).unwrap());
+                    page[255].1 = 128;
+                }
+                total_sinks += circuit_sinks.len();
+            }
+            black_box((total_sinks, snap))
+        });
+    }
+}
+
+// ============================================================================
+// 18. Persistent Copy-on-Write Ordered Maps (CowBTreeMap vs imbl vs Arc<BTreeMap>)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod persistent_cow_map {
+    use super::*;
+    use mouklib::cow_btree::CowBTreeMap;
+    use std::sync::Arc;
+
+    const N: u32 = 65_536;
+
+    struct Fixtures {
+        cow: CowBTreeMap<u32, u64>,
+        imbl_map: imbl::OrdMap<u32, u64>,
+        arc_std: Arc<BTreeMap<u32, u64>>,
+        queries: Vec<u32>,
+        sorted_batch: Vec<(u32, u64)>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut cow = CowBTreeMap::new();
+        let mut imbl_map = imbl::OrdMap::new();
+        let mut std_map = BTreeMap::new();
+        for i in 0..N {
+            cow.insert(i, i as u64 * 10);
+            imbl_map.insert(i, i as u64 * 10);
+            std_map.insert(i, i as u64 * 10);
+        }
+        let mut rng = Rng::new(7777);
+        let queries = (0..10_000).map(|_| rng.next_u32() % N).collect();
+        let sorted_batch = (0..256u32).map(|i| (i * 200, i as u64 + 999)).collect();
+        Fixtures {
+            cow,
+            imbl_map,
+            arc_std: Arc::new(std_map),
+            queries,
+            sorted_batch,
+        }
+    });
+
+    #[divan::bench]
+    fn shared_single_write_65k_mouklib_cow_btree(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let mut live = f.cow.clone(); // shared with f.cow!
+            let old = live.insert(32_768, 42);
+            black_box((live, old))
+        });
+    }
+
+    #[divan::bench]
+    fn shared_single_write_65k_imbl_ordmap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let mut live = f.imbl_map.clone();
+            let old = live.insert(32_768, 42);
+            black_box((live, old))
+        });
+    }
+
+    #[divan::bench]
+    fn shared_single_write_65k_arc_std_btreemap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let mut live = Arc::clone(&f.arc_std);
+            let old = Arc::make_mut(&mut live).insert(32_768, 42);
+            black_box((live, old))
+        });
+    }
+
+    #[divan::bench]
+    fn shared_batch_256_sorted_mouklib_cow_batch(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(256u32)).bench_local(|| {
+            let mut live = f.cow.clone();
+            live.update_sorted_batch(
+                &f.sorted_batch,
+                |&(k, _)| k,
+                |v, &(_, nv)| *v = nv,
+                |&(_, nv)| nv,
+            );
+            black_box(live)
+        });
+    }
+
+    #[divan::bench]
+    fn shared_batch_256_sorted_imbl_ordmap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(256u32)).bench_local(|| {
+            let mut live = f.imbl_map.clone();
+            for &(k, v) in &f.sorted_batch {
+                live.insert(k, v);
+            }
+            black_box(live)
+        });
+    }
+
+    #[divan::bench]
+    fn lookup_10k_in_65k_mouklib_cow_btree(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.queries.len()))
+            .bench_local(|| {
+                let mut sum = 0u64;
+                for &q in &f.queries {
+                    if let Some(&v) = f.cow.get(&q) {
+                        sum = sum.wrapping_add(v);
+                    }
+                }
+                black_box(sum)
+            });
+    }
+
+    #[divan::bench]
+    fn lookup_10k_in_65k_imbl_ordmap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.queries.len()))
+            .bench_local(|| {
+                let mut sum = 0u64;
+                for &q in &f.queries {
+                    if let Some(&v) = f.imbl_map.get(&q) {
+                        sum = sum.wrapping_add(v);
+                    }
+                }
+                black_box(sum)
+            });
+    }
+
+    #[divan::bench]
+    fn lookup_10k_in_65k_std_btreemap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.queries.len()))
+            .bench_local(|| {
+                let mut sum = 0u64;
+                for &q in &f.queries {
+                    if let Some(&v) = f.arc_std.get(&q) {
+                        sum = sum.wrapping_add(v);
+                    }
+                }
+                black_box(sum)
+            });
+    }
+}
+
+// ============================================================================
+// 19. UFO Dynamic Trees (2025 Unbounded Fan-Out Trees: Path, Subtree, Hub, Nearest)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod ufo_dynamic_tree {
+    use super::*;
+    use mouklib::ufo_tree::{MinU64, SumU64, UfoForest};
+
+    const N: usize = 32_768;
+
+    struct Fixtures {
+        path_tree: UfoForest<MinU64>,
+        path_weights: Vec<u64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(8888);
+        let path_weights: Vec<u64> = (0..N).map(|_| 100 + (rng.next_u64() % 10_000)).collect();
+        let mut path_tree = UfoForest::with_weights(path_weights.iter().map(|&w| MinU64(w)).collect());
+        let batch: Vec<(u32, u32, MinU64)> = (0..(N - 1) as u32)
+            .map(|i| (i, i + 1, MinU64(50 + (rng.next_u64() % 10_000))))
+            .collect();
+        path_tree.link_batch(&batch);
+        path_tree.set_marked(1_000, true);
+        path_tree.set_marked(31_000, true);
+        Fixtures {
+            path_tree,
+            path_weights,
+        }
+    });
+
+    #[divan::bench]
+    fn path_bottleneck_32k_mouklib_ufo(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let a = f.path_tree.path_aggregate(10, 32_700);
+            let b = f.path_tree.nearest_marked(16_000);
+            let c = f.path_tree.lca(500, 30_000, 16_000);
+            black_box((a, b, c))
+        });
+    }
+
+    #[divan::bench]
+    fn path_bottleneck_32k_linear_scan_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let mut min_w = u64::MAX;
+            for &w in &f.path_weights[10..=32_700] {
+                min_w = min_w.min(w);
+            }
+            black_box(min_w)
+        });
+    }
+
+    #[divan::bench]
+    fn hub_10k_leaf_cut_relink_mouklib_ufo(bencher: Bencher) {
+        const LEAVES: u32 = 10_000;
+        let mut star = UfoForest::with_weights(vec![SumU64(1); LEAVES as usize + 1]);
+        let batch: Vec<(u32, u32, SumU64)> = (1..=LEAVES).map(|i| (0, i, SumU64(1))).collect();
+        star.link_batch(&batch);
+        star.set_marked(5_000, true);
+        bencher.bench_local(|| {
+            star.cut(0, 7_777);
+            star.link_weighted(0, 7_777, SumU64(1));
+            let near = star.nearest_marked(7_777);
+            black_box(near)
+        });
+    }
+}
+
+// ============================================================================
+// 20. Graph Kernels: Radix-Heap Dijkstra, Incremental DAG, SIMD Triangles
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod graph_kernels_sota {
+    use super::*;
+    use mouklib::graph::{CsrGraph, DynamicDag, bridges, dijkstra_radix};
+    use petgraph::algo::{dijkstra as pg_dijkstra, is_cyclic_directed};
+    use petgraph::graph::{DiGraph, NodeIndex};
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    struct Fixtures {
+        csr_weighted: CsrGraph,
+        pet_weighted: DiGraph<(), u64>,
+        pet_nodes: Vec<NodeIndex>,
+        csr_tri: CsrGraph,
+        dag_edges: Vec<(u32, u32)>,
+        dag_hints: Vec<u32>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        // 1. Weighted 160x160 2D grid + random shortcuts (25,600 vertices, ~128k directed edges)
+        const SIDE: u32 = 160;
+        const VN: usize = (SIDE * SIDE) as usize;
+        let mut rng = Rng::new(9090);
+        let mut w_edges = Vec::with_capacity(VN * 5);
+        let mut pet_weighted = DiGraph::<(), u64>::with_capacity(VN, VN * 5);
+        let pet_nodes: Vec<NodeIndex> = (0..VN).map(|_| pet_weighted.add_node(())).collect();
+        for r in 0..SIDE {
+            for c in 0..SIDE {
+                let u = r * SIDE + c;
+                if c + 1 < SIDE {
+                    let v = u + 1;
+                    let w1 = 1 + (rng.next_u64() % 1_000);
+                    let w2 = 1 + (rng.next_u64() % 1_000);
+                    w_edges.push((u, v, w1));
+                    w_edges.push((v, u, w2));
+                    pet_weighted.add_edge(pet_nodes[u as usize], pet_nodes[v as usize], w1);
+                    pet_weighted.add_edge(pet_nodes[v as usize], pet_nodes[u as usize], w2);
+                }
+                if r + 1 < SIDE {
+                    let v = u + SIDE;
+                    let w1 = 1 + (rng.next_u64() % 1_000);
+                    let w2 = 1 + (rng.next_u64() % 1_000);
+                    w_edges.push((u, v, w1));
+                    w_edges.push((v, u, w2));
+                    pet_weighted.add_edge(pet_nodes[u as usize], pet_nodes[v as usize], w1);
+                    pet_weighted.add_edge(pet_nodes[v as usize], pet_nodes[u as usize], w2);
+                }
+            }
+        }
+        for _ in 0..25_000 {
+            let u = rng.next_u32() % (VN as u32);
+            let v = rng.next_u32() % (VN as u32);
+            if u != v {
+                let w = 1 + (rng.next_u64() % 5_000);
+                w_edges.push((u, v, w));
+                pet_weighted.add_edge(pet_nodes[u as usize], pet_nodes[v as usize], w);
+            }
+        }
+        let csr_weighted = CsrGraph::from_weighted_directed_edges(VN, &w_edges);
+
+        // 2. Dense-ish clustered undirected graph for SIMD triangle counting (4,000 vertices, ~80k edges)
+        const TN: u32 = 4_000;
+        let mut tri_edges = Vec::with_capacity(80_000);
+        for u in 0..TN {
+            // Local cluster of 40 neighbors + random chords
+            for off in 1..=20u32 {
+                let v = (u + off) % TN;
+                tri_edges.push((u, v));
+            }
+            for _ in 0..2 {
+                let v = rng.next_u32() % TN;
+                if u != v {
+                    tri_edges.push((u, v));
+                }
+            }
+        }
+        let csr_tri = CsrGraph::from_undirected_edges(TN as usize, &tri_edges);
+
+        // 3. Incremental DAG workload (500 vertices, 2,000 edges in randomized permutation)
+        const DN: u32 = 500;
+        let mut perm: Vec<u32> = (0..DN).collect();
+        for i in (1..DN as usize).rev() {
+            let j = (rng.next_u32() as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        let mut dag_edges = Vec::with_capacity(2_000);
+        for _ in 0..2_000 {
+            let a = (rng.next_u32() as usize) % (DN as usize - 1);
+            let b = a + 1 + ((rng.next_u32() as usize) % (DN as usize - 1 - a));
+            dag_edges.push((perm[a], perm[b]));
+        }
+
+        Fixtures {
+            csr_weighted,
+            pet_weighted,
+            pet_nodes,
+            csr_tri,
+            dag_edges,
+            dag_hints: perm,
+        }
+    });
+
+    #[divan::bench]
+    fn dijkstra_25k_mouklib_radix_heap(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let (dist, _) = dijkstra_radix(&f.csr_weighted, 0);
+            black_box(dist[25_599])
+        });
+    }
+
+    #[divan::bench]
+    fn dijkstra_25k_std_binary_heap_csr(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let n = f.csr_weighted.num_vertices();
+            let mut dist = vec![u64::MAX; n];
+            dist[0] = 0;
+            let mut heap = BinaryHeap::new();
+            heap.push(Reverse((0u64, 0u32)));
+            while let Some(Reverse((d, u))) = heap.pop() {
+                if d > dist[u as usize] {
+                    continue;
+                }
+                let nbrs = f.csr_weighted.neighbors(u);
+                let ws = f.csr_weighted.edge_weights(u).unwrap();
+                for (&v, &w) in nbrs.iter().zip(ws.iter()) {
+                    let nd = d + w;
+                    if nd < dist[v as usize] {
+                        dist[v as usize] = nd;
+                        heap.push(Reverse((nd, v)));
+                    }
+                }
+            }
+            black_box(dist[25_599])
+        });
+    }
+
+    #[divan::bench]
+    fn dijkstra_25k_petgraph(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let res = pg_dijkstra(&f.pet_weighted, f.pet_nodes[0], None, |e| *e.weight());
+            black_box(res.get(&f.pet_nodes[25_599]).copied())
+        });
+    }
+
+    #[divan::bench]
+    fn incremental_dag_2k_edges_mouklib_cold(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.dag_edges.len()))
+            .bench_local(|| {
+                let mut dag = DynamicDag::new(500);
+                for &(u, v) in &f.dag_edges {
+                    let _ = dag.add_edge(u, v);
+                }
+                black_box(dag.num_edges())
+            });
+    }
+
+    #[divan::bench]
+    fn incremental_dag_2k_edges_mouklib_warm_hints(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.dag_edges.len()))
+            .bench_local(|| {
+                let mut dag = DynamicDag::with_order_hints(500, &f.dag_hints);
+                for &(u, v) in &f.dag_edges {
+                    let _ = dag.add_edge(u, v);
+                }
+                black_box(dag.num_edges())
+            });
+    }
+
+    #[divan::bench]
+    fn incremental_dag_2k_edges_petgraph_recheck(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.dag_edges.len()))
+            .bench_local(|| {
+                let mut g = DiGraph::<(), ()>::with_capacity(500, 2_000);
+                let nodes: Vec<NodeIndex> = (0..500).map(|_| g.add_node(())).collect();
+                for &(u, v) in &f.dag_edges {
+                    let e = g.add_edge(nodes[u as usize], nodes[v as usize], ());
+                    if is_cyclic_directed(&g) {
+                        g.remove_edge(e);
+                    }
+                }
+                black_box(g.edge_count())
+            });
+    }
+
+    #[divan::bench]
+    fn triangles_4k_mouklib_simd_csr(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| black_box(f.csr_tri.count_triangles()));
+    }
+
+    #[divan::bench]
+    fn triangles_4k_scalar_merge_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| {
+            let n = f.csr_tri.num_vertices();
+            let mut tri = 0u64;
+            for u in 0..n as u32 {
+                let nu = f.csr_tri.neighbors(u);
+                for &v in nu {
+                    if v <= u {
+                        continue;
+                    }
+                    let nv = f.csr_tri.neighbors(v);
+                    // Classic scalar two-pointer intersection for w > v
+                    let mut i = nu.partition_point(|&x| x <= v);
+                    let mut j = nv.partition_point(|&x| x <= v);
+                    while i < nu.len() && j < nv.len() {
+                        if nu[i] == nv[j] {
+                            tri += 1;
+                            i += 1;
+                            j += 1;
+                        } else if nu[i] < nv[j] {
+                            i += 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            black_box(tri)
+        });
+    }
+
+    #[divan::bench]
+    fn tarjan_bridges_4k_mouklib_iterative(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.bench_local(|| black_box(bridges(&f.csr_tri).len()));
+    }
+}

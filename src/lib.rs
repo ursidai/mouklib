@@ -7,7 +7,7 @@
 //! Automatic runtime **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (27 High-Performance Modules)
+//! ## Complete Module Guide (31 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -27,6 +27,14 @@
 //! | [`elias_fano`] | [`elias_fano::EliasFano`] | **Succinct Monotone Sequence**: **8.5× smaller than `Vec<u64>`** with BMI2 `pdep` $O(1)$ `get` & `next_geq` |
 //! | [`art`] | [`art::ArtMap`], [`art::ArtIter`] | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc leaves, zero-alloc `range`/`iter`/`prefix_iter`; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 //! | [`prolly`] | [`prolly::ProllyTree`], [`prolly::blake3_hash`] | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): $O(1)$ CoW branches, $O(\|\Delta\|\log N)$ subtree-skipping `diff` & `three_way_merge`, Merkle proofs |
+//! | [`cow_btree`] | [`cow_btree::CowBTreeMap`] | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes, zero-alloc unique mutations, batched sorted-run updates |
+//!
+//! ### Dynamic Graphs, Dynamic Trees & Graph Kernels
+//! | Module | Key Types / Functions | Where It Shines |
+//! |---|---|---|
+//! | [`dynamic_graph`] | [`dynamic_graph::DynamicGraph`], [`dynamic_graph::EulerTourForest`], [`dynamic_graph::DTree`] | **Lazy-Level HDT** (PVLDB '24/'25 + JACM '01) over flat-arena Treap ETT: $O(1)$ cycle-edge delete, $O(\log V)$ monoid updates, $O(k \log(V/k))$ sparse predicate descent, $O(\log^2 V)$ worst-case cuts + **PVLDB '22 / SIGMOD '25 D-Tree** |
+//! | [`ufo_tree`] | [`ufo_tree::UfoForest`], [`ufo_tree::UfoMonoid`] | **2025 Unbounded Fan-Out Dynamic Tree** (Acar et al. '25): $O(\log V)$ **path + rooted subtree** monoids, LCA, $k$-th on path, nearest marked vertex, batch `link`/`cut`, no binary ternarization |
+//! | [`graph`] | [`graph::CsrGraph`], [`graph::PackedGraph`], [`graph::DynamicDag`], [`graph::dijkstra_radix`], [`graph::bridges`] | **Sortledton/CPMA-style** sorted-block dynamic graph + flat CSR with AVX-512/AVX2 neighbor intersection & L1-bitset triangle counting, **BFGT/Pearce–Kelly** incremental DAG cycle detection (**55×–130× faster than `petgraph`**), iterative Tarjan bridges/BCC, **65-bucket `lzcnt` Radix-Heap Dijkstra** (**1.73× faster than `petgraph`**) |
 //!
 //! ### Streaming Statistics, Quantiles, Cardinality & Sampling
 //! | Module | Key Types | Where It Shines |
@@ -57,13 +65,26 @@
 //!   [`f14::F14VectorMap`] for large values or full scans; [`elastic::ElasticHashMap`] when you
 //!   need **95%+ load factor** with zero element movement; [`concurrent::ConcurrentF14U64Map`]
 //!   for read-heavy multi-core `u64` maps.
-//! - **Ordered / Prefix / Merkle Indexes:** Use [`art::ArtMap`] for mutable LSM MemTables and
+//! - **Ordered / Prefix / Persistent / Merkle Indexes:** Use [`art::ArtMap`] for mutable LSM MemTables and
 //!   shared-prefix byte keys (4.4× faster reads and 1.7× faster writes than `std::BTreeMap`);
+//!   [`cow_btree::CowBTreeMap`] for **in-memory persistent snapshots** (`clone()` = $O(1)$,
+//!   $O(\log_{32} N)$ path-copied writes without BLAKE3 hashing);
 //!   [`prolly::ProllyTree`] when you need **$O(1)$ CoW branching, $O(|\Delta|\log N)$ subtree-skipping
 //!   diff/merge, or BLAKE3 Merkle proofs**; [`stree::STreeU32`] / [`stree::STreeU64`] for
 //!   static SIMD-searched sorted integer arrays; [`pgm::PgmIndex`] for tiny-footprint learned
 //!   indexes; [`elias_fano::EliasFano`] for 4×–10× compressed monotone `u64` sequences;
 //!   [`bit_trie::BitTrie64`] for $O(1)$ `successor`/`predecessor` over `[0, 2^24)`.
+//! - **Dynamic Graphs, Trees & Graph Algorithms:** Use [`dynamic_graph::DynamicGraph`] for
+//!   fully-dynamic undirected graphs **with cycles** needing component monoid totals (`supply`,
+//!   `active_sinks`), $O(k \log(V/k))$ sparse active-vertex descent, and worst-case $O(\log^2 V)$
+//!   cuts; [`dynamic_graph::EulerTourForest`] for cycle-free dynamic forests with component
+//!   aggregates; [`dynamic_graph::DTree`] for connectivity-only meshes/grids with minimum RAM;
+//!   [`ufo_tree::UfoForest`] for dynamic trees needing **path queries** (resistance, bottleneck
+//!   capacity), **rooted subtree queries** (even non-invertible `min`/`max`), LCA, nearest
+//!   marked vertex, or batch `link`/`cut`; [`graph::DynamicDag`] for incremental cycle detection
+//!   & topological order (plugin call graphs, recipe/build DAGs); [`graph::PackedGraph`] /
+//!   [`graph::CsrGraph`] for mutable/static sorted-neighborhood graphs with SIMD triangle counting,
+//!   iterative Tarjan [`graph::bridges`]/[`graph::articulation_points`], and [`graph::dijkstra_radix`].
 //! - **Caches:** Use [`cache::SieveCache`] for peak throughput on skewed Zipf workloads;
 //!   [`cache::S3FifoCache`] when sequential scans/backups must not evict your hot set;
 //!   [`cache::KangarooCache`] for NVMe/SSD flash caches where reducing write wear (3×–5×) matters.
@@ -127,11 +148,14 @@ pub mod cache;
 pub mod cdc;
 pub mod concurrent;
 pub mod count_min;
+pub mod cow_btree;
+pub mod dynamic_graph;
 pub mod elastic;
 pub mod elias_fano;
 pub mod exp_histogram;
 pub mod f14;
 pub mod filter;
+pub mod graph;
 pub mod hash;
 pub mod heavy_hitters;
 pub mod kll;
@@ -145,6 +169,7 @@ pub mod reconcile;
 pub mod stree;
 pub mod tdigest;
 pub mod uddsketch;
+pub mod ufo_tree;
 pub mod ultraloglog;
 
 /// Runtime report of detected hardware acceleration features active in `mouklib`.
