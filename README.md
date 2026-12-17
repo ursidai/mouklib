@@ -2,8 +2,8 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **31 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
-- **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
+- **36 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + AVX-512 VBMI + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
 - **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` / `# Where to Use What` guidance, a crate-root decision matrix, runnable doctests, exhaustive differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
 
@@ -67,6 +67,15 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::merge` | `LoserTree`, `PrefixLoserTree`, `merge_slices` | **Branchless `cmov` Tree of Losers**: 1 comparison/level + parallel L1 loads (`0.007` branch misses/elem; **3.8× faster than `BinaryHeap`** on `u64`, **3.5× faster** on `u128`, **2.8× faster** on 56-byte shared-prefix keys) |
 | `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` (`<= 128 B`) + runtime VAES/AES-NI (`> 128 B`) — **75 GB/s** without `RUSTFLAGS` |
 | `mouklib::prefetch` | `LeapPrefetcher`, `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | **ATC '20 Leap** $O(1)$-space Boyer-Moore majority-vote strided WAN/NVMe prefetcher (~7.7 ns/access) + software prefetching & 64-byte alignment |
+
+### Procedural Worldgen, Spatial Indexing, Voxel Kernels & Simulation Calendars
+| Module | Key Types / Functions | Where It Shines |
+|---|---|---|
+| `mouklib::noise` | `PerlinLayer`, `PerlinOctaveStack`, `spline_find_interval_f32`, `spline_find_intervals_x16` | **0-ULP Non-FMA AVX-512 VBMI Gradient Noise**: holds the full 256-byte permutation table in 4 ZMM registers (`vpermi2b`) + 1-instruction `vpermps` gradient LUTs (**15.8× faster** 9-octave 3D Y-sheets, **6.7×–13.0× faster** strips, **22.8× faster** spline intervals) |
+| `mouklib::rtree` | `SoaRTree`, `HyperBox`, `RTreeCursor` | **SIGSPATIAL '23 Half-Interleaved 16-Wide SoA R-Tree**: exact `i32 → i64` squared Euclidean distance across 16 children per AVX-512 pass with zero shuffles & exact left-to-right tie-breaking (**11.1×–13.9× faster** 7D climate search) |
+| `mouklib::voxel` | `sky_sweep_row_u8`, `collect_sky_boundary_x`, `pack_nibbles_u8`, `unpack_nibbles_u8`, `voronoi_3d_nearest3` | AVX-512BW 64-col branchless sky sweep (**11.3× faster**), 4-neighbor boundary seeding (**7.0× faster**), zero-shuffle 64↔32 nibble packing (**52.7× faster @ 136 GB/s**), & 9-op sorting-network 3D Voronoi top-3 (**2.81× faster @ 202 Mq/s**) |
+| `mouklib::spatial` | `Aabb3D`, `AabbIndex3D`, `Bvh3D` | Unrolled 2×16 branchless AVX-512 flat SoA AABB index (**3.97× faster** `intersects_any` on 256 boxes, $O(1)$ `push`/`truncate`) + static 16-ary SoA BVH (**43.5× faster** `query_overlaps` on 2,000 boxes) |
+| `mouklib::timing_wheel` | `TimingWheel` | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel** (Varghese–Lauck '97): $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-allocation cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `std::BTreeMap`) |
 
 ---
 
@@ -197,6 +206,23 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **Incremental DAG Cycle Check (500 V, 2k E)** | **`DynamicDag` warm: 36.81 µs** · **cold: 87.05 µs** | `petgraph::is_cyclic_directed`: 4.798 ms | **130× faster (warm hints)** / **55× faster (cold)** than `petgraph` |
 | **Triangle Counting (4,000 V, 88k E)** | **`CsrGraph::count_triangles`: 1.388 ms** | Scalar merge-join: 2.572 ms | **1.85× faster** via degree-oriented L1 bitset (Schank–Wagner) |
 
+### 13. Procedural Worldgen, 7D Spatial R-Tree, Voxel Kernels, 3D Broadphase & Tick Calendars
+| Benchmark | `mouklib` (median) | SOTA / Scalar Baseline (median) | Speedup / Verdict |
+|---|---:|---:|---|
+| **9-Octave 3D Density Y-Sheet (`16 × 96`)** | **`PerlinOctaveStack` (VBMI): 15.38 µs** (99.8 M/s) | Scalar 0-ULP Perlin: 242.4 µs | **15.8× faster** (0-ULP bit-exact, 4-ZMM in-register perms, zero gathers) |
+| **High-Freq Multi-Cell Perlin (`64` samples)** | **`PerlinLayer` (VBMI): 169.8 ns** (377 M/s) | Scalar 0-ULP Perlin: 1.141 µs | **6.72× faster** (0-ULP, cell changes every sample!) |
+| **Low-Freq Single-Cell Perlin (`64` samples)** | **`PerlinLayer` (AVX-512): 86.8 ns** (737 M/s) | Scalar 0-ULP Perlin: 1.131 µs | **13.0× faster** (0-ULP bit-exact) |
+| **Cubic Spline Intervals (`16k` lookups, 24 knots)** | **`spline_find_intervals_x16`: 9.87 µs** (1.62 G/s) | Vanilla `Mth.binarySearch`: 225.3 µs | **22.8× faster** (0-diff exact including `NaN` & `-0.0`) |
+| **7D Climate R-Tree (`2,500` boxes, 2k random)** | **`SoaRTree` (16-way): 1.40 ms** · **(19-way Vanilla): 1.75 ms** | AoS scalar 19-way R-Tree: 19.48 ms | **13.9× faster (16-way)** / **11.1× faster (19-way Vanilla exact tie-breaks)** |
+| **7D Climate R-Tree (`2,500` boxes, 2k coherent walk)** | **`SoaRTree` + `RTreeCursor`: 621.2 µs** (3.22 M/s) | AoS scalar + cursor: 3.838 ms | **6.18× faster** (0-diff exact) |
+| **Anvil 4-Bit Nibble Pack (`256 KiB` → `128 KiB`)** | **`voxel::pack_nibbles_u8`: 1.92 µs** (**136.2 GB/s**) | Scalar nibble pack: 101.3 µs (2.59 GB/s) | **52.7× faster** (`vpmaddubsw` + `vpmovwb`, simultaneous zero-section check) |
+| **Dense Sky-Light Top-Down Sweep (`34k` voxels)** | **`voxel::sky_sweep_row_u8`: 1.75 µs** (**19.9 GB/s**) | Scalar sky sweep: 19.77 µs | **11.3× faster** (64 cols/iter, 1-cycle dead-block skip) |
+| **Dense Sky Boundary Seeding (`34k` voxels)** | **`voxel::collect_sky_boundary_x`: 3.41 µs** (**9.9 GB/s**) | Scalar 4-neighbor scan: 24.99 µs | **7.3× faster** (64 voxels/iter + `tzcnt` emit) |
+| **3D Aquifer Voronoi Top-3 (`12` sites × `4k`)** | **`voxel::voronoi_3d_nearest3`: 20.28 µs** (**202 Mq/s**) | Scalar top-3 scan: 56.98 µs | **2.81× faster** (`4.95 ns/query`, 9-op branchless XMM sorting network) |
+| **Static 3D Broadphase (`2,000` boxes, 2k overlaps)** | **`spatial::Bvh3D`: 40.08 µs** (49.9 M/s) · `AabbIndex3D`: 379.8 µs | AoS scalar `Vec<Aabb3D>`: 1.744 ms | **43.5× faster (`Bvh3D`)** / **4.59× faster (`AabbIndex3D`)** |
+| **Dynamic Jigsaw `can_fit` (`256` boxes, 2k probes)** | **`spatial::AabbIndex3D`: 46.87 µs** (42.7 M/s) | AoS scalar `Vec<Aabb3D>`: 185.9 µs | **3.97× faster** (`23.4 ns/probe`, $O(1)$ `push`/`truncate`, zero rebuild) |
+| **Mixed-Delay Tick Calendar (`100k` scheduled ticks)** | **`timing_wheel::TimingWheel`: 1.188 ms** (84.1 M/s) | 128-ring+BTreeMap: 2.799 ms · `BTreeMap`: 4.857 ms | **2.36× faster than ring+BTreeMap**, **4.09× faster than `std::BTreeMap`** |
+
 ---
 
 ## Where to Use What (Quick Selection Guide)
@@ -209,6 +235,11 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
 | Incremental DAG cycle detection & live topological order (plugin call graphs, recipe/build DAGs) | `mouklib::graph::DynamicDag` | $O(1)$ forward edges + warm-start order hints (**130× faster than `petgraph`**). |
 | Mutable sorted-neighborhood graphs or static CSR analytics (Dijkstra, bridges, triangles) | `mouklib::graph::PackedGraph` / `CsrGraph` | Sortledton/CPMA-style 64-elem hub blocks (`PackedGraph`) freezing cleanly into `CsrGraph` for `dijkstra_radix`, iterative Tarjan `bridges`/`articulation_points`/`biconnected_components`, and `count_triangles`. |
+| Deterministic 0-ULP 3D Perlin noise, multi-octave terrain columns & cubic splines | `mouklib::noise::PerlinLayer` / `PerlinOctaveStack` / `spline_find_intervals_x16` | Strictly non-FMA IEEE-754 bit-exact across x86-64/AArch64 with AVX-512 VBMI 4-ZMM in-register permutation tables (**6.7×–22.8× faster**), keeping caller crates `#![forbid(unsafe_code)]`. |
+| High-dimensional ($D \le 16$) exact integer nearest-hyperbox search (e.g., 7D climate biomes) | `mouklib::rtree::SoaRTree` | Half-interleaved 16-wide SoA AVX-512/AVX2 evaluation with exact `i64` squared distance & left-to-right tie-breaking (`build_vanilla` = 19-way Vanilla exact; `build` = 16-way native ZMM). |
+| Dense voxel lighting sweeps, boundary seeding, Anvil nibble packing & 3D Voronoi top-3 | `mouklib::voxel` | 64-voxel AVX-512BW lighting & **136 GB/s** nibble packing + branchless 16-wide 9-op sorting-network Voronoi (`4.95 ns/query`). |
+| Dynamic/incremental 3D AABB overlap checks (`N <= 512`) vs large static 3D broadphase (`N > 256`) | `mouklib::spatial::AabbIndex3D` vs `Bvh3D` | Use `AabbIndex3D` for $O(1)$ `push`/`truncate` (Jigsaw `FreeSpace`, **3.97× faster**); use `Bvh3D` for static world-scale overlap queries (**43.5× faster**). |
+| Discrete-tick simulation calendars & timeout schedulers with exact per-tick FIFO | `mouklib::timing_wheel::TimingWheel` | 4-level 64-ary XOR-prefix bitmask wheel ($O(1)$ `push`, 1-cycle `tzcnt` `next_due`, covers 16.7M ticks without `BTreeMap` churn). |
 
 ---
 
@@ -218,9 +249,9 @@ Add `mouklib` to your `Cargo.toml` (**zero runtime dependencies** by default; ad
 
 ```toml
 [dependencies]
-mouklib = "0.4"
+mouklib = "0.5"
 # Or with optional AVX-512 multi-chunk BLAKE3 acceleration:
-# mouklib = { version = "0.4", features = ["blake3"] }
+# mouklib = { version = "0.5", features = ["blake3"] }
 ```
 
 ```rust

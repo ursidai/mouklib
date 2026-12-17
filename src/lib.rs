@@ -4,10 +4,10 @@
 //! and AVX-512/AVX2 processing kernels** — crafted to go beyond `std`, Meta's `folly`, and
 //! Google's `abseil` with 2020–2025 systems and algorithmic breakthroughs.
 //!
-//! Automatic runtime **AVX-512F + AVX-512BW → AVX2 → SSE2 / BMI2 → Portable Scalar**
+//! Automatic runtime **AVX-512F + AVX-512BW + AVX-512 VBMI → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (31 High-Performance Modules)
+//! ## Complete Module Guide (36 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -60,6 +60,15 @@
 //! | [`hash`] | [`hash::DefaultBuildHasher`], [`hash::FastHasher`], [`hash::mix64`] | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` + runtime VAES/AES-NI (**75 GB/s**, beats `foldhash`, `rapidhash`, & `xxh3`) |
 //! | [`prefetch`] | [`prefetch::LeapPrefetcher`], [`prefetch::prefetch_read_l1`], [`prefetch::CacheAligned`] | **ATC '20 Leap** Boyer-Moore $O(1)$ strided WAN/NVMe prefetcher + software prefetching & 64-byte alignment |
 //!
+//! ### Procedural Worldgen, Spatial Indexing, Voxel Kernels & Simulation Calendars
+//! | Module | Key Types / Functions | Where It Shines |
+//! |---|---|---|
+//! | [`noise`] | [`noise::PerlinLayer`], [`noise::PerlinOctaveStack`], [`noise::spline_find_intervals_x16`] | **0-ULP Non-FMA AVX-512 VBMI Perlin** (4-ZMM in-register 256B perms + `vpermps` LUT, zero gathers: **15.8× faster** 9-octave Y-sheets, **6.7×–13.0× faster** strips) + **22.8× faster** AVX-512 spline interval search |
+//! | [`rtree`] | [`rtree::SoaRTree`], [`rtree::HyperBox`], [`rtree::RTreeCursor`] | **SIGSPATIAL '23 Half-Interleaved 16-Wide SoA R-Tree**: exact `i32 → i64` squared distance with zero shuffles & strict child-order tie-breaking (**11.1×–13.9× faster** 7D climate search, **6.2× faster** with cursor) |
+//! | [`voxel`] | [`voxel::sky_sweep_row_u8`], [`voxel::collect_sky_boundary_x`], [`voxel::pack_nibbles_u8`], [`voxel::voronoi_3d_nearest3`] | AVX-512BW 64-col sky sweep (**11.3× faster**), 4-neighbor boundary seed (**7.0× faster**), zero-shuffle 64→32 nibble pack (**52.7× faster @ 136 GB/s**), & 9-op sorting-network 3D Voronoi top-3 (**2.81× faster @ 202 Mq/s**) |
+//! | [`spatial`] | [`spatial::Aabb3D`], [`spatial::AabbIndex3D`], [`spatial::Bvh3D`] | Branchless 2×16 AVX-512 dynamic SoA AABB index (**3.97× faster** `intersects_any` on 256 boxes) + static 16-ary SoA BVH (**43.5× faster** `query_overlaps` on 2,000 boxes) |
+//! | [`timing_wheel`] | [`timing_wheel::TimingWheel`] | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel**: $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-alloc cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `BTreeMap`) |
+//!
 //! ## Choosing the Right Data Structure
 //! - **Hash Maps:** Use [`f14::F14ValueMap`] for high delete/insert churn or tight tail latency;
 //!   [`f14::F14VectorMap`] for large values or full scans; [`elastic::ElasticHashMap`] when you
@@ -102,6 +111,14 @@
 //! - **CDC & Sync:** Use [`cdc::VramCdc`] for 100+ GB/s AVX-512 hashless dedup chunking,
 //!   [`cdc::FastCdc`] for normalized Gear-hash chunking, and [`reconcile::RatelessEncoder`] /
 //!   [`reconcile::RatelessDecoder`] for 1-RTT unknown-delta set reconciliation.
+//! - **Worldgen, Spatial Broadphase, Voxel Engines & Tick Calendars:** Use [`noise::PerlinLayer`] /
+//!   [`noise::PerlinOctaveStack`] + [`noise::spline_find_intervals_x16`] for 0-ULP deterministic
+//!   terrain noise and cubic splines; [`rtree::SoaRTree`] for exact high-dimensional ($D \le 16$)
+//!   nearest-hyperbox lookup (`build_vanilla` for exact 19-way Vanilla tie-breaking, `build` for
+//!   16-way native AVX-512); [`spatial::AabbIndex3D`] for dynamic/backtracking 3D AABB sets
+//!   (`N <= 512`) and [`spatial::Bvh3D`] for large static 3D broadphase (`N > 256`);
+//!   [`voxel`] kernels for dense sky-light sweeps, boundary seeding, Anvil nibble packing, and
+//!   3D Voronoi top-3; and [`timing_wheel::TimingWheel`] for $O(1)$ FIFO discrete-tick calendars.
 //!
 //! ## Optional Cargo Features
 //! - **Default (`[]`):** **Zero runtime dependencies** (includes portable spec-exact BLAKE3-256).
@@ -160,17 +177,22 @@ pub mod hash;
 pub mod heavy_hitters;
 pub mod kll;
 pub mod merge;
+pub mod noise;
 pub mod ops;
 pub mod pgm;
 pub mod prefetch;
 pub mod prolly;
 pub mod range_filter;
 pub mod reconcile;
+pub mod rtree;
+pub mod spatial;
 pub mod stree;
 pub mod tdigest;
+pub mod timing_wheel;
 pub mod uddsketch;
 pub mod ufo_tree;
 pub mod ultraloglog;
+pub mod voxel;
 
 /// Runtime report of detected hardware acceleration features active in `mouklib`.
 #[derive(Clone, Copy, Debug)]

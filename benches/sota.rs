@@ -3492,3 +3492,1111 @@ mod graph_kernels_sota {
         bencher.bench_local(|| black_box(bridges(&f.csr_tri).len()));
     }
 }
+
+
+// ============================================================================
+// 20. v0.5.0: Zero-ULP SIMD Perlin Noise & Splines (`mouklib::noise`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod noise_perlin_and_splines_sota {
+    use super::*;
+    use mouklib::noise::{
+        PerlinLayer, PerlinOctaveStack, spline_find_intervals_x16,
+    };
+
+    struct Fixtures {
+        layer: PerlinLayer,
+        stack9: PerlinOctaveStack,
+        knots: Vec<f32>,
+        spline_qs: Vec<[f32; 16]>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(20_501);
+        let make_layer = |r: &mut Rng| -> PerlinLayer {
+            let mut perms: [u8; 256] = std::array::from_fn(|i| i as u8);
+            for i in 0..256 {
+                let j = i + ((r.next_u32() as usize) % (256 - i));
+                perms.swap(i, j);
+            }
+            PerlinLayer::new(
+                perms,
+                (r.next_u32() as f64 / u32::MAX as f64) * 256.0,
+                (r.next_u32() as f64 / u32::MAX as f64) * 256.0,
+                (r.next_u32() as f64 / u32::MAX as f64) * 256.0,
+            )
+        };
+        let layer = make_layer(&mut rng);
+        let octaves: Vec<(PerlinLayer, f64, f32)> = (0..9)
+            .map(|i| (make_layer(&mut rng), 2.0_f64.powi(-6 + i), 0.5_f32.powi(i)))
+            .collect();
+        let stack9 = PerlinOctaveStack::new(octaves);
+        let knots: Vec<f32> = (0..24).map(|i| -1.2 + (i as f32) * 0.105).collect();
+        let spline_qs: Vec<[f32; 16]> = (0..1_000)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    -1.5 + (rng.next_u32() as f32 / u32::MAX as f32) * 3.0
+                })
+            })
+            .collect();
+        Fixtures {
+            layer,
+            stack9,
+            knots,
+            spline_qs,
+        }
+    });
+
+    #[divan::bench]
+    fn perlin_highfreq_64_mouklib_vbmi(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
+            let mut sum = 0.0_f32;
+            for b in 0..4 {
+                let v = f.layer.sample_strip_x16(-100.0 + (b as f64) * 20.0, 1.25, 1.0, 13.7, -42.3);
+                sum += v[0] + v[15];
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn perlin_highfreq_64_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
+            let mut sum = 0.0_f32;
+            for i in 0..64 {
+                sum += f.layer.sample_3d(-100.0 + (i as f64) * 1.25, 13.7, -42.3);
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn perlin_lowfreq_64_mouklib_simd(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
+            let mut sum = 0.0_f32;
+            let step = 4.0 / 512.0;
+            for b in 0..4 {
+                let v = f.layer.sample_strip_x16(
+                    -1.25 + (b as f64) * 16.0 * step,
+                    step,
+                    1.0,
+                    0.35,
+                    0.72,
+                );
+                sum += v[0] + v[15];
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn perlin_lowfreq_64_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
+            let mut sum = 0.0_f32;
+            let step = 4.0 / 512.0;
+            for i in 0..64 {
+                sum += f.layer.sample_3d(-1.25 + (i as f64) * step, 0.35, 0.72);
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn octave9_sheet_16x96_mouklib_vbmi(bencher: Bencher) {
+        let f = &*FIX;
+        let mut sheet = vec![[0.0_f32; 16]; 96];
+        bencher
+            .counter(ItemsCount::new(16 * 96usize))
+            .bench_local(|| {
+                f.stack9
+                    .sample_3d_sheet_x16_y(-64.0, 4.0, -64.0, 8.0, 0.5, 128.25, &mut sheet);
+                black_box(sheet[48][7])
+            });
+    }
+
+    #[divan::bench]
+    fn octave9_sheet_16x96_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        let mut sheet = vec![[0.0_f32; 16]; 96];
+        bencher
+            .counter(ItemsCount::new(16 * 96usize))
+            .bench_local(|| {
+                for (row, rslot) in sheet.iter_mut().enumerate() {
+                    let y = (-64.0 + 8.0 * (row as f64)) * 0.5;
+                    for (lane, slot) in rslot.iter_mut().enumerate() {
+                        *slot = f
+                            .stack9
+                            .sample_3d(-64.0 + 4.0 * (lane as f64), y, 128.25);
+                    }
+                }
+                black_box(sheet[48][7])
+            });
+    }
+
+    #[divan::bench]
+    fn spline_intervals_16k_mouklib_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.spline_qs.len() * 16))
+            .bench_local(|| {
+                let mut acc = 0i32;
+                for q in &f.spline_qs {
+                    let idx = spline_find_intervals_x16(&f.knots, q);
+                    acc = acc.wrapping_add(idx[0]).wrapping_add(idx[15]);
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn spline_intervals_16k_binary_search_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.spline_qs.len() * 16))
+            .bench_local(|| {
+                let mut acc = 0isize;
+                let locs = &f.knots;
+                for q in &f.spline_qs {
+                    for &x in q {
+                        let mut lo = 0usize;
+                        let mut len = locs.len();
+                        while len > 0 {
+                            let half = len >> 1;
+                            let mid = lo + half;
+                            if x < locs[mid] {
+                                len = half;
+                            } else {
+                                lo = mid + 1;
+                                len -= half + 1;
+                            }
+                        }
+                        acc = acc.wrapping_add((lo as isize) - 1);
+                    }
+                }
+                black_box(acc)
+            });
+    }
+}
+
+// ============================================================================
+// 21. v0.5.0: SIGSPATIAL '23 SIMD SoA 7D Climate R-Tree (`mouklib::rtree`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod rtree_7d_climate_sota {
+    use super::*;
+    use mouklib::rtree::{HyperBox, RTreeCursor, SoaRTree};
+
+    // Exact AoS scalar 19-way flat-arena R-Tree baseline (matching climate.rs).
+    #[derive(Clone)]
+    struct AosNode {
+        min: [i64; 7],
+        max: [i64; 7],
+        is_leaf: bool,
+        start_or_val: u32,
+        len: u16,
+    }
+
+    struct AosRTree {
+        nodes: Vec<AosNode>,
+        root: u32,
+    }
+
+    impl AosRTree {
+        fn build(entries: &[(HyperBox<7>, u32)]) -> Self {
+            enum BN {
+                Leaf([i64; 7], [i64; 7], u32),
+                Branch([i64; 7], [i64; 7], Vec<BN>),
+            }
+            impl BN {
+                fn mm(&self) -> (&[i64; 7], &[i64; 7]) {
+                    match self {
+                        BN::Leaf(a, b, _) | BN::Branch(a, b, _) => (a, b),
+                    }
+                }
+            }
+            fn union_mm(cs: &[BN]) -> ([i64; 7], [i64; 7]) {
+                let (mut lo, mut hi) = (*cs[0].mm().0, *cs[0].mm().1);
+                for c in &cs[1..] {
+                    let (a, b) = c.mm();
+                    for d in 0..7 {
+                        lo[d] = lo[d].min(a[d]);
+                        hi[d] = hi[d].max(b[d]);
+                    }
+                }
+                (lo, hi)
+            }
+            fn sort_bn(ns: &mut [BN], primary: usize, use_abs: bool) {
+                ns.sort_by(|a, b| {
+                    let (al, ah) = a.mm();
+                    let (bl, bh) = b.mm();
+                    for o in 0..7 {
+                        let d = (primary + o) % 7;
+                        let ka = (al[d] + ah[d]) / 2;
+                        let kb = (bl[d] + bh[d]) / 2;
+                        let ord = if use_abs {
+                            ka.abs().cmp(&kb.abs())
+                        } else {
+                            ka.cmp(&kb)
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+            }
+            fn rec(mut ns: Vec<BN>) -> BN {
+                if ns.len() == 1 {
+                    return ns.pop().unwrap();
+                }
+                if ns.len() <= 19 {
+                    ns.sort_by_key(|n| {
+                        let (l, h) = n.mm();
+                        (0..7).map(|d| ((l[d] + h[d]) / 2).abs()).sum::<i64>()
+                    });
+                    let (lo, hi) = union_mm(&ns);
+                    return BN::Branch(lo, hi, ns);
+                }
+                let mut bs = 1usize;
+                while bs * 19 < ns.len() {
+                    bs *= 19;
+                }
+                let mut best_cost = i64::MAX;
+                let mut best_dim = 0;
+                for dim in 0..7 {
+                    sort_bn(&mut ns, dim, false);
+                    let mut cost = 0i64;
+                    for chunk in ns.chunks(bs) {
+                        let (l, h) = union_mm(chunk);
+                        cost += (0..7).map(|d| (h[d] - l[d]).abs()).sum::<i64>();
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_dim = dim;
+                    }
+                }
+                sort_bn(&mut ns, best_dim, false);
+                let mut buckets = Vec::new();
+                let mut it = ns.into_iter();
+                loop {
+                    let c: Vec<BN> = it.by_ref().take(bs).collect();
+                    if c.is_empty() {
+                        break;
+                    }
+                    let (l, h) = union_mm(&c);
+                    buckets.push(BN::Branch(l, h, c));
+                }
+                sort_bn(&mut buckets, best_dim, true);
+                let children: Vec<BN> = buckets
+                    .into_iter()
+                    .map(|b| match b {
+                        BN::Branch(_, _, cs) => rec(cs),
+                        leaf => leaf,
+                    })
+                    .collect();
+                let (lo, hi) = union_mm(&children);
+                BN::Branch(lo, hi, children)
+            }
+            fn flat(n: &BN, out: &mut Vec<AosNode>) -> u32 {
+                match n {
+                    BN::Leaf(lo, hi, v) => {
+                        let idx = out.len() as u32;
+                        out.push(AosNode {
+                            min: *lo,
+                            max: *hi,
+                            is_leaf: true,
+                            start_or_val: *v,
+                            len: 0,
+                        });
+                        idx
+                    }
+                    BN::Branch(lo, hi, cs) => {
+                        let start = out.len() as u32;
+                        for _ in cs {
+                            out.push(AosNode {
+                                min: [0; 7],
+                                max: [0; 7],
+                                is_leaf: false,
+                                start_or_val: 0,
+                                len: 0,
+                            });
+                        }
+                        for (i, c) in cs.iter().enumerate() {
+                            let cidx = flat(c, out);
+                            out[start as usize + i] = out[cidx as usize].clone();
+                        }
+                        let idx = out.len() as u32;
+                        out.push(AosNode {
+                            min: *lo,
+                            max: *hi,
+                            is_leaf: false,
+                            start_or_val: start,
+                            len: cs.len() as u16,
+                        });
+                        idx
+                    }
+                }
+            }
+            let leaves: Vec<BN> = entries
+                .iter()
+                .map(|&(b, v)| {
+                    BN::Leaf(
+                        std::array::from_fn(|d| b.min[d] as i64),
+                        std::array::from_fn(|d| b.max[d] as i64),
+                        v,
+                    )
+                })
+                .collect();
+            let r = rec(leaves);
+            let mut nodes = Vec::with_capacity(entries.len() * 2);
+            let root = flat(&r, &mut nodes);
+            Self { nodes, root }
+        }
+
+        #[inline]
+        fn dist_sq(n: &AosNode, q: &[i64; 7]) -> i64 {
+            let mut sum = 0i64;
+            for d in 0..7 {
+                let a = q[d] - n.max[d];
+                let delta = if a > 0 {
+                    a
+                } else {
+                    let b = n.min[d] - q[d];
+                    if b > 0 { b } else { 0 }
+                };
+                sum += delta * delta;
+            }
+            sum
+        }
+
+        fn search_node(&self, idx: u32, q: &[i64; 7], best_leaf: &mut u32, best_d: &mut i64) {
+            let n = &self.nodes[idx as usize];
+            let s = n.start_or_val as usize;
+            let e = s + n.len as usize;
+            for ci in s..e {
+                let ch = &self.nodes[ci];
+                let d = Self::dist_sq(ch, q);
+                if d < *best_d {
+                    if ch.is_leaf {
+                        *best_d = d;
+                        *best_leaf = ci as u32;
+                    } else {
+                        self.search_node(ci as u32, q, best_leaf, best_d);
+                    }
+                }
+            }
+        }
+
+        #[inline]
+        fn search(&self, q32: &[i32; 7], cursor: &mut Option<u32>) -> u32 {
+            let q: [i64; 7] = std::array::from_fn(|d| q32[d] as i64);
+            let mut best_leaf = u32::MAX;
+            let mut best_d = i64::MAX;
+            if let Some(ci) = *cursor {
+                let d = Self::dist_sq(&self.nodes[ci as usize], &q);
+                if d == 0 {
+                    return self.nodes[ci as usize].start_or_val;
+                }
+                best_leaf = ci;
+                best_d = d;
+            }
+            self.search_node(self.root, &q, &mut best_leaf, &mut best_d);
+            *cursor = Some(best_leaf);
+            self.nodes[best_leaf as usize].start_or_val
+        }
+    }
+
+    struct Fixtures {
+        soa16: SoaRTree<7, u32>,
+        soa19: SoaRTree<7, u32>,
+        aos19: AosRTree,
+        rand_qs: Vec<[i32; 7]>,
+        walk_qs: Vec<[i32; 7]>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(21_501);
+        let mut entries = Vec::with_capacity(2_500);
+        for i in 0..2_500u32 {
+            let mut min = [0i32; 7];
+            let mut max = [0i32; 7];
+            for d in 0..6 {
+                let a = ((rng.next_u32() % 30_001) as i32) - 15_000;
+                min[d] = a;
+                max[d] = (a + (rng.next_u32() % 4_500) as i32).min(20_000);
+            }
+            let off = ((rng.next_u32() % 2_000) as i32) - 1_000;
+            min[6] = off;
+            max[6] = off;
+            entries.push((HyperBox::new(min, max), i));
+        }
+        let rand_qs: Vec<[i32; 7]> = (0..2_000)
+            .map(|_| {
+                let mut q = [0i32; 7];
+                for slot in q.iter_mut().take(6) {
+                    *slot = ((rng.next_u32() % 36_001) as i32) - 18_000;
+                }
+                q
+            })
+            .collect();
+        let mut walk_qs = Vec::with_capacity(2_000);
+        let mut cur = [0i32; 7];
+        for _ in 0..2_000 {
+            for slot in cur.iter_mut().take(6) {
+                *slot = (*slot + ((rng.next_u32() % 1_201) as i32) - 600).clamp(-18_000, 18_000);
+            }
+            walk_qs.push(cur);
+        }
+        Fixtures {
+            soa16: SoaRTree::build(&entries),
+            soa19: SoaRTree::build_vanilla(&entries),
+            aos19: AosRTree::build(&entries),
+            rand_qs,
+            walk_qs,
+        }
+    });
+
+    #[divan::bench]
+    fn rtree_7d_2k_random_mouklib_soa16(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.rand_qs.len()))
+            .bench_local(|| {
+                let mut acc = 0u32;
+                for q in &f.rand_qs {
+                    acc = acc.wrapping_add(f.soa16.search_once(q));
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn rtree_7d_2k_random_mouklib_soa19_vanilla(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.rand_qs.len()))
+            .bench_local(|| {
+                let mut acc = 0u32;
+                for q in &f.rand_qs {
+                    acc = acc.wrapping_add(f.soa19.search_once(q));
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn rtree_7d_2k_random_aos_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.rand_qs.len()))
+            .bench_local(|| {
+                let mut acc = 0u32;
+                for q in &f.rand_qs {
+                    let mut c = None;
+                    acc = acc.wrapping_add(f.aos19.search(q, &mut c));
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn rtree_7d_2k_coherent_mouklib_soa19_cursor(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.walk_qs.len()))
+            .bench_local(|| {
+                let mut acc = 0u32;
+                let mut cur = RTreeCursor::new();
+                for q in &f.walk_qs {
+                    acc = acc.wrapping_add(f.soa19.search(q, &mut cur));
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn rtree_7d_2k_coherent_aos_scalar_cursor(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.walk_qs.len()))
+            .bench_local(|| {
+                let mut acc = 0u32;
+                let mut cur = None;
+                for q in &f.walk_qs {
+                    acc = acc.wrapping_add(f.aos19.search(q, &mut cur));
+                }
+                black_box(acc)
+            });
+    }
+}
+
+// ============================================================================
+// 22. v0.5.0: SIMD Voxel Lighting, Nibbles & 3D Voronoi (`mouklib::voxel`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod voxel_light_and_voronoi_sota {
+    use super::*;
+    use divan::counter::BytesCount;
+    use mouklib::voxel::{
+        collect_sky_boundary_x, pack_nibbles_u8, sky_sweep_row_u8, voronoi_3d_nearest3,
+    };
+
+    const ROW_W: usize = 544; // 34 chunks wide (Overworld tile + halo)
+    const ROWS: usize = 64;
+
+    struct Fixtures {
+        damp: Vec<u8>,
+        sky: Vec<u8>,
+        nib_src: Vec<u8>,
+        vx: Vec<[i32; 12]>,
+        vy: Vec<[i32; 12]>,
+        vz: Vec<[i32; 12]>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(22_501);
+        let damp: Vec<u8> = (0..ROW_W * ROWS)
+            .map(|i| {
+                if (i / ROW_W) > 50 && rng.next_u32().is_multiple_of(4) {
+                    15
+                } else if rng.next_u32().is_multiple_of(32) {
+                    1
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let sky: Vec<u8> = (0..ROW_W * ROWS)
+            .map(|i| if damp[i] == 15 { 0 } else { 15 })
+            .collect();
+        let nib_src: Vec<u8> = (0..4096 * 64)
+            .map(|_| (rng.next_u32() & 15) as u8)
+            .collect();
+        let mut vx = Vec::with_capacity(4_096);
+        let mut vy = Vec::with_capacity(4_096);
+        let mut vz = Vec::with_capacity(4_096);
+        for _ in 0..4_096 {
+            vx.push(std::array::from_fn(|_| ((rng.next_u32() % 48) as i32) - 24));
+            vy.push(std::array::from_fn(|_| ((rng.next_u32() % 32) as i32) - 16));
+            vz.push(std::array::from_fn(|_| ((rng.next_u32() % 48) as i32) - 24));
+        }
+        Fixtures {
+            damp,
+            sky,
+            nib_src,
+            vx,
+            vy,
+            vz,
+        }
+    });
+
+    #[divan::bench]
+    fn sky_sweep_34k_mouklib_avx512bw(bencher: Bencher) {
+        let f = &*FIX;
+        let mut sky_out = vec![0u8; ROW_W * ROWS];
+        let mut lvl = vec![15u8; ROW_W];
+        let mut flr = vec![256u16; ROW_W];
+        bencher
+            .counter(BytesCount::new(ROW_W * ROWS))
+            .bench_local(|| {
+                lvl.fill(15);
+                let mut alive = 0usize;
+                for r in 0..ROWS {
+                    let off = r * ROW_W;
+                    if sky_sweep_row_u8(
+                        &f.damp[off..off + ROW_W],
+                        &mut sky_out[off..off + ROW_W],
+                        &mut lvl,
+                        &mut flr,
+                        (ROWS - r) as u16,
+                    ) {
+                        alive += 1;
+                    }
+                }
+                black_box(alive)
+            });
+    }
+
+    #[divan::bench]
+    fn sky_sweep_34k_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        let mut sky_out = vec![0u8; ROW_W * ROWS];
+        let mut lvl = vec![15u8; ROW_W];
+        let mut flr = vec![256u16; ROW_W];
+        bencher
+            .counter(BytesCount::new(ROW_W * ROWS))
+            .bench_local(|| {
+                lvl.fill(15);
+                let mut alive = 0usize;
+                for r in 0..ROWS {
+                    let off = r * ROW_W;
+                    let damp_row = &f.damp[off..off + ROW_W];
+                    let sky_row = &mut sky_out[off..off + ROW_W];
+                    let y_u16 = (ROWS - r) as u16;
+                    let mut row_a = false;
+                    for x in 0..ROW_W {
+                        let l = lvl[x];
+                        if l == 0 {
+                            continue;
+                        }
+                        let d = damp_row[x];
+                        if d >= 15 {
+                            lvl[x] = 0;
+                            continue;
+                        }
+                        let next = l.saturating_sub(d);
+                        lvl[x] = next;
+                        if next != 0 {
+                            sky_row[x] = next;
+                            flr[x] = y_u16;
+                            row_a = true;
+                        }
+                    }
+                    if row_a {
+                        alive += 1;
+                    }
+                }
+                black_box(alive)
+            });
+    }
+
+    #[divan::bench]
+    fn sky_boundary_34k_mouklib_avx512bw(bencher: Bencher) {
+        let f = &*FIX;
+        let mut seeds = Vec::with_capacity(1024);
+        bencher
+            .counter(BytesCount::new(ROW_W * (ROWS - 2)))
+            .bench_local(|| {
+                seeds.clear();
+                for r in 1..(ROWS - 1) {
+                    let p = (r - 1) * ROW_W;
+                    let c = r * ROW_W;
+                    let n = (r + 1) * ROW_W;
+                    collect_sky_boundary_x(
+                        &f.sky[c..c + ROW_W],
+                        &f.damp[c..c + ROW_W],
+                        Some((&f.sky[p..p + ROW_W], &f.damp[p..p + ROW_W])),
+                        Some((&f.sky[n..n + ROW_W], &f.damp[n..n + ROW_W])),
+                        &mut seeds,
+                    );
+                }
+                black_box(seeds.len())
+            });
+    }
+
+    #[divan::bench]
+    fn sky_boundary_34k_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        let mut seeds = Vec::with_capacity(1024);
+        bencher
+            .counter(BytesCount::new(ROW_W * (ROWS - 2)))
+            .bench_local(|| {
+                seeds.clear();
+                for r in 1..(ROWS - 1) {
+                    let p = (r - 1) * ROW_W;
+                    let c = r * ROW_W;
+                    let n = (r + 1) * ROW_W;
+                    let cs = &f.sky[c..c + ROW_W];
+                    let cd = &f.damp[c..c + ROW_W];
+                    let ps = &f.sky[p..p + ROW_W];
+                    let pd = &f.damp[p..p + ROW_W];
+                    let ns = &f.sky[n..n + ROW_W];
+                    let nd = &f.damp[n..n + ROW_W];
+                    for x in 0..ROW_W {
+                        let cur = cs[x];
+                        if cur <= 1 {
+                            continue;
+                        }
+                        let th = cur - 1;
+                        let needs = (x > 0 && cs[x - 1] < th && cd[x - 1] < 15)
+                            || (x + 1 < ROW_W && cs[x + 1] < th && cd[x + 1] < 15)
+                            || (ps[x] < th && pd[x] < 15)
+                            || (ns[x] < th && nd[x] < 15);
+                        if needs {
+                            seeds.push(x as u32);
+                        }
+                    }
+                }
+                black_box(seeds.len())
+            });
+    }
+
+    #[divan::bench]
+    fn pack_nibbles_256k_mouklib_avx512bw(bencher: Bencher) {
+        let f = &*FIX;
+        let mut dst = vec![0u8; f.nib_src.len() / 2];
+        bencher
+            .counter(BytesCount::new(f.nib_src.len()))
+            .bench_local(|| black_box(pack_nibbles_u8(&f.nib_src, &mut dst)));
+    }
+
+    #[divan::bench]
+    fn pack_nibbles_256k_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        let mut dst = vec![0u8; f.nib_src.len() / 2];
+        bencher
+            .counter(BytesCount::new(f.nib_src.len()))
+            .bench_local(|| {
+                let mut acc = 0u8;
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    let b = (f.nib_src[2 * i] & 0x0F) | ((f.nib_src[2 * i + 1] & 0x0F) << 4);
+                    *slot = b;
+                    acc |= b;
+                }
+                black_box(acc != 0)
+            });
+    }
+
+    #[divan::bench]
+    fn voronoi12_top3_4k_mouklib_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.vx.len()))
+            .bench_local(|| {
+                let mut acc = 0i32;
+                for i in 0..f.vx.len() {
+                    let top = voronoi_3d_nearest3(0, 0, 0, &f.vx[i], &f.vy[i], &f.vz[i]);
+                    acc = acc.wrapping_add(top[0].0 + top[1].0 + top[2].0);
+                }
+                black_box(acc)
+            });
+    }
+
+    #[divan::bench]
+    fn voronoi12_top3_4k_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.vx.len()))
+            .bench_local(|| {
+                let mut acc = 0i32;
+                for i in 0..f.vx.len() {
+                    let (mut d1, mut d2, mut d3) = (i32::MAX, i32::MAX, i32::MAX);
+                    for s in 0..12 {
+                        let dx = f.vx[i][s];
+                        let dy = f.vy[i][s];
+                        let dz = f.vz[i][s];
+                        let d = dx * dx + dy * dy + dz * dz;
+                        if d < d1 {
+                            d3 = d2;
+                            d2 = d1;
+                            d1 = d;
+                        } else if d < d2 {
+                            d3 = d2;
+                            d2 = d;
+                        } else if d < d3 {
+                            d3 = d;
+                        }
+                    }
+                    acc = acc.wrapping_add(d1 + d2 + d3);
+                }
+                black_box(acc)
+            });
+    }
+}
+
+// ============================================================================
+// 23. v0.5.0: SIMD 3D AABB Index & 16-Ary BVH (`mouklib::spatial`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod spatial_aabb_and_bvh_sota {
+    use super::*;
+    use mouklib::spatial::{Aabb3D, AabbIndex3D, Bvh3D};
+
+    struct Fixtures {
+        jigsaw_aos: Vec<Aabb3D>,
+        jigsaw_soa: AabbIndex3D,
+        jigsaw_qs: Vec<Aabb3D>,
+
+        world_aos: Vec<(Aabb3D, u32)>,
+        world_soa: AabbIndex3D,
+        world_bvh: Bvh3D<u32>,
+        world_qs: Vec<Aabb3D>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(23_501);
+        let mut jigsaw_aos = Vec::with_capacity(256);
+        let mut jigsaw_soa = AabbIndex3D::with_capacity(256);
+        for _ in 0..256 {
+            let x = ((rng.next_u32() % 512) as i32) - 256;
+            let y = ((rng.next_u32() % 96) as i32) - 48;
+            let z = ((rng.next_u32() % 512) as i32) - 256;
+            let b = Aabb3D::new(x, y, z, x + 12, y + 10, z + 12);
+            jigsaw_aos.push(b);
+            jigsaw_soa.push(b);
+        }
+        let jigsaw_qs: Vec<Aabb3D> = (0..2_000)
+            .map(|_| {
+                let x = ((rng.next_u32() % 540) as i32) - 270;
+                let y = ((rng.next_u32() % 96) as i32) - 48;
+                let z = ((rng.next_u32() % 540) as i32) - 270;
+                Aabb3D::new(x, y, z, x + 10, y + 8, z + 10)
+            })
+            .collect();
+
+        let mut world_aos = Vec::with_capacity(2_000);
+        let mut world_soa = AabbIndex3D::with_capacity(2_000);
+        for i in 0..2_000u32 {
+            let x = ((rng.next_u32() % 16_000) as i32) - 8_000;
+            let y = ((rng.next_u32() % 256) as i32) - 64;
+            let z = ((rng.next_u32() % 16_000) as i32) - 8_000;
+            let b = Aabb3D::new(x, y, z, x + 48, y + 32, z + 48);
+            world_aos.push((b, i));
+            world_soa.push(b);
+        }
+        let world_bvh = Bvh3D::build(&world_aos);
+        let world_qs: Vec<Aabb3D> = (0..2_000)
+            .map(|_| {
+                let x = ((rng.next_u32() % 16_000) as i32) - 8_000;
+                let y = ((rng.next_u32() % 256) as i32) - 64;
+                let z = ((rng.next_u32() % 16_000) as i32) - 8_000;
+                Aabb3D::new(x, y, z, x + 64, y + 40, z + 64)
+            })
+            .collect();
+
+        Fixtures {
+            jigsaw_aos,
+            jigsaw_soa,
+            jigsaw_qs,
+            world_aos,
+            world_soa,
+            world_bvh,
+            world_qs,
+        }
+    });
+
+    #[divan::bench]
+    fn jigsaw_256_intersects_any_mouklib_soa_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.jigsaw_qs.len()))
+            .bench_local(|| {
+                let mut hits = 0usize;
+                for &q in &f.jigsaw_qs {
+                    hits += usize::from(f.jigsaw_soa.intersects_any(q));
+                }
+                black_box(hits)
+            });
+    }
+
+    #[divan::bench]
+    fn jigsaw_256_intersects_any_aos_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher
+            .counter(ItemsCount::new(f.jigsaw_qs.len()))
+            .bench_local(|| {
+                let mut hits = 0usize;
+                for &q in &f.jigsaw_qs {
+                    hits += usize::from(f.jigsaw_aos.iter().any(|b| b.intersects(&q)));
+                }
+                black_box(hits)
+            });
+    }
+
+    #[divan::bench]
+    fn broadphase_2k_overlaps_mouklib_bvh16_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = Vec::with_capacity(64);
+        bencher
+            .counter(ItemsCount::new(f.world_qs.len()))
+            .bench_local(|| {
+                let mut total = 0usize;
+                for &q in &f.world_qs {
+                    out.clear();
+                    f.world_bvh.query_overlaps(q, &mut out);
+                    total += out.len();
+                }
+                black_box(total)
+            });
+    }
+
+    #[divan::bench]
+    fn broadphase_2k_overlaps_mouklib_soa_avx512(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = Vec::with_capacity(64);
+        bencher
+            .counter(ItemsCount::new(f.world_qs.len()))
+            .bench_local(|| {
+                let mut total = 0usize;
+                for &q in &f.world_qs {
+                    out.clear();
+                    f.world_soa.query_overlaps(q, &mut out);
+                    total += out.len();
+                }
+                black_box(total)
+            });
+    }
+
+    #[divan::bench]
+    fn broadphase_2k_overlaps_aos_scalar_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        let mut out = Vec::with_capacity(64);
+        bencher
+            .counter(ItemsCount::new(f.world_qs.len()))
+            .bench_local(|| {
+                let mut total = 0usize;
+                for &q in &f.world_qs {
+                    out.clear();
+                    for &(b, id) in &f.world_aos {
+                        if b.intersects(&q) {
+                            out.push(id);
+                        }
+                    }
+                    total += out.len();
+                }
+                black_box(total)
+            });
+    }
+}
+
+// ============================================================================
+// 24. v0.5.0: Hierarchical Timing Wheel (`mouklib::timing_wheel`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod timing_wheel_calendar_sota {
+    use super::*;
+    use mouklib::timing_wheel::TimingWheel;
+    use std::collections::BTreeMap;
+
+    const EVENTS: usize = 100_000;
+
+    struct Fixtures {
+        // (relative_delay, item_id) scheduled in batches as simulation time advances
+        delays: Vec<u64>,
+    }
+
+    static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
+        let mut rng = Rng::new(24_501);
+        let delays: Vec<u64> = (0..EVENTS)
+            .map(|_| match rng.next_u32() % 10 {
+                0..=6 => 1 + (rng.next_u64() % 60),        // 70% short (fluid / redstone)
+                7..=8 => 64 + (rng.next_u64() % 3_500),    // 20% medium
+                _ => 4_096 + (rng.next_u64() % 120_000),   // 10% far
+            })
+            .collect();
+        Fixtures { delays }
+    });
+
+    #[divan::bench]
+    fn calendar_100k_mouklib_timing_wheel(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(EVENTS)).bench_local(|| {
+            let mut wheel = TimingWheel::new(0);
+            let mut due = Vec::with_capacity(64);
+            let mut now = 0u64;
+            let mut sum = 0u64;
+            for (i, &d) in f.delays.iter().enumerate() {
+                wheel.push(now + d, i as u64);
+                if (i & 7) == 7 {
+                    now += 1;
+                    due.clear();
+                    wheel.take_upto(now, &mut due);
+                    for &x in &due {
+                        sum = sum.wrapping_add(x);
+                    }
+                }
+            }
+            while wheel.pop_next_batch(&mut due).is_some() {
+                for &x in &due {
+                    sum = sum.wrapping_add(x);
+                }
+                due.clear();
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn calendar_100k_ring128_btreemap_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(EVENTS)).bench_local(|| {
+            // Exact `settle.rs`-style 128-slot ring + BTreeMap overflow!
+            const RING: usize = 128;
+            let mut ring: [Vec<u64>; RING] = std::array::from_fn(|_| Vec::new());
+            let mut overflow: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            let mut ring_base = 0u64;
+            let mut due = Vec::with_capacity(64);
+            let mut now = 0u64;
+            let mut sum = 0u64;
+
+            for (i, &d) in f.delays.iter().enumerate() {
+                let tick = now + d;
+                if tick >= ring_base && tick < ring_base + RING as u64 {
+                    ring[(tick as usize) & (RING - 1)].push(i as u64);
+                } else {
+                    overflow.entry(tick).or_default().push(i as u64);
+                }
+                if (i & 7) == 7 {
+                    now += 1;
+                    due.clear();
+                    while ring_base <= now {
+                        due.append(&mut ring[(ring_base as usize) & (RING - 1)]);
+                        ring_base += 1;
+                    }
+                    while let Some((&t, _)) = overflow.iter().next() {
+                        if t > now {
+                            break;
+                        }
+                        due.append(&mut overflow.remove(&t).unwrap());
+                    }
+                    for &x in &due {
+                        sum = sum.wrapping_add(x);
+                    }
+                }
+            }
+            // Drain remainder
+            for off in 0..RING as u64 {
+                let t = ring_base + off;
+                let s = &mut ring[(t as usize) & (RING - 1)];
+                if !s.is_empty() {
+                    overflow.entry(t).or_default().append(s);
+                }
+            }
+            for (_, v) in overflow {
+                for x in v {
+                    sum = sum.wrapping_add(x);
+                }
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn calendar_100k_std_btreemap_baseline(bencher: Bencher) {
+        let f = &*FIX;
+        bencher.counter(ItemsCount::new(EVENTS)).bench_local(|| {
+            let mut map: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            let mut now = 0u64;
+            let mut sum = 0u64;
+            for (i, &d) in f.delays.iter().enumerate() {
+                map.entry(now + d).or_default().push(i as u64);
+                if (i & 7) == 7 {
+                    now += 1;
+                    while let Some((&t, _)) = map.iter().next() {
+                        if t > now {
+                            break;
+                        }
+                        for x in map.remove(&t).unwrap() {
+                            sum = sum.wrapping_add(x);
+                        }
+                    }
+                }
+            }
+            for (_, v) in map {
+                for x in v {
+                    sum = sum.wrapping_add(x);
+                }
+            }
+            black_box(sum)
+        });
+    }
+}

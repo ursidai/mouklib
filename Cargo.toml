@@ -1,11 +1,11 @@
 [package]
 name = "mouklib"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 readme = "README.md"
-description = "Zero-dependency, algorithmically optimal native Rust data structures, dynamic graphs, UFO trees, CoW B+ trees, streaming sketches, sync/CDC/range filters, and AVX-512/AVX2 kernels."
+description = "Zero-dependency, algorithmically optimal native Rust data structures, dynamic graphs, UFO trees, CoW B+ trees, 0-ULP VBMI noise, SIMD R-Tree/BVH/voxel kernels, timing wheels, and sketches."
 repository = "https://github.com/ursidai/mouklib"
 documentation = "https://docs.rs/mouklib"
 keywords = ["data-structures", "simd", "algorithms", "sketches", "f14"]

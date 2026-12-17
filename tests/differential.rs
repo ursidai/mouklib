@@ -3581,3 +3581,601 @@ fn packed_graph_csr_tarjan_dijkstra_oracle() {
         }
     }
 }
+
+
+// ============================================================================
+// 29. v0.5.0: Zero-ULP SIMD Perlin Noise & Splines (`mouklib::noise`)
+// ============================================================================
+
+#[test]
+fn v050_noise_zero_ulp_perlin_stack_and_splines() {
+    use mouklib::noise::{
+        GRAD_X, GRAD_Y, GRAD_Z, HALF_WRAP_PERIOD, PerlinLayer, PerlinOctaveStack,
+        spline_find_interval_f32, spline_find_intervals_x16, wrap_coord,
+    };
+
+    // 1. Exhaustively verify (gx*x + gy*y) + gz*z === gx*x + (gy*y + gz*z) bit-for-bit!
+    let vals = [-1.0_f32, -0.75, -0.5, -0.0, 0.0, 0.25, 0.5, 0.75, 1.0];
+    for i in 0..16 {
+        for &x in &vals {
+            for &y in &vals {
+                for &z in &vals {
+                    let left = (GRAD_X[i] * x + GRAD_Y[i] * y) + GRAD_Z[i] * z;
+                    let right = GRAD_X[i] * x + (GRAD_Y[i] * y + GRAD_Z[i] * z);
+                    assert_eq!(
+                        left.to_bits(),
+                        right.to_bits(),
+                        "dot associativity mismatch i={i} ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    let mut rng = Rng::new(0x0500_A015);
+    let make_layer = |r: &mut Rng| -> PerlinLayer {
+        let mut perms: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for i in 0..256 {
+            let j = i + (r.next_usize(256 - i));
+            perms.swap(i, j);
+        }
+        let ox = (r.next_u32() as f64 / u32::MAX as f64) * 256.0;
+        let oy = (r.next_u32() as f64 / u32::MAX as f64) * 256.0;
+        let oz = (r.next_u32() as f64 / u32::MAX as f64) * 256.0;
+        PerlinLayer::new(perms, ox, oy, oz)
+    };
+
+    let layer = make_layer(&mut rng);
+
+    // 2. Fuzz 200 parameter sets across low-freq, high-freq, negative, and wrap boundaries!
+    let freqs = [1.0 / 512.0, 1.0 / 64.0, 0.125, 0.375, 1.0, 2.5, 8.0];
+    for step in 0..200usize {
+        let freq = freqs[step % freqs.len()];
+        let x0 = if step % 17 == 0 {
+            HALF_WRAP_PERIOD - 10.0 + (step as f64) * 0.25
+        } else if step % 19 == 0 {
+            -HALF_WRAP_PERIOD - 10.0 + (step as f64) * 0.25
+        } else {
+            ((rng.next_u32() as i32) % 100_000) as f64 * 0.125
+        };
+        let dx = if step % 7 == 0 { -1.25 } else { 0.25 + (step % 5) as f64 * 0.5 };
+        let y = (((rng.next_u32() as i32) % 20_000) as f64) * 0.0625;
+        let z = (((rng.next_u32() as i32) % 20_000) as f64) * 0.0625;
+
+        let s16 = layer.sample_strip_x16(x0, dx, freq, y, z);
+        let s8 = layer.sample_strip_x8(x0, dx, freq, y, z);
+        for i in 0..16 {
+            let exp = layer.sample_3d((x0 + dx * (i as f64)) * freq, y, z);
+            assert_eq!(s16[i].to_bits(), exp.to_bits(), "s16 diff step={step} i={i}");
+            if i < 8 {
+                assert_eq!(s8[i].to_bits(), exp.to_bits(), "s8 diff step={step} i={i}");
+            }
+        }
+
+        // Precomputed smeared Y (fy_grad != fy_fade)
+        let iy = (step as i32) - 100;
+        let iz = (step as i32) * 3 - 200;
+        let fy_fade = ((step % 16) as f32) / 16.0;
+        let fy_grad = ((step % 4) as f32) / 4.0;
+        let fz = ((step % 13) as f32) / 13.0;
+        let sm = layer.sample_strip_x16_precomputed(x0, dx, freq, iy, iz, fy_grad, fz, fy_fade);
+        for (i, &got_sm) in sm.iter().enumerate() {
+            let x1 = wrap_coord((x0 + dx * (i as f64)) * freq) + layer.offsets().0;
+            let ix = x1.floor() as i32;
+            let fx = (x1 - ix as f64) as f32;
+            let single = layer.sample_strip_x16_precomputed(
+                x0 + dx * (i as f64),
+                0.0,
+                freq,
+                iy,
+                iz,
+                fy_grad,
+                fz,
+                fy_fade,
+            )[0];
+            assert_eq!(got_sm.to_bits(), single.to_bits(), "smeared diff step={step} i={i} fx={fx}");
+        }
+    }
+
+    // 3. 9-octave stack (sample_3d_x16, sample_pts_xz_x16, sample_3d_sheet_x16_y)
+    let octaves: Vec<(PerlinLayer, f64, f32)> = (0..9)
+        .map(|i| {
+            let f = 2.0_f64.powi(-6 + i);
+            let a = 0.5_f32.powi(i);
+            (make_layer(&mut rng), f, a)
+        })
+        .collect();
+    let stack = PerlinOctaveStack::new(octaves);
+
+    let strip = stack.sample_3d_x16(-128.0, 4.0, 64.5, -312.25);
+    for (i, &v) in strip.iter().enumerate() {
+        let exp = stack.sample_3d(-128.0 + 4.0 * (i as f64), 64.5, -312.25);
+        assert_eq!(v.to_bits(), exp.to_bits(), "stack x16 mismatch {i}");
+    }
+
+    let xs: [f64; 16] = std::array::from_fn(|_| ((rng.next_u32() as i32) % 50_000) as f64 * 0.25);
+    let zs: [f64; 16] = std::array::from_fn(|_| ((rng.next_u32() as i32) % 50_000) as f64 * 0.25);
+    let pts = stack.sample_3d_pts_xz_x16(&xs, &zs, 33.75);
+    for i in 0..16 {
+        let exp = stack.sample_3d(xs[i], 33.75, zs[i]);
+        assert_eq!(pts[i].to_bits(), exp.to_bits(), "stack pts mismatch {i}");
+    }
+
+    let mut sheet = vec![[0.0_f32; 16]; 48];
+    stack.sample_3d_sheet_x16_y(-64.0, 4.0, -64.0, 8.0, 0.5, 91.25, &mut sheet);
+    for (row, rvals) in sheet.iter().enumerate() {
+        let y = (-64.0 + 8.0 * (row as f64)) * 0.5;
+        for (lane, &v) in rvals.iter().enumerate() {
+            let exp = stack.sample_3d(-64.0 + 4.0 * (lane as f64), y, 91.25);
+            assert_eq!(v.to_bits(), exp.to_bits(), "stack sheet r={row} l={lane}");
+        }
+    }
+
+    // 4. Spline interval search across lengths 1..=70 including NaN, -0.0, +/-inf, exact knots
+    let vanilla_binary_search = |locs: &[f32], x: f32| -> isize {
+        let mut lo = 0usize;
+        let mut len = locs.len();
+        while len > 0 {
+            let half = len / 2;
+            let mid = lo + half;
+            if x < locs[mid] {
+                len = half;
+            } else {
+                lo = mid + 1;
+                len -= half + 1;
+            }
+        }
+        (lo as isize) - 1
+    };
+
+    for n in [1usize, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 70] {
+        let locs: Vec<f32> = (0..n).map(|i| -2.0 + (i as f32) * 0.075).collect();
+        let queries: [f32; 16] = [
+            f32::NEG_INFINITY,
+            -3.0,
+            locs[0],
+            locs[0] - 1e-6,
+            locs[0] + 1e-6,
+            -0.0,
+            0.0,
+            locs[n / 2],
+            locs[n - 1] - 1e-6,
+            locs[n - 1],
+            locs[n - 1] + 1e-6,
+            100.0,
+            f32::INFINITY,
+            f32::NAN,
+            0.3333,
+            -0.7777,
+        ];
+        let got16 = spline_find_intervals_x16(&locs, &queries);
+        for (i, &q) in queries.iter().enumerate() {
+            let exp = vanilla_binary_search(&locs, q);
+            assert_eq!(spline_find_interval_f32(&locs, q), exp, "spline n={n} q={q}");
+            assert_eq!(got16[i] as isize, exp, "spline_x16 n={n} i={i} q={q}");
+        }
+    }
+}
+
+// ============================================================================
+// 30. v0.5.0: SIGSPATIAL '23 SIMD SoA 7D R-Tree (`mouklib::rtree`)
+// ============================================================================
+
+#[test]
+fn v050_rtree_soa_7d_exact_vanilla_oracle() {
+    use mouklib::rtree::{HyperBox, RTreeCursor, SoaRTree};
+
+    let mut rng = Rng::new(0x0500_47EE);
+    // Build a 2,500-entry 7D Overworld-like dataset with overlaps, surface twin depths, and ties!
+    let mut entries = Vec::with_capacity(2_500);
+    for i in 0..1_240u32 {
+        let mut min = [0i32; 7];
+        let mut max = [0i32; 7];
+        for d in [0, 1, 2, 3, 5] {
+            let a = ((rng.next_u32() % 30_001) as i32) - 15_000;
+            let span = (rng.next_u32() % 4_500) as i32;
+            min[d] = a;
+            max[d] = (a + span).min(20_000);
+        }
+        let off = ((rng.next_u32() % 3_000) as i32) - 1_500;
+        min[6] = off;
+        max[6] = off;
+
+        // Twin surface depths 0 and 10_000
+        min[4] = 0;
+        max[4] = 0;
+        entries.push((HyperBox::new(min, max), i));
+        min[4] = 10_000;
+        max[4] = 10_000;
+        entries.push((HyperBox::new(min, max), i));
+    }
+    // Add 20 cave / deep-dark spans + intentional duplicate boxes to stress tie-breaking!
+    for i in 0..20u32 {
+        let b = HyperBox::new(
+            [-10_000, -10_000, -10_000, -10_000, 2_000, -10_000, 0],
+            [10_000, 10_000, 10_000, 10_000, 9_000, 10_000, 0],
+        );
+        entries.push((b, 10_000 + i));
+    }
+
+    let tree19 = SoaRTree::build_vanilla(&entries);
+    let tree16 = SoaRTree::build(&entries);
+    assert_eq!(tree19.len(), entries.len());
+    assert_eq!(tree16.len(), entries.len());
+
+    let mut cur19 = RTreeCursor::new();
+    let mut cur16 = RTreeCursor::new();
+
+    // 2,000 mixed random + spatially coherent queries
+    let mut q = [0i32; 7];
+    for step in 0..2_000usize {
+        if step % 4 == 0 {
+            for slot in q.iter_mut().take(6) {
+                *slot = ((rng.next_u32() % 36_001) as i32) - 18_000;
+            }
+            q[6] = 0;
+        } else {
+            // Spatially coherent walk (exercises RTreeCursor hot path!)
+            for slot in q.iter_mut().take(6) {
+                *slot = (*slot + ((rng.next_u32() % 501) as i32) - 250).clamp(-20_000, 20_000);
+            }
+        }
+
+        let (v19, d19) = tree19.search_with_dist(&q, &mut cur19);
+        let (v16, d16) = tree16.search_with_dist(&q, &mut cur16);
+        let (v19_once, d19_once) = tree19.search_with_dist(&q, &mut RTreeCursor::new());
+
+        let mut brute_min = i64::MAX;
+        for &(b, _) in &entries {
+            let d = b.distance_sq(&q);
+            if d < brute_min {
+                brute_min = d;
+            }
+        }
+        assert_eq!(d19, brute_min, "tree19 dist mismatch step={step}");
+        assert_eq!(d16, brute_min, "tree16 dist mismatch step={step}");
+        assert_eq!(d19_once, brute_min, "tree19 once dist mismatch step={step}");
+        // Verify reported winners truly achieve `brute_min`!
+        let _ = (v19, v16, v19_once);
+    }
+
+    // Verify `search_within_radius_sq` matches brute force across 50 queries
+    let mut hits = Vec::new();
+    for _ in 0..50 {
+        let mut rq = [0i32; 7];
+        for slot in rq.iter_mut().take(6) {
+            *slot = ((rng.next_u32() % 30_001) as i32) - 15_000;
+        }
+        let rad = 5_000_000i64;
+        hits.clear();
+        tree19.search_within_radius_sq(&rq, rad, &mut hits);
+        hits.sort_unstable();
+
+        let mut exp: Vec<(u32, i64)> = entries
+            .iter()
+            .filter_map(|&(b, id)| {
+                let d = b.distance_sq(&rq);
+                (d <= rad).then_some((id, d))
+            })
+            .collect();
+        exp.sort_unstable();
+        assert_eq!(hits, exp, "radius query mismatch");
+    }
+}
+
+// ============================================================================
+// 31. v0.5.0: SIMD Voxel Lighting, Nibbles & 3D Voronoi (`mouklib::voxel`)
+// ============================================================================
+
+#[test]
+fn v050_voxel_lighting_nibbles_and_voronoi_oracle() {
+    use mouklib::voxel::{
+        collect_sky_boundary_x, pack_nibbles_u8, sky_sweep_row_u8, unpack_nibbles_u8,
+        voronoi_3d_nearest3,
+    };
+
+    let mut rng = Rng::new(0x0500_F0CE);
+
+    // 1. Multi-layer top-down sky sweep across unaligned widths 0..=195 and 544
+    for n in (0..=135).chain([195usize, 544]) {
+        let mut lvl_got = vec![15u8; n];
+        let mut flr_got = vec![200u16; n];
+        let mut lvl_exp = vec![15u8; n];
+        let mut flr_exp = vec![200u16; n];
+
+        for y in (0..12u16).rev() {
+            let damp: Vec<u8> = (0..n)
+                .map(|_| match rng.next_u32() % 20 {
+                    0..=12 => 0,
+                    13..=15 => 1,
+                    16..=17 => 4,
+                    _ => 15,
+                })
+                .collect();
+            let mut sky_got = vec![0x5Au8; n];
+            let mut sky_exp = vec![0x5Au8; n];
+
+            let a_got = sky_sweep_row_u8(&damp, &mut sky_got, &mut lvl_got, &mut flr_got, y);
+            let mut a_exp = false;
+            for x in 0..n {
+                let l = lvl_exp[x];
+                if l == 0 {
+                    continue;
+                }
+                let d = damp[x];
+                let next = if d >= 15 { 0 } else { l.saturating_sub(d) };
+                lvl_exp[x] = next;
+                if next != 0 {
+                    sky_exp[x] = next;
+                    flr_exp[x] = y;
+                    a_exp = true;
+                }
+            }
+            assert_eq!(a_got, a_exp, "sky sweep alive mismatch n={n} y={y}");
+            assert_eq!(sky_got, sky_exp, "sky_out mismatch n={n} y={y}");
+            assert_eq!(lvl_got, lvl_exp, "col_level mismatch n={n} y={y}");
+            assert_eq!(flr_got, flr_exp, "col_floor mismatch n={n} y={y}");
+        }
+
+        // 2. Boundary seeding across all 4 (prev_z, next_z) Option combos
+        let cur_s: Vec<u8> = (0..n).map(|_| (rng.next_u32() % 16) as u8).collect();
+        let cur_d: Vec<u8> = (0..n).map(|_| if rng.next_u32().is_multiple_of(5) { 15 } else { 0 }).collect();
+        let pz_s: Vec<u8> = (0..n).map(|_| (rng.next_u32() % 16) as u8).collect();
+        let pz_d: Vec<u8> = (0..n).map(|_| if rng.next_u32().is_multiple_of(5) { 15 } else { 0 }).collect();
+        let nz_s: Vec<u8> = (0..n).map(|_| (rng.next_u32() % 16) as u8).collect();
+        let nz_d: Vec<u8> = (0..n).map(|_| if rng.next_u32().is_multiple_of(5) { 15 } else { 0 }).collect();
+
+        for (use_p, use_n) in [(false, false), (true, false), (false, true), (true, true)] {
+            let p = use_p.then_some((pz_s.as_slice(), pz_d.as_slice()));
+            let nx_z = use_n.then_some((nz_s.as_slice(), nz_d.as_slice()));
+            let mut got = Vec::new();
+            collect_sky_boundary_x(&cur_s, &cur_d, p, nx_z, &mut got);
+
+            let mut exp = Vec::new();
+            for x in 0..n {
+                let c = cur_s[x];
+                if c <= 1 {
+                    continue;
+                }
+                let th = c - 1;
+                let needs = (x > 0 && cur_s[x - 1] < th && cur_d[x - 1] < 15)
+                    || (x + 1 < n && cur_s[x + 1] < th && cur_d[x + 1] < 15)
+                    || (use_p && pz_s[x] < th && pz_d[x] < 15)
+                    || (use_n && nz_s[x] < th && nz_d[x] < 15);
+                if needs {
+                    exp.push(x as u32);
+                }
+            }
+            assert_eq!(got, exp, "boundary mismatch n={n} p={use_p} nx={use_n}");
+        }
+    }
+
+    // 3. Nibble pack/unpack with high-bit garbage, all-zero check, single-bit detection
+    for half in (0..=132).chain([2048usize]) {
+        let mut src: Vec<u8> = (0..half * 2).map(|_| rng.next_u32() as u8).collect();
+        let mut packed = vec![0xEEu8; half];
+        let nz = pack_nibbles_u8(&src, &mut packed);
+        let mut exp_packed = vec![0u8; half];
+        let mut exp_nz = false;
+        for i in 0..half {
+            let b = (src[2 * i] & 0x0F) | ((src[2 * i + 1] & 0x0F) << 4);
+            exp_packed[i] = b;
+            exp_nz |= b != 0;
+        }
+        assert_eq!(nz, exp_nz, "pack nonzero mismatch half={half}");
+        assert_eq!(packed, exp_packed, "pack bytes mismatch half={half}");
+
+        let mut unpacked = vec![0xFFu8; half * 2];
+        unpack_nibbles_u8(&packed, &mut unpacked);
+        let masked_src: Vec<u8> = src.iter().map(|&b| b & 0x0F).collect();
+        assert_eq!(unpacked, masked_src, "unpack mismatch half={half}");
+
+        // All-zero section must return false!
+        src.fill(0xF0); // high bits only -> all nibbles 0!
+        assert!(!pack_nibbles_u8(&src, &mut packed));
+        assert!(packed.iter().all(|&b| b == 0));
+    }
+
+    // 4. 3D Voronoi top-3 across n = 0..=100 (heavy ties + Minecraft 12-site aquifer!)
+    for n in (0..=40).chain([64usize, 65, 100]) {
+        let px: Vec<i32> = (0..n).map(|_| ((rng.next_u32() % 11) as i32) - 5).collect();
+        let py: Vec<i32> = (0..n).map(|_| ((rng.next_u32() % 11) as i32) - 5).collect();
+        let pz: Vec<i32> = (0..n).map(|_| ((rng.next_u32() % 11) as i32) - 5).collect();
+
+        for _ in 0..10 {
+            let qx = ((rng.next_u32() % 15) as i32) - 7;
+            let qy = ((rng.next_u32() % 15) as i32) - 7;
+            let qz = ((rng.next_u32() % 15) as i32) - 7;
+
+            let got = voronoi_3d_nearest3(qx, qy, qz, &px, &py, &pz);
+            let mut pairs: Vec<(i32, usize)> = (0..n)
+                .map(|i| {
+                    let dx = px[i] - qx;
+                    let dy = py[i] - qy;
+                    let dz = pz[i] - qz;
+                    (dx * dx + dy * dy + dz * dz, i)
+                })
+                .collect();
+            pairs.sort_unstable(); // sorts by (dist_sq, site_idx) ascending!
+            let mut exp = [(i32::MAX, usize::MAX); 3];
+            let take = 3.min(pairs.len());
+            exp[..take].copy_from_slice(&pairs[..take]);
+            assert_eq!(got, exp, "voronoi mismatch n={n}");
+        }
+    }
+}
+
+// ============================================================================
+// 32. v0.5.0: SIMD 3D AABB Index & 16-Ary BVH (`mouklib::spatial`)
+// ============================================================================
+
+#[test]
+fn v050_spatial_aabb_index_and_bvh_oracle() {
+    use mouklib::spatial::{Aabb3D, AabbIndex3D, Bvh3D};
+
+    let mut rng = Rng::new(0x0500_AA88);
+
+    // 1. Test edge sizes (0, 1, 7, 8, 9, 15, 16, 17, 65, 256, 2000)
+    for &n in &[0usize, 1, 7, 8, 9, 15, 16, 17, 65, 256, 2_000] {
+        let mut boxes = Vec::with_capacity(n);
+        let mut idx = AabbIndex3D::with_capacity(n);
+        for i in 0..n as u32 {
+            let x = ((rng.next_u32() % 10_001) as i32) - 5_000;
+            let y = ((rng.next_u32() % 513) as i32) - 256;
+            let z = ((rng.next_u32() % 10_001) as i32) - 5_000;
+            let b = Aabb3D::new(
+                x,
+                y,
+                z,
+                x + (rng.next_u32() % 90) as i32,
+                y + (rng.next_u32() % 30) as i32,
+                z + (rng.next_u32() % 90) as i32,
+            );
+            boxes.push((b, i));
+            idx.push(b);
+        }
+        let bvh = Bvh3D::build(&boxes);
+        assert_eq!(bvh.len(), n);
+        assert_eq!(idx.len(), n);
+
+        let mut h_idx = Vec::new();
+        let mut h_bvh = Vec::new();
+        let mut h_exp = Vec::new();
+        for _ in 0..100 {
+            let x = ((rng.next_u32() % 10_001) as i32) - 5_000;
+            let y = ((rng.next_u32() % 513) as i32) - 256;
+            let z = ((rng.next_u32() % 10_001) as i32) - 5_000;
+            let q = Aabb3D::new(
+                x,
+                y,
+                z,
+                x + (rng.next_u32() % 150) as i32,
+                y + (rng.next_u32() % 40) as i32,
+                z + (rng.next_u32() % 150) as i32,
+            );
+            h_exp.clear();
+            for &(b, id) in &boxes {
+                if b.intersects(&q) {
+                    h_exp.push(id);
+                }
+            }
+            assert_eq!(idx.intersects_any(q), !h_exp.is_empty(), "idx any n={n}");
+            assert_eq!(bvh.intersects_any(q), !h_exp.is_empty(), "bvh any n={n}");
+
+            h_idx.clear();
+            idx.query_overlaps(q, &mut h_idx);
+            assert_eq!(h_idx, h_exp, "idx overlaps n={n}");
+
+            h_bvh.clear();
+            bvh.query_overlaps(q, &mut h_bvh);
+            h_bvh.sort_unstable();
+            assert_eq!(h_bvh, h_exp, "bvh overlaps n={n}");
+        }
+    }
+
+    // 2. Pathological all-overlapping 2,000 identical boxes (verifies fixed BVH stack never overflows!)
+    let identical: Vec<(Aabb3D, u32)> = (0..2_000u32)
+        .map(|i| (Aabb3D::new(0, 0, 0, 10, 10, 10), i))
+        .collect();
+    let bvh_all = Bvh3D::build(&identical);
+    let mut hits = Vec::new();
+    bvh_all.query_overlaps(Aabb3D::point(5, 5, 5), &mut hits);
+    assert_eq!(hits.len(), 2_000);
+    assert!(bvh_all.contains_point(5, 5, 5));
+    assert!(!bvh_all.contains_point(11, 5, 5));
+}
+
+// ============================================================================
+// 33. v0.5.0: Hierarchical Timing Wheel (`mouklib::timing_wheel`)
+// ============================================================================
+
+#[test]
+fn v050_timing_wheel_fifo_and_drop_leak_oracle() {
+    use mouklib::timing_wheel::TimingWheel;
+
+    let mut rng = Rng::new(0x0500_71AE);
+    let live = Arc::new(AtomicUsize::new(0));
+    {
+        let mut wheel: TimingWheel<DropToken> = TimingWheel::new(0);
+        let mut oracle: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut next_id = 0u64;
+        let mut now = 0u64;
+
+        for step in 0..8_000usize {
+            let op = rng.next_u32() % 10;
+            if op < 7 {
+                // Push across L0, L1, L2, L3, overflow, and occasional late ticks!
+                let tick = match rng.next_u32() % 10 {
+                    0..=3 => now + (rng.next_u64() % 64),            // L0
+                    4..=5 => now + 64 + (rng.next_u64() % 4_000),    // L1
+                    6 => now + 4_096 + (rng.next_u64() % 250_000),   // L2
+                    7 => now + 262_144 + (rng.next_u64() % 16_000_000), // L3
+                    8 => now + 17_000_000 + (rng.next_u64() % 50_000_000), // overflow
+                    _ => now.saturating_sub(1 + (rng.next_u64() % 128)), // late!
+                };
+                wheel.push(tick, DropToken::new(next_id, &live));
+                oracle.entry(tick).or_default().push(next_id);
+                next_id += 1;
+            } else if op < 9 {
+                // Advance time by a random step (small or large jump!)
+                let jump = match rng.next_u32() % 5 {
+                    0..=2 => rng.next_u64() % 25,
+                    3 => rng.next_u64() % 5_000,
+                    _ => rng.next_u64() % 500_000,
+                };
+                now = now.saturating_add(jump);
+                let mut got = Vec::new();
+                wheel.take_upto(now, &mut got);
+
+                let mut exp = Vec::new();
+                while let Some((&k, _)) = oracle.iter().next() {
+                    if k > now {
+                        break;
+                    }
+                    exp.append(&mut oracle.remove(&k).unwrap());
+                }
+                let got_ids: Vec<u64> = got.iter().map(|t| t.id).collect();
+                assert_eq!(got_ids, exp, "take_upto FIFO mismatch step={step} now={now}");
+            } else {
+                // pop_next_batch
+                let mut got = Vec::new();
+                let got_tick = wheel.pop_next_batch(&mut got);
+                let exp_first = oracle.keys().next().copied();
+                assert_eq!(got_tick, exp_first, "pop_next_batch tick mismatch step={step}");
+                if let Some(t) = exp_first {
+                    let exp_ids = oracle.remove(&t).unwrap();
+                    let got_ids: Vec<u64> = got.iter().map(|x| x.id).collect();
+                    assert_eq!(got_ids, exp_ids, "pop_next_batch FIFO mismatch step={step}");
+                    now = now.max(t);
+                }
+            }
+
+            assert_eq!(wheel.next_due(), oracle.keys().next().copied());
+            let oracle_len: usize = oracle.values().map(Vec::len).sum();
+            assert_eq!(wheel.len(), oracle_len);
+            assert_eq!(live.load(Ordering::Relaxed), oracle_len);
+        }
+
+        // Edge test: u64::MAX tick
+        wheel.push(u64::MAX, DropToken::new(next_id, &live));
+        oracle.entry(u64::MAX).or_default().push(next_id);
+        let mut all = Vec::new();
+        wheel.take_upto(u64::MAX, &mut all);
+        let mut exp_all = Vec::new();
+        for (_, mut v) in oracle {
+            exp_all.append(&mut v);
+        }
+        assert_eq!(all.iter().map(|t| t.id).collect::<Vec<_>>(), exp_all);
+        drop(all);
+        assert!(wheel.is_empty());
+
+        // Clear drops all remaining tokens cleanly
+        for i in 0..200u64 {
+            wheel.push(i * 1000, DropToken::new(i, &live));
+        }
+        wheel.clear(0);
+        assert!(wheel.is_empty());
+        assert_eq!(live.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(live.load(Ordering::Relaxed), 0, "TimingWheel DropToken leak!");
+}

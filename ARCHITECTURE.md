@@ -148,3 +148,28 @@ Implements Farach-Colton, Krapivin & Kuszmaul's non-reordering open addressing:
   - `CsrGraph::count_triangles` orients edges from lower to higher degree ($O(m \cdot \alpha(G))$) and probes an L1/L2-resident sparse-cleared 1-bit-per-vertex bitset (Schank–Wagner, **1.85× faster** than scalar merge-join), while `common_neighbors_count` uses zero-write AVX-512/AVX2 register-only block matching.
   - `DynamicDag` runs synchronized bidirectional Pearce–Kelly / BFGT search inside `[rank(v), rank(u)]` with sparse `|B| + |F|` slot relabeling and optional warm-start permutation hints (*McCauley et al., 2024*), delivering **55×–130× faster** incremental cycle checks than `petgraph`.
   - Iterative (zero-recursion) Tarjan `bridges` / `articulation_points` / `biconnected_components` handle million-node lines safely, and 65-bucket `lzcnt` `dijkstra_radix` beats `petgraph::algo::dijkstra` by **1.73×** and `BinaryHeap` on CSR by **1.30×**.
+
+
+---
+
+## 13. Procedural Worldgen, Spatial Broadphase, Voxel Kernels & Simulation Calendars (`noise`, `rtree`, `voxel`, `spatial`, `timing_wheel`)
+
+- **0-ULP Non-FMA AVX-512 VBMI Gradient Noise & Splines (`src/noise.rs`):**
+  - Strictly emits separate `mul` + `add`/`sub` instructions (never fused multiply-add contraction), guaranteeing 100% `f32::to_bits()` identity with scalar Java/Rust IEEE-754 arithmetic across x86-64 and AArch64.
+  - Because every 3D Perlin gradient vector in `GRAD_{X,Y,Z}` contains at least one `0.0` component, `(gx * x + gy * y) + gz * z` is IEEE-754 bit-identical to `gx * x + (gy * y + gz * z)` across all finite inputs including `-0.0`, allowing `yz00..yz11` tables to be hoisted outside X loops into single 512-bit ZMM registers queried in 1 cycle via `_mm512_permutexvar_ps` (`vpermps`).
+  - On AVX-512 VBMI CPUs, the entire 256-byte permutation table stays pinned in 4 ZMM registers (`t0..t3`); packing 4 lattice corners × 16 lanes = 64 byte indices into one ZMM resolves 64 arbitrary permutation lookups in 4 register instructions (`vpermi2b` × 2 + `vpmovb2m` + `vpblendmb`) with **zero memory gathers**, driving **15.8× faster** 9-octave vertical Y-sheets (`add_sheet_x16_y`) and **6.7×–13.0× faster** strips.
+  - `spline_find_intervals_x16` uses `_mm512_cmp_ps_mask::<_CMP_NLT_UQ>` (`!(x < loc)`) so `NaN` and `-0.0` match Vanilla `Mth.binarySearch` identically (**22.8× faster**).
+- **SIGSPATIAL '23 Half-Interleaved 16-Wide SoA R-Tree (`src/rtree.rs`):**
+  - Stores each branch's child bounding boxes in 64-byte-aligned 16-lane `SoaBlock<D>` arrays where children `0..8` occupy even `i32` lanes `(0, 2, ..., 14)` and children `8..16` occupy odd lanes `(1, 3, ..., 15)`.
+  - Under **AVX-512**, `_mm512_mul_epi32(delta, delta)` produces children `0..8`'s exact `i64` squared deltas in one contiguous ZMM and `_mm512_srli_epi64::<32>` + `_mm512_mul_epi32` produces children `8..16` in a second contiguous ZMM — **zero shuffles**. Under **AVX2**, splitting the same array into `[0..8]` and `[8..16]` yields four contiguous 4-lane `i64` YMMs — again zero shuffles.
+  - Blocks with `<= 8` children (like the 3-child tail of Vanilla 19-way branches) skip the odd half completely, and `mask.trailing_zeros()` visits `< best_dist` candidates in exact left-to-right order (**11.1×–13.9× faster** 7D climate queries with 100% identical Vanilla tie-breaking).
+- **Dense Voxel Lighting, Zero-Shuffle Nibbles & 9-Op Voronoi Top-3 (`src/voxel.rs`):**
+  - `sky_sweep_row_u8` processes 64 columns/iter in AVX-512BW (`vpmovb2m` dead-block skip, `_mm512_maskz_subs_epu8`, masked `u8`/`u16` stores — **11.3× faster**).
+  - `collect_sky_boundary_x` evaluates all 4 horizontal neighbors across 64 voxels in parallel and extracts sparse boundary hits via `tzcnt` (**7.3× faster**).
+  - `pack_nibbles_u8` fuses 64→32 byte packing via `vpmaddubsw(v & 0x0F, 0x1001)` + `vpmovwb` while accumulating an `or_acc` vector for zero-section omission (**136.2 GB/s, 52.7× faster** than scalar); `unpack_nibbles_u8` reverses 32→64 bytes via `vpmovzxbw` + shift/mask/OR with zero shuffles.
+  - `voronoi_3d_nearest3` packs `(dist << 4) | idx` into a single `i32` ZMM for `n <= 16` (baking lowest-index tie-breaking into the low 4 bits) and runs a branchless 4-lane vertical sorting network + 9-op sorted-triple XMM merge (**202 Mq/s = 4.95 ns/query, 2.81× faster** than scalar).
+- **Dynamic SoA `AabbIndex3D` & Static 16-Ary `Bvh3D` (`src/spatial.rs`):**
+  - `AabbIndex3D` uses an unrolled 2×16 branchless 6-axis masked `vpcmpd` loop (`m0 | m1 != 0`), eliminating 50/50 X/Z branch mispredictions on unsorted box sets (**3.97× faster** than AoS scalar while preserving $O(1)$ `push`/`truncate`).
+  - `Bvh3D` builds spatially tight 16-child clusters via 4-level binary longest-axis median splits (`select_nth_unstable_by_key`) into 64-byte-aligned nodes traversed with a fixed `[u32; 256]` stack and single X+Z short-circuit (**43.5× faster** than AoS scalar on 2,000 boxes).
+- **4-Level 64-Ary XOR-Prefix `TimingWheel<T>` (`src/timing_wheel.rs`):**
+  - Partitions ticks by `(due ^ cursor)` 6-bit radix epochs across 4 levels (`64^4 = 16,777,216` ticks) plus `late` / `overflow` maps. Because buckets are strictly disjoint by epoch prefix and `advance_cursor_empty_gap` cascades top-down (`overflow → L3 → L2 → L1`) using a capacity-reused `cascade_buf`, per-tick FIFO order is unconditionally preserved, `l{1,2,3}_min[slot]` tracks exact per-slot minimum ticks for 1-cycle `tzcnt` `next_due()`, and empty gaps skip millions of ticks in $O(1)$ (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `std::BTreeMap`).

@@ -2,6 +2,30 @@
 
 Dates use UTC. Benchmark results come from each version’s README.
 
+## [0.5.0](https://github.com/ursidai/mouklib/compare/v0.4.0...v0.5.0) - 2026-12-17
+
+### Added
+
+- `noise::{PerlinLayer, PerlinOctaveStack, spline_find_interval_f32, spline_find_intervals_x16, wrap_coord}` for strictly non-FMA, 0-ULP bit-exact gradient/Perlin noise across x86-64 and AArch64. Dispatches at runtime to AVX-512 VBMI (4-ZMM in-register 256B permutation tables via `vpermi2b`, zero memory gathers, 1-instruction `vpermps` gradient LUTs, 2-row-paired `add_sheet_x8_y*` and `add_sheet_x16_y` vertical Y-sheets, and `sample_pts_xz_x8`/`x16`), AVX-512F, AVX2, and scalar. Includes branchless AVX-512/AVX2 cubic-spline interval search matching `Mth.binarySearch` (including `NaN` and `-0.0`).
+- `rtree::{SoaRTree, HyperBox, RTreeCursor}` implementing SIGSPATIAL '23 SIMD-ified exact integer hyperbox R-Trees (`D <= 16`) with a half-interleaved 16-lane SoA layout yielding contiguous child-order `i64` squared Euclidean distances via `vpmuldq` with zero shuffles under both AVX-512 and AVX2, exact left-to-right tie-breaking (`build_vanilla` 19-way and `build` 16-way), `RTreeCursor` spatial coherence, and `search_within_radius_sq`.
+- `voxel::{sky_sweep_row_u8, collect_sky_boundary_x, pack_nibbles_u8, pack_nibbles_section_16x16x16, unpack_nibbles_u8, voronoi_3d_nearest3}` providing AVX-512BW/AVX2 64-column branchless sky-light sweeps, 4-neighbor boundary seeding, zero-shuffle `vpmaddubsw` + `vpmovwb` 4-bit nibble packing/unpacking (plus single-dispatch `16×16×16` strided section packing), and a branchless 4-lane vertical sorting network + 9-op sorted-triple XMM merge for 3D Voronoi top-3 nearest sites.
+- `spatial::{Aabb3D, AabbIndex3D, Bvh3D}` providing a flat dynamic SoA 3D integer AABB index (`AabbIndex3D`, unrolled 2×16 branchless AVX-512 `intersects_any` and $O(1)$ `push`/`truncate`) and a static 16-ary SoA BVH (`Bvh3D`, 4-level longest-axis median splits and fixed-stack SIMD traversal).
+- `timing_wheel::TimingWheel<T>` implementing a 4-level 64-ary XOR-prefix bitmask hierarchical timing wheel (covering 16,777,216 ticks ahead + `late`/`overflow`) with $O(1)$ `push`, 1-cycle `tzcnt` `next_due()`, capacity-reused top-down cascades, and exact per-tick FIFO order.
+
+### Benchmarks (median, Ryzen 9 9900X Zen 5)
+
+| Workload | `mouklib` | Reference | Speedup |
+| --- | ---: | ---: | ---: |
+| 9-Octave 3D Density Y-Sheet (`16×96`) | `PerlinOctaveStack` (VBMI) 15.38 µs | Scalar 0-ULP 242.4 µs | 15.8× |
+| High-freq / low-freq Perlin (`64` samples) | `PerlinLayer` 169.8 ns / 86.8 ns | Scalar 1.14 µs / 1.13 µs | 6.72× / 13.0× |
+| Cubic spline intervals (`16k` lookups, 24 knots) | `spline_find_intervals_x16` 9.87 µs | Binary search 225.3 µs | 22.8× |
+| 7D Climate R-Tree (`2,500` boxes, 2k random) | `SoaRTree` 1.40 ms (16w) / 1.75 ms (19w) | AoS scalar 19w 19.48 ms | 13.9× / 11.1× |
+| Anvil 4-bit nibble pack (`256 KiB`) | `pack_nibbles_u8` 1.92 µs (136.2 GB/s) | Scalar 101.3 µs | 52.7× |
+| Dense sky-light sweep / boundary (`34k` voxels) | `sky_sweep_row_u8` 1.75 µs / `collect_sky_boundary_x` 3.41 µs | Scalar 19.77 µs / 24.99 µs | 11.3× / 7.3× |
+| 3D Aquifer Voronoi top-3 (`12` sites × `4k`) | `voronoi_3d_nearest3` 20.28 µs (202 Mq/s) | Scalar 56.98 µs | 2.81× |
+| Static 3D broadphase (`2,000` boxes) / Dynamic (`256`) | `Bvh3D` 40.08 µs / `AabbIndex3D` 46.87 µs | AoS scalar 1.744 ms / 185.9 µs | 43.5× / 3.97× |
+| Mixed-delay tick calendar (`100k` ticks) | `TimingWheel` 1.188 ms | 128-ring+BTreeMap 2.799 ms · `BTreeMap` 4.857 ms | 2.36× / 4.09× |
+
 ## [0.4.0](https://github.com/ursidai/mouklib/compare/v0.3.1...v0.4.0) - 2026-12-16
 
 ### Added
