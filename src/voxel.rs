@@ -493,7 +493,11 @@ unsafe fn collect_sky_boundary_avx2(
 /// ```
 #[inline]
 pub fn pack_nibbles_u8(src: &[u8], dst: &mut [u8]) -> bool {
-    assert_eq!(src.len(), dst.len() * 2, "src.len() must equal dst.len() * 2");
+    assert_eq!(
+        src.len(),
+        dst.len() * 2,
+        "src.len() must equal dst.len() * 2"
+    );
     if dst.is_empty() {
         return false;
     }
@@ -607,11 +611,7 @@ unsafe fn pack_nibbles_ssse3(src: &[u8], dst: &mut [u8]) -> bool {
         let word = _mm_cvtsi128_si64(packed) as u64;
         or_acc |= word;
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                word.to_le_bytes().as_ptr(),
-                dst.as_mut_ptr().add(i),
-                8,
-            );
+            std::ptr::copy_nonoverlapping(word.to_le_bytes().as_ptr(), dst.as_mut_ptr().add(i), 8);
         }
         i += 8;
     }
@@ -730,7 +730,11 @@ unsafe fn pack_nibbles_section_ssse3(
 /// Panics if `dst.len() != src.len() * 2`.
 #[inline]
 pub fn unpack_nibbles_u8(src: &[u8], dst: &mut [u8]) {
-    assert_eq!(dst.len(), src.len() * 2, "dst.len() must equal src.len() * 2");
+    assert_eq!(
+        dst.len(),
+        src.len() * 2,
+        "dst.len() must equal src.len() * 2"
+    );
     if src.is_empty() {
         return;
     }

@@ -374,9 +374,7 @@ impl PerlinLayer {
                 && std::arch::is_x86_feature_detected!("avx512f")
             {
                 return unsafe {
-                    self.sample_strip_x16_avx512_vbmi(
-                        x0, dx, x_freq, iy, iz, fy_grad, fz, fy_fade,
-                    )
+                    self.sample_strip_x16_avx512_vbmi(x0, dx, x_freq, iy, iz, fy_grad, fz, fy_fade)
                 };
             }
             if std::arch::is_x86_feature_detected!("avx512f") {
@@ -497,7 +495,15 @@ impl PerlinLayer {
                 let fy = (y1 - iy as f64) as f32;
                 *slot = (row, iy, fy, fy);
             }
-            self.add_sheet_x8_y_precomputed(x0, dx, x_freq, z_scaled, amp, &rows_buf[..acc.len()], acc);
+            self.add_sheet_x8_y_precomputed(
+                x0,
+                dx,
+                x_freq,
+                z_scaled,
+                amp,
+                &rows_buf[..acc.len()],
+                acc,
+            );
             return;
         }
         let rows: Vec<(usize, i32, f32, f32)> = (0..acc.len())
@@ -548,9 +554,8 @@ impl PerlinLayer {
         let iz = floor_f64(z1);
         let fz = (z1 - iz as f64) as f32;
         for &(row, iy, fy_grad, fy_fade) in rows {
-            let vals = self.sample_strip_x8_precomputed(
-                x0, dx, x_freq, iy, iz, fy_grad, fz, fy_fade,
-            );
+            let vals =
+                self.sample_strip_x8_precomputed(x0, dx, x_freq, iy, iz, fy_grad, fz, fy_fade);
             let dst = &mut acc[row];
             for lane in 0..8 {
                 dst[lane] += amp * vals[lane];
@@ -707,10 +712,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 7.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         if no_wrap {
             let ix0 = floor_f64(x_first + self.offset_x);
@@ -882,10 +885,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 15.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         if no_wrap {
             let ix0 = floor_f64(x_first + self.offset_x);
@@ -1053,10 +1054,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 7.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         if no_wrap {
             let ix0 = floor_f64(x_first + self.offset_x);
@@ -1131,9 +1130,8 @@ impl PerlinLayer {
             mask15,
         );
 
-        let res = unsafe {
-            eval_corners_vbmi_v16(h_z0, h_z1, fx0, fx1, u, v, w, fy_grad, fy1, fz, fz1)
-        };
+        let res =
+            unsafe { eval_corners_vbmi_v16(h_z0, h_z1, fx0, fx1, u, v, w, fy_grad, fy1, fz, fz1) };
         let mut out = [0.0_f32; 8];
         unsafe { _mm256_storeu_ps(out.as_mut_ptr(), _mm512_castps512_ps256(res)) };
         out
@@ -1297,10 +1295,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 7.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         // Hoist X coordinates & duplicate into both halves [0..8, 0..8] of ZMM!
         let mut fx_arr = [0.0_f32; 16];
@@ -1332,7 +1328,8 @@ impl PerlinLayer {
             let iz_u = iz_m as usize;
             let fx0_8 = unsafe { _mm256_loadu_ps(fx_arr.as_ptr()) };
             let fx1_8 = _mm256_sub_ps(fx0_8, _mm256_set1_ps(1.0));
-            let u_8 = _mm512_castps512_ps256(unsafe { smoothstep_v16(_mm512_castps256_ps512(fx0_8)) });
+            let u_8 =
+                _mm512_castps512_ps256(unsafe { smoothstep_v16(_mm512_castps256_ps512(fx0_8)) });
             let w_8 = _mm256_set1_ps(smoothstep_f32(fz));
             let amp_8 = _mm256_set1_ps(amp);
 
@@ -1356,10 +1353,26 @@ impl PerlinLayer {
                 let p10 = p[px1 + iy_u] as usize;
                 let p11 = p[px1 + iy_u + 1] as usize;
 
-                let x00 = lerp8(u_8, dot_u8(p[p00 + iz_u], fx0_8, fy_grad, fz), dot_u8(p[p10 + iz_u], fx1_8, fy_grad, fz));
-                let x10 = lerp8(u_8, dot_u8(p[p01 + iz_u], fx0_8, fy1, fz), dot_u8(p[p11 + iz_u], fx1_8, fy1, fz));
-                let x01 = lerp8(u_8, dot_u8(p[p00 + iz_u + 1], fx0_8, fy_grad, fz1), dot_u8(p[p10 + iz_u + 1], fx1_8, fy_grad, fz1));
-                let x11 = lerp8(u_8, dot_u8(p[p01 + iz_u + 1], fx0_8, fy1, fz1), dot_u8(p[p11 + iz_u + 1], fx1_8, fy1, fz1));
+                let x00 = lerp8(
+                    u_8,
+                    dot_u8(p[p00 + iz_u], fx0_8, fy_grad, fz),
+                    dot_u8(p[p10 + iz_u], fx1_8, fy_grad, fz),
+                );
+                let x10 = lerp8(
+                    u_8,
+                    dot_u8(p[p01 + iz_u], fx0_8, fy1, fz),
+                    dot_u8(p[p11 + iz_u], fx1_8, fy1, fz),
+                );
+                let x01 = lerp8(
+                    u_8,
+                    dot_u8(p[p00 + iz_u + 1], fx0_8, fy_grad, fz1),
+                    dot_u8(p[p10 + iz_u + 1], fx1_8, fy_grad, fz1),
+                );
+                let x11 = lerp8(
+                    u_8,
+                    dot_u8(p[p01 + iz_u + 1], fx0_8, fy1, fz1),
+                    dot_u8(p[p11 + iz_u + 1], fx1_8, fy1, fz1),
+                );
                 let res = lerp8(w_8, lerp8(v_8, x00, x10), lerp8(v_8, x01, x11));
                 let dst_ptr = acc[row].as_mut_ptr();
                 let cur = unsafe { _mm256_loadu_ps(dst_ptr) };
@@ -1419,7 +1432,10 @@ impl PerlinLayer {
             let gx = _mm512_permutexvar_ps(h, gx_lut);
             let gy = _mm512_permutexvar_ps(h, gy_lut);
             let gz = _mm512_permutexvar_ps(h, gz_z);
-            _mm512_add_ps(_mm512_mul_ps(gx, fx), _mm512_add_ps(_mm512_mul_ps(gy, vy), gz))
+            _mm512_add_ps(
+                _mm512_mul_ps(gx, fx),
+                _mm512_add_ps(_mm512_mul_ps(gy, vy), gz),
+            )
         };
 
         let mut idx = 0usize;
@@ -1427,7 +1443,11 @@ impl PerlinLayer {
         while idx < nrows {
             let (r0, iy0, fy0, ffade0) = rows[idx];
             let has_r1 = idx + 1 < nrows;
-            let (r1, iy1, fy1, ffade1) = if has_r1 { rows[idx + 1] } else { (r0, iy0, fy0, ffade0) };
+            let (r1, iy1, fy1, ffade1) = if has_r1 {
+                rows[idx + 1]
+            } else {
+                (r0, iy0, fy0, ffade0)
+            };
 
             let iy0_m = (iy0 & 255) as i8;
             let iy1_m = (iy1 & 255) as i8;
@@ -1447,7 +1467,8 @@ impl PerlinLayer {
             let hi_256 = _mm256_broadcastsi128_si256(pair_hi);
             let iy_all = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo_256), hi_256);
 
-            let p_corners = unsafe { perm_lookup_64(_mm512_add_epi8(px_all, iy_all), t0, t1, t2, t3) };
+            let p_corners =
+                unsafe { perm_lookup_64(_mm512_add_epi8(px_all, iy_all), t0, t1, t2, t3) };
             let h_z0 = _mm512_and_si512(
                 unsafe { perm_lookup_64(_mm512_add_epi8(p_corners, iz0_v), t0, t1, t2, t3) },
                 mask15,
@@ -1539,10 +1560,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 15.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         if no_wrap {
             let ix0 = floor_f64(x_first + self.offset_x);
@@ -1630,7 +1649,15 @@ impl PerlinLayer {
         // Step 2: Lookup all 4 z0 corners in ONE 64-byte VBMI lookup, and all 4 z1 corners in ONE!
         let mask15_b = _mm512_set1_epi8(15);
         let h_z0 = _mm512_and_si512(
-            unsafe { perm_lookup_64(_mm512_add_epi8(p_quad, _mm512_set1_epi8(iz_m as i8)), t0, t1, t2, t3) },
+            unsafe {
+                perm_lookup_64(
+                    _mm512_add_epi8(p_quad, _mm512_set1_epi8(iz_m as i8)),
+                    t0,
+                    t1,
+                    t2,
+                    t3,
+                )
+            },
             mask15_b,
         );
         let h_z1 = _mm512_and_si512(
@@ -1646,9 +1673,8 @@ impl PerlinLayer {
             mask15_b,
         );
 
-        let res = unsafe {
-            eval_corners_vbmi_v16(h_z0, h_z1, fx0, fx1, u, v, w, fy_grad, fy1, fz, fz1)
-        };
+        let res =
+            unsafe { eval_corners_vbmi_v16(h_z0, h_z1, fx0, fx1, u, v, w, fy_grad, fy1, fz, fz1) };
         let mut out = [0.0_f32; 16];
         unsafe { _mm512_storeu_ps(out.as_mut_ptr(), res) };
         out
@@ -1685,10 +1711,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 15.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         // Precompute fx0, fx1, u, and [px0, px1, px0, px1] ONCE for the entire Y column!
         let mut ix_bytes = [0u8; 64];
@@ -1706,7 +1730,8 @@ impl PerlinLayer {
         let fx1 = _mm512_sub_ps(fx0, _mm512_set1_ps(1.0));
         let u = unsafe { smoothstep_v16(fx0) };
 
-        let px_out = unsafe { perm_lookup_64(_mm512_loadu_si512(ix_bytes.as_ptr().cast()), t0, t1, t2, t3) };
+        let px_out =
+            unsafe { perm_lookup_64(_mm512_loadu_si512(ix_bytes.as_ptr().cast()), t0, t1, t2, t3) };
         let px_lo256 = _mm512_castsi512_si256(px_out);
         let px_dup = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(px_lo256), px_lo256);
 
@@ -1733,7 +1758,8 @@ impl PerlinLayer {
                     _mm512_castsi256_si512(_mm256_set1_epi8(iy_m as i8)),
                     _mm256_set1_epi8(iy_m.wrapping_add(1) as i8),
                 );
-                let p_quad = unsafe { perm_lookup_64(_mm512_add_epi8(px_dup, iy_add), t0, t1, t2, t3) };
+                let p_quad =
+                    unsafe { perm_lookup_64(_mm512_add_epi8(px_dup, iy_add), t0, t1, t2, t3) };
                 h_z0 = _mm512_and_si512(
                     unsafe { perm_lookup_64(_mm512_add_epi8(p_quad, iz0_v), t0, t1, t2, t3) },
                     mask15_b,
@@ -1744,9 +1770,8 @@ impl PerlinLayer {
                 );
             }
 
-            let val = unsafe {
-                eval_corners_vbmi_v16(h_z0, h_z1, fx0, fx1, u, v, w, fy, fy1, fz, fz1)
-            };
+            let val =
+                unsafe { eval_corners_vbmi_v16(h_z0, h_z1, fx0, fx1, u, v, w, fy, fy1, fz, fz1) };
             let cur = unsafe { _mm512_loadu_ps(dst.as_ptr()) };
             let next = _mm512_add_ps(cur, _mm512_mul_ps(amp_v, val));
             unsafe { _mm512_storeu_ps(dst.as_mut_ptr(), next) };
@@ -1782,10 +1807,8 @@ impl PerlinLayer {
 
         let x_first = x0 * x_freq;
         let x_last = (x0 + dx * 15.0) * x_freq;
-        let no_wrap = dx >= 0.0
-            && x_freq >= 0.0
-            && x_first >= -HALF_WRAP_PERIOD
-            && x_last < HALF_WRAP_PERIOD;
+        let no_wrap =
+            dx >= 0.0 && x_freq >= 0.0 && x_first >= -HALF_WRAP_PERIOD && x_last < HALF_WRAP_PERIOD;
 
         let mut ix_arr = [0_i32; 16];
         let mut fx_arr = [0.0_f32; 16];
@@ -1803,7 +1826,9 @@ impl PerlinLayer {
         let ix_v = unsafe { _mm512_loadu_si512(ix_arr.as_ptr().cast()) };
         let base = self.perms_u32.as_ptr().cast::<i32>();
         let px0 = unsafe { _mm512_i32gather_epi32::<4>(ix_v, base) };
-        let px1 = unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(ix_v, _mm512_set1_epi32(1)), base) };
+        let px1 = unsafe {
+            _mm512_i32gather_epi32::<4>(_mm512_add_epi32(ix_v, _mm512_set1_epi32(1)), base)
+        };
         let iz_v = _mm512_set1_epi32(iz_m);
         let iz1_v = _mm512_set1_epi32(iz_m + 1);
         let mask15 = _mm512_set1_epi32(15);
@@ -1825,17 +1850,43 @@ impl PerlinLayer {
                 let iy_v = _mm512_set1_epi32(iy_m);
                 let iy1_v = _mm512_set1_epi32(iy_m + 1);
                 let p00 = unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(px0, iy_v), base) };
-                let p01 = unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(px0, iy1_v), base) };
+                let p01 =
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(px0, iy1_v), base) };
                 let p10 = unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(px1, iy_v), base) };
-                let p11 = unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(px1, iy1_v), base) };
-                h[0] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p00, iz_v), base) }, mask15);
-                h[1] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p10, iz_v), base) }, mask15);
-                h[2] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p01, iz_v), base) }, mask15);
-                h[3] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p11, iz_v), base) }, mask15);
-                h[4] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p00, iz1_v), base) }, mask15);
-                h[5] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p10, iz1_v), base) }, mask15);
-                h[6] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p01, iz1_v), base) }, mask15);
-                h[7] = _mm512_and_si512(unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p11, iz1_v), base) }, mask15);
+                let p11 =
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(px1, iy1_v), base) };
+                h[0] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p00, iz_v), base) },
+                    mask15,
+                );
+                h[1] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p10, iz_v), base) },
+                    mask15,
+                );
+                h[2] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p01, iz_v), base) },
+                    mask15,
+                );
+                h[3] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p11, iz_v), base) },
+                    mask15,
+                );
+                h[4] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p00, iz1_v), base) },
+                    mask15,
+                );
+                h[5] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p10, iz1_v), base) },
+                    mask15,
+                );
+                h[6] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p01, iz1_v), base) },
+                    mask15,
+                );
+                h[7] = _mm512_and_si512(
+                    unsafe { _mm512_i32gather_epi32::<4>(_mm512_add_epi32(p11, iz1_v), base) },
+                    mask15,
+                );
             }
 
             let yz00 = unsafe { _mm512_loadu_ps(yz_table(fy, fz).as_ptr()) };
@@ -1843,7 +1894,10 @@ impl PerlinLayer {
             let yz01 = unsafe { _mm512_loadu_ps(yz_table(fy, fz1).as_ptr()) };
             let yz11 = unsafe { _mm512_loadu_ps(yz_table(fy1, fz1).as_ptr()) };
             let dot_lut = |hv: __m512i, fx: __m512, yz: __m512| -> __m512 {
-                _mm512_add_ps(_mm512_mul_ps(_mm512_permutexvar_ps(hv, gx_lut), fx), _mm512_permutexvar_ps(hv, yz))
+                _mm512_add_ps(
+                    _mm512_mul_ps(_mm512_permutexvar_ps(hv, gx_lut), fx),
+                    _mm512_permutexvar_ps(hv, yz),
+                )
             };
             let val = unsafe {
                 lerp3_v16(
@@ -1912,7 +1966,8 @@ impl PerlinLayer {
         let u = unsafe { smoothstep_v16(fx0) };
         let w = unsafe { smoothstep_v16(fz0) };
 
-        let px_out = unsafe { perm_lookup_64(_mm512_loadu_si512(ix_bytes.as_ptr().cast()), t0, t1, t2, t3) };
+        let px_out =
+            unsafe { perm_lookup_64(_mm512_loadu_si512(ix_bytes.as_ptr().cast()), t0, t1, t2, t3) };
         let px_lo256 = _mm512_castsi512_si256(px_out);
         let px_dup = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(px_lo256), px_lo256);
         let iy_add = _mm512_inserti64x4::<1>(
@@ -1953,7 +2008,10 @@ impl PerlinLayer {
             let gyv = _mm512_permutexvar_ps(h, gy_y);
             let gz = _mm512_permutexvar_ps(h, gz_lut);
             // Match exact `GRAD_X * fx + (GRAD_Y * fy + GRAD_Z * fz)` 0-ULP order.
-            _mm512_add_ps(_mm512_mul_ps(gx, fx), _mm512_add_ps(gyv, _mm512_mul_ps(gz, fz_v)))
+            _mm512_add_ps(
+                _mm512_mul_ps(gx, fx),
+                _mm512_add_ps(gyv, _mm512_mul_ps(gz, fz_v)),
+            )
         };
 
         let res = unsafe {
@@ -2045,7 +2103,10 @@ impl PerlinLayer {
             let gx = _mm512_permutexvar_ps(h, gx_lut);
             let gyv = _mm512_permutexvar_ps(h, gy_y);
             let gz = _mm512_permutexvar_ps(h, gz_lut);
-            _mm512_add_ps(_mm512_mul_ps(gx, fx), _mm512_add_ps(gyv, _mm512_mul_ps(gz, fzv)))
+            _mm512_add_ps(
+                _mm512_mul_ps(gx, fx),
+                _mm512_add_ps(gyv, _mm512_mul_ps(gz, fzv)),
+            )
         };
 
         let res = unsafe {
@@ -2372,7 +2433,10 @@ pub fn spline_find_interval_f32(locations: &[f32], x: f32) -> isize {
 pub fn spline_find_intervals_x16(locations: &[f32], xs: &[f32; 16]) -> [i32; 16] {
     #[cfg(target_arch = "x86_64")]
     {
-        if !locations.is_empty() && locations.len() <= 32 && std::arch::is_x86_feature_detected!("avx512f") {
+        if !locations.is_empty()
+            && locations.len() <= 32
+            && std::arch::is_x86_feature_detected!("avx512f")
+        {
             return unsafe { spline_intervals_x16_avx512(locations, xs) };
         }
     }
@@ -2505,17 +2569,24 @@ mod tests {
                 let sc = layer.sample_strip_x16_scalar(x0, dx, freq, iy, iz, fy, fz, fy);
                 for (i, &v) in sc.iter().enumerate() {
                     let exp = layer.sample_3d((x0 + dx * (i as f64)) * freq, y, z);
-                    assert_eq!(v.to_bits(), exp.to_bits(), "scalar x16 mismatch at lane {i}");
+                    assert_eq!(
+                        v.to_bits(),
+                        exp.to_bits(),
+                        "scalar x16 mismatch at lane {i}"
+                    );
                 }
                 if std::arch::is_x86_feature_detected!("avx2") {
-                    let avx2_lo = unsafe {
-                        layer.sample_strip_x8_avx2(x0, dx, freq, iy, iz, fy, fz, fy)
-                    };
+                    let avx2_lo =
+                        unsafe { layer.sample_strip_x8_avx2(x0, dx, freq, iy, iz, fy, fz, fy) };
                     let avx2_hi = unsafe {
                         layer.sample_strip_x8_avx2(x0 + dx * 8.0, dx, freq, iy, iz, fy, fz, fy)
                     };
                     for i in 0..8 {
-                        assert_eq!(avx2_lo[i].to_bits(), sc[i].to_bits(), "avx2 lo mismatch {i}");
+                        assert_eq!(
+                            avx2_lo[i].to_bits(),
+                            sc[i].to_bits(),
+                            "avx2 lo mismatch {i}"
+                        );
                         assert_eq!(
                             avx2_hi[i].to_bits(),
                             sc[i + 8].to_bits(),
@@ -2524,11 +2595,14 @@ mod tests {
                     }
                 }
                 if std::arch::is_x86_feature_detected!("avx512f") {
-                    let a512 = unsafe {
-                        layer.sample_strip_x16_avx512f(x0, dx, freq, iy, iz, fy, fz, fy)
-                    };
+                    let a512 =
+                        unsafe { layer.sample_strip_x16_avx512f(x0, dx, freq, iy, iz, fy, fz, fy) };
                     for i in 0..16 {
-                        assert_eq!(a512[i].to_bits(), sc[i].to_bits(), "avx512f x16 mismatch {i}");
+                        assert_eq!(
+                            a512[i].to_bits(),
+                            sc[i].to_bits(),
+                            "avx512f x16 mismatch {i}"
+                        );
                     }
                 }
                 if std::arch::is_x86_feature_detected!("avx512vbmi")
@@ -2556,21 +2630,44 @@ mod tests {
 
         // Vertical Y-sheet accumulation (x16 + x8 paired-row VBMI + x8 XZ pts!)
         let mut sheet = vec![[0.0_f32; 16]; 24];
-        layer.add_sheet_x16_y(-32.0, 4.0, 0.375, -64.0, 8.0, 0.5, 0.375, 12.5, 0.625, &mut sheet);
+        layer.add_sheet_x16_y(
+            -32.0, 4.0, 0.375, -64.0, 8.0, 0.5, 0.375, 12.5, 0.625, &mut sheet,
+        );
         for (row, rvals) in sheet.iter().enumerate() {
             let ny = (-64.0 + 8.0 * (row as f64)) * 0.5;
             for (lane, &v) in rvals.iter().enumerate() {
-                let exp = 0.625 * layer.sample_3d((-32.0 + 4.0 * (lane as f64)) * 0.375, ny * 0.375, 12.5);
-                assert_eq!(v.to_bits(), exp.to_bits(), "sheet mismatch r={row} l={lane}");
+                let exp = 0.625
+                    * layer.sample_3d((-32.0 + 4.0 * (lane as f64)) * 0.375, ny * 0.375, 12.5);
+                assert_eq!(
+                    v.to_bits(),
+                    exp.to_bits(),
+                    "sheet mismatch r={row} l={lane}"
+                );
             }
         }
         let mut sheet8 = vec![[0.0_f32; 8]; 25]; // odd row count tests pair + tail!
-        layer.add_sheet_x8_y(-32.0, 4.0, 0.375, -64.0, 8.0, 0.5, 0.375, 12.5, 0.625, &mut sheet8);
+        layer.add_sheet_x8_y(
+            -32.0,
+            4.0,
+            0.375,
+            -64.0,
+            8.0,
+            0.5,
+            0.375,
+            12.5,
+            0.625,
+            &mut sheet8,
+        );
         for (row, rvals) in sheet8.iter().enumerate() {
             let ny = (-64.0 + 8.0 * (row as f64)) * 0.5;
             for (lane, &v) in rvals.iter().enumerate() {
-                let exp = 0.625 * layer.sample_3d((-32.0 + 4.0 * (lane as f64)) * 0.375, ny * 0.375, 12.5);
-                assert_eq!(v.to_bits(), exp.to_bits(), "sheet8 mismatch r={row} l={lane}");
+                let exp = 0.625
+                    * layer.sample_3d((-32.0 + 4.0 * (lane as f64)) * 0.375, ny * 0.375, 12.5);
+                assert_eq!(
+                    v.to_bits(),
+                    exp.to_bits(),
+                    "sheet8 mismatch r={row} l={lane}"
+                );
             }
         }
         let xs8: [f64; 8] = std::array::from_fn(|i| xs[i]);
@@ -2582,7 +2679,10 @@ mod tests {
 
         // Spline interval search
         let locs = [-1.0_f32, -0.45, -0.15, 0.0, 0.2, 0.55, 0.9, 1.0];
-        let qs = [-2.0, -1.0, -0.5, -0.45, -0.15, 0.0, 0.1, 0.2, 0.55, 0.89, 0.9, 1.0, 1.5, -0.0, 0.21, 0.99];
+        let qs = [
+            -2.0, -1.0, -0.5, -0.45, -0.15, 0.0, 0.1, 0.2, 0.55, 0.89, 0.9, 1.0, 1.5, -0.0, 0.21,
+            0.99,
+        ];
         let got16 = spline_find_intervals_x16(&locs, &qs);
         for i in 0..16 {
             let exp = spline_interval_scalar(&locs, qs[i]);

@@ -176,7 +176,8 @@ impl TDigest {
         }
 
         let total_w = self.total_weight + rhs.total_weight;
-        let merged = merge_sorted_centroids(&self.centroids, &rhs.centroids, total_w, self.compression);
+        let merged =
+            merge_sorted_centroids(&self.centroids, &rhs.centroids, total_w, self.compression);
         self.centroids = merged;
         self.total_weight = total_w;
     }
@@ -196,7 +197,11 @@ impl TDigest {
         let cn = self.centroids.len();
         let bn = self.buffer.len();
 
-        let next_item = |ci: &mut usize, bi: &mut usize, centroids: &[Centroid], buf: &[u64]| -> Option<(f64, f64)> {
+        let next_item = |ci: &mut usize,
+                         bi: &mut usize,
+                         centroids: &[Centroid],
+                         buf: &[u64]|
+         -> Option<(f64, f64)> {
             match (*ci < cn, *bi < bn) {
                 (true, true) => {
                     let c = centroids[*ci];
@@ -223,7 +228,8 @@ impl TDigest {
             }
         };
 
-        let Some((first_mean, first_w)) = next_item(&mut ci, &mut bi, &self.centroids, &self.buffer)
+        let Some((first_mean, first_w)) =
+            next_item(&mut ci, &mut bi, &self.centroids, &self.buffer)
         else {
             return;
         };

@@ -61,9 +61,7 @@ impl BlockedSimdBloom {
     /// Allocate a filter sized for `expected_items` with `bits_per_item` bits per key
     /// (recommended: `10` for ~1% FPR, `16` for ~0.1% FPR).
     pub fn with_bits_per_item(expected_items: usize, bits_per_item: usize) -> Self {
-        let total_bits = expected_items
-            .max(1)
-            .saturating_mul(bits_per_item.max(8));
+        let total_bits = expected_items.max(1).saturating_mul(bits_per_item.max(8));
         let num_blocks = total_bits.div_ceil(256).max(1);
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -378,7 +376,8 @@ fn build_fuse_order(unique_hashes: &[u64]) -> (FuseParams, Vec<(u64, usize)>) {
             // Recompute the 3 slots directly from `h` (already mixed!).
             let hi = (((h as u128) * (params.segment_count_length as u128)) >> 64) as usize;
             let h0 = hi;
-            let h1 = (hi + params.segment_length) ^ (((h >> 18) as usize) & params.segment_length_mask);
+            let h1 =
+                (hi + params.segment_length) ^ (((h >> 18) as usize) & params.segment_length_mask);
             let h2 = (hi + 2 * params.segment_length) ^ ((h as usize) & params.segment_length_mask);
 
             t2count[h0] -= 1;
@@ -459,7 +458,8 @@ impl BinaryFuse8 {
         for &(h, found_slot) in reverse_order.iter().rev() {
             let hi = (((h as u128) * (params.segment_count_length as u128)) >> 64) as usize;
             let h0 = hi;
-            let h1 = (hi + params.segment_length) ^ (((h >> 18) as usize) & params.segment_length_mask);
+            let h1 =
+                (hi + params.segment_length) ^ (((h >> 18) as usize) & params.segment_length_mask);
             let h2 = (hi + 2 * params.segment_length) ^ ((h as usize) & params.segment_length_mask);
             let fp = fingerprint8(h);
             // Since `found_slot` is one of `{h0, h1, h2}` and currently 0, XORing all three
@@ -601,7 +601,8 @@ impl BinaryFuse16 {
         for &(h, found_slot) in reverse_order.iter().rev() {
             let hi = (((h as u128) * (params.segment_count_length as u128)) >> 64) as usize;
             let h0 = hi;
-            let h1 = (hi + params.segment_length) ^ (((h >> 18) as usize) & params.segment_length_mask);
+            let h1 =
+                (hi + params.segment_length) ^ (((h >> 18) as usize) & params.segment_length_mask);
             let h2 = (hi + 2 * params.segment_length) ^ ((h as usize) & params.segment_length_mask);
             let fp = fingerprint16(h);
             fingerprints[found_slot] = fp ^ fingerprints[h0] ^ fingerprints[h1] ^ fingerprints[h2];

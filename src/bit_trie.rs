@@ -110,7 +110,11 @@ impl BitTrie64 {
     /// Panics if `x >= self.universe()`.
     #[inline(always)]
     pub fn insert(&mut self, x: u32) -> bool {
-        assert!(x < self.universe, "key {x} out of universe {}", self.universe);
+        assert!(
+            x < self.universe,
+            "key {x} out of universe {}",
+            self.universe
+        );
         let i3 = (x >> 6) as usize;
         let bit3 = 1u64 << (x & 63);
         // SAFETY: Bounds verified by `x < self.universe`.
@@ -235,8 +239,8 @@ impl BitTrie64 {
         let w1 = unsafe { *self.l1.get_unchecked(i1) } & mask1;
         if w1 != 0 {
             let next_i2 = (i1 << 6) | w1.trailing_zeros() as usize;
-            let next_i3 =
-                (next_i2 << 6) | unsafe { *self.l2.get_unchecked(next_i2) }.trailing_zeros() as usize;
+            let next_i3 = (next_i2 << 6)
+                | unsafe { *self.l2.get_unchecked(next_i2) }.trailing_zeros() as usize;
             let b = unsafe { *self.l3.get_unchecked(next_i3) }.trailing_zeros() as usize;
             return Some(((next_i3 << 6) | b) as u32);
         }
@@ -247,10 +251,10 @@ impl BitTrie64 {
         let w0 = self.l0 & mask0;
         if w0 != 0 {
             let next_i1 = w0.trailing_zeros() as usize;
-            let next_i2 =
-                (next_i1 << 6) | unsafe { *self.l1.get_unchecked(next_i1) }.trailing_zeros() as usize;
-            let next_i3 =
-                (next_i2 << 6) | unsafe { *self.l2.get_unchecked(next_i2) }.trailing_zeros() as usize;
+            let next_i2 = (next_i1 << 6)
+                | unsafe { *self.l1.get_unchecked(next_i1) }.trailing_zeros() as usize;
+            let next_i3 = (next_i2 << 6)
+                | unsafe { *self.l2.get_unchecked(next_i2) }.trailing_zeros() as usize;
             let b = unsafe { *self.l3.get_unchecked(next_i3) }.trailing_zeros() as usize;
             return Some(((next_i3 << 6) | b) as u32);
         }
@@ -405,7 +409,9 @@ impl Iterator for Iter<'_> {
             return None;
         }
         self.next = if cur < self.end_inclusive {
-            self.trie.successor(cur + 1).filter(|&k| k <= self.end_inclusive)
+            self.trie
+                .successor(cur + 1)
+                .filter(|&k| k <= self.end_inclusive)
         } else {
             None
         };

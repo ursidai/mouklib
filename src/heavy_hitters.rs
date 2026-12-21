@@ -190,7 +190,8 @@ impl<K: Eq + Hash + Clone, S: BuildHasher> WeightedHeavyHitters<K, S> {
         let combined_total = self.total_weight.saturating_add(other.total_weight);
 
         // Build union of candidate keys with combined conservative upper bounds.
-        let mut merged: Vec<HeavyHitter<K>> = Vec::with_capacity(self.heap.len() + other.heap.len());
+        let mut merged: Vec<HeavyHitter<K>> =
+            Vec::with_capacity(self.heap.len() + other.heap.len());
         for h in &self.heap {
             if let Some(oh) = other.get(&h.key) {
                 merged.push(HeavyHitter {

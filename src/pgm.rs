@@ -79,7 +79,10 @@ impl PgmIndex {
     ///
     /// Runs in strict **$O(n)$ time** using exact `i128` shrinking-cone convex hulls.
     pub fn build(sorted: &[u64], epsilon: usize) -> Self {
-        debug_assert!(sorted.windows(2).all(|w| w[0] <= w[1]), "input must be sorted");
+        debug_assert!(
+            sorted.windows(2).all(|w| w[0] <= w[1]),
+            "input must be sorted"
+        );
         let epsilon = epsilon.max(2);
         let n = sorted.len();
 
@@ -176,7 +179,9 @@ impl PgmIndex {
         let top_seg = if top.len() == 1 {
             &top[0]
         } else {
-            let idx = top.partition_point(|s| s.first_key <= target).saturating_sub(1);
+            let idx = top
+                .partition_point(|s| s.first_key <= target)
+                .saturating_sub(1);
             &top[idx]
         };
 
@@ -308,7 +313,11 @@ impl AmacJob for PgmAmacJob<'_> {
         while hi < self.pgm.n && unsafe { *self.sorted.get_unchecked(hi) } < self.target {
             hi = (hi + self.pgm.epsilon.max(16)).min(self.pgm.n);
         }
-        Step::Done(lo + self.pgm.local_lower_bound(&self.sorted[lo..hi], self.target))
+        Step::Done(
+            lo + self
+                .pgm
+                .local_lower_bound(&self.sorted[lo..hi], self.target),
+        )
     }
 }
 
@@ -320,7 +329,9 @@ fn find_segment_near(segs: &[Segment], approx: usize, target: u64, eps: usize) -
         while pos + 1 < n && segs[pos + 1].first_key <= target {
             pos += 1;
             if pos >= approx + eps + 4 {
-                return segs.partition_point(|s| s.first_key <= target).saturating_sub(1);
+                return segs
+                    .partition_point(|s| s.first_key <= target)
+                    .saturating_sub(1);
             }
         }
         pos
@@ -328,7 +339,9 @@ fn find_segment_near(segs: &[Segment], approx: usize, target: u64, eps: usize) -
         while pos > 0 && segs[pos].first_key > target {
             pos -= 1;
             if approx > pos + eps + 4 {
-                return segs.partition_point(|s| s.first_key <= target).saturating_sub(1);
+                return segs
+                    .partition_point(|s| s.first_key <= target)
+                    .saturating_sub(1);
             }
         }
         pos

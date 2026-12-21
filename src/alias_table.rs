@@ -57,7 +57,10 @@ impl AliasTable {
     /// Panics if `weights` is empty, contains negative/non-finite weights, or sums to `0.0`.
     pub fn from_weights(weights: &[f64]) -> Self {
         let n = weights.len();
-        assert!(n > 0 && n <= u32::MAX as usize, "weights must be non-empty and <= u32::MAX");
+        assert!(
+            n > 0 && n <= u32::MAX as usize,
+            "weights must be non-empty and <= u32::MAX"
+        );
 
         let mut total = 0.0f64;
         for &w in weights {

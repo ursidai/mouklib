@@ -204,7 +204,8 @@ impl ExponentialHistogram {
     #[inline]
     fn ensure_tier(&mut self, p: usize) {
         while self.tiers.len() <= p {
-            self.tiers.push(VecDeque::with_capacity(self.max_per_tier + 2));
+            self.tiers
+                .push(VecDeque::with_capacity(self.max_per_tier + 2));
         }
     }
 

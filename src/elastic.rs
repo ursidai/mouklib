@@ -132,7 +132,11 @@ impl<K, V> ElasticHashMap<K, V, DefaultBuildHasher> {
     /// Create an `ElasticHashMap` pre-sized for `capacity` entries with custom `max_load_factor`
     /// (clamped to `0.50..=0.97`).
     pub fn with_capacity_and_load(capacity: usize, max_load_factor: f64) -> Self {
-        Self::with_capacity_load_and_hasher(capacity, max_load_factor, DefaultBuildHasher::default())
+        Self::with_capacity_load_and_hasher(
+            capacity,
+            max_load_factor,
+            DefaultBuildHasher::default(),
+        )
     }
 }
 
@@ -390,8 +394,10 @@ impl<K: Eq + Hash, V, S: BuildHasher> ElasticHashMap<K, V, S> {
             for _ in 0..max_p {
                 let c = unsafe { *lvl.ctrl.get_unchecked(idx) };
                 if c == tag {
-                    let matches =
-                        unsafe { lvl.slots.get_unchecked(idx).assume_init_ref() }.0.borrow() == key;
+                    let matches = unsafe { lvl.slots.get_unchecked(idx).assume_init_ref() }
+                        .0
+                        .borrow()
+                        == key;
                     if matches {
                         lvl.ctrl[idx] = CTRL_DELETED;
                         lvl.occupied -= 1;

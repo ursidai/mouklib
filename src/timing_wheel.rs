@@ -349,8 +349,8 @@ impl<T> TimingWheel<T> {
 
         // Top-down cascade: overflow -> L3 -> L2 -> L1
         if changed >= (1u64 << OVERFLOW_SHIFT) && !self.overflow.is_empty() {
-            let epoch_end = (new_cursor & !((1u64 << OVERFLOW_SHIFT) - 1))
-                | ((1u64 << OVERFLOW_SHIFT) - 1);
+            let epoch_end =
+                (new_cursor & !((1u64 << OVERFLOW_SHIFT) - 1)) | ((1u64 << OVERFLOW_SHIFT) - 1);
             let mut moved = Vec::new();
             while let Some((&tick, _)) = self.overflow.iter().next() {
                 if tick > epoch_end {
@@ -418,13 +418,11 @@ mod tests {
         let mut wheel = TimingWheel::new(0);
         let mut oracle: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
 
-        let push_both = |w: &mut TimingWheel<u64>,
-                         o: &mut BTreeMap<u64, Vec<u64>>,
-                         tick: u64,
-                         id: u64| {
-            w.push(tick, id);
-            o.entry(tick).or_default().push(id);
-        };
+        let push_both =
+            |w: &mut TimingWheel<u64>, o: &mut BTreeMap<u64, Vec<u64>>, tick: u64, id: u64| {
+                w.push(tick, id);
+                o.entry(tick).or_default().push(id);
+            };
 
         // Schedule across L0, L1, L2, L3, and overflow, with duplicates at identical ticks!
         let ticks = [

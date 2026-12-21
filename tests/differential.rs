@@ -2776,7 +2776,6 @@ fn v031_loser_tree_and_prefix_loser_tree_differential_and_drop_safety() {
     );
 }
 
-
 // ============================================================================
 // Graph, Dynamic Connectivity, UFO Tree & CoW B+ Tree Differential Oracles
 // ============================================================================
@@ -2947,8 +2946,16 @@ fn dynamic_graph_and_dtree_differential_oracle() {
                 let v = rng.next_u32() % (n as u32);
                 let comp = bfs_component(n, &adj, u);
                 let exp_conn = comp.contains(&v);
-                assert_eq!(dg.connected(u, v), exp_conn, "dg conn ({u},{v}) step {step}");
-                assert_eq!(dt.connected(u, v), exp_conn, "dt conn ({u},{v}) step {step}");
+                assert_eq!(
+                    dg.connected(u, v),
+                    exp_conn,
+                    "dg conn ({u},{v}) step {step}"
+                );
+                assert_eq!(
+                    dt.connected(u, v),
+                    exp_conn,
+                    "dt conn ({u},{v}) step {step}"
+                );
                 assert_eq!(dg.component_size(u) as usize, comp.len());
                 assert_eq!(dt.component_size(u) as usize, comp.len());
 
@@ -3156,9 +3163,7 @@ fn ufo_tree_differential_oracle() {
         let mut best: Option<(u32, u32)> = None; // (dist, v)
         while let Some(x) = q.pop_front() {
             let d = dist[x as usize];
-            if marked[x as usize]
-                && best.is_none_or(|(bd, bv)| d < bd || (d == bd && x < bv))
-            {
+            if marked[x as usize] && best.is_none_or(|(bd, bv)| d < bd || (d == bd && x < bv)) {
                 best = Some((d, x));
             }
             for &(nb, _) in &adj[x as usize] {
@@ -3189,8 +3194,16 @@ fn ufo_tree_differential_oracle() {
             let v = rng.next_u32() % (n as u32);
             let w = 1 + (rng.next_u64() % 500);
             let can_link = u != v && oracle_path(n, &adj, u, v).is_none();
-            assert_eq!(f_sum.link_weighted(u, v, SumU64(w)), can_link, "link step {step}");
-            assert_eq!(f_min.link_weighted(u, v, MinU64(w)), can_link, "min link step {step}");
+            assert_eq!(
+                f_sum.link_weighted(u, v, SumU64(w)),
+                can_link,
+                "link step {step}"
+            );
+            assert_eq!(
+                f_min.link_weighted(u, v, MinU64(w)),
+                can_link,
+                "min link step {step}"
+            );
             if can_link {
                 adj[u as usize].push((v, w));
                 adj[v as usize].push((u, w));
@@ -3222,8 +3235,16 @@ fn ufo_tree_differential_oracle() {
                     expected_linked += 1;
                 }
             }
-            assert_eq!(f_sum.link_batch(&batch_s), expected_linked, "batch link step {step}");
-            assert_eq!(f_min.link_batch(&batch_m), expected_linked, "min batch link step {step}");
+            assert_eq!(
+                f_sum.link_batch(&batch_s),
+                expected_linked,
+                "batch link step {step}"
+            );
+            assert_eq!(
+                f_min.link_batch(&batch_m),
+                expected_linked,
+                "min batch link step {step}"
+            );
         } else if op < 83 && edges.len() >= 3 {
             // Batch cut of 3 edges
             let mut batch = Vec::new();
@@ -3291,8 +3312,16 @@ fn ufo_tree_differential_oracle() {
                             exp_min = exp_min.min(w);
                         }
                     }
-                    assert_eq!(f_sum.path_aggregate(u, v), Some(SumU64(exp_sum)), "path sum step {step}");
-                    assert_eq!(f_min.path_aggregate(u, v), Some(MinU64(exp_min)), "path min step {step}");
+                    assert_eq!(
+                        f_sum.path_aggregate(u, v),
+                        Some(SumU64(exp_sum)),
+                        "path sum step {step}"
+                    );
+                    assert_eq!(
+                        f_min.path_aggregate(u, v),
+                        Some(MinU64(exp_min)),
+                        "path min step {step}"
+                    );
                     let plen = (path.len() - 1) as u32;
                     assert_eq!(f_sum.path_len(u, v), Some(plen));
                     let k = rng.next_u32() % (plen + 1);
@@ -3427,7 +3456,10 @@ fn dynamic_dag_differential_oracle() {
             }
         }
     }
-    assert!(cycles_caught > 100, "expected cycle rejections in random DAG test");
+    assert!(
+        cycles_caught > 100,
+        "expected cycle rejections in random DAG test"
+    );
 }
 
 #[test]
@@ -3475,7 +3507,9 @@ fn packed_graph_csr_tarjan_dijkstra_oracle() {
     for _ in 0..60 {
         let u = rng.next_u32() % (n as u32);
         let v = rng.next_u32() % (n as u32);
-        let exp = ref_adj[u as usize].intersection(&ref_adj[v as usize]).count();
+        let exp = ref_adj[u as usize]
+            .intersection(&ref_adj[v as usize])
+            .count();
         assert_eq!(pg.common_neighbors_count(u, v), exp);
         assert_eq!(csr.common_neighbors_count(u, v), exp);
     }
@@ -3582,7 +3616,6 @@ fn packed_graph_csr_tarjan_dijkstra_oracle() {
     }
 }
 
-
 // ============================================================================
 // 29. v0.5.0: Zero-ULP SIMD Perlin Noise & Splines (`mouklib::noise`)
 // ============================================================================
@@ -3638,7 +3671,11 @@ fn v050_noise_zero_ulp_perlin_stack_and_splines() {
         } else {
             ((rng.next_u32() as i32) % 100_000) as f64 * 0.125
         };
-        let dx = if step % 7 == 0 { -1.25 } else { 0.25 + (step % 5) as f64 * 0.5 };
+        let dx = if step % 7 == 0 {
+            -1.25
+        } else {
+            0.25 + (step % 5) as f64 * 0.5
+        };
         let y = (((rng.next_u32() as i32) % 20_000) as f64) * 0.0625;
         let z = (((rng.next_u32() as i32) % 20_000) as f64) * 0.0625;
 
@@ -3646,7 +3683,11 @@ fn v050_noise_zero_ulp_perlin_stack_and_splines() {
         let s8 = layer.sample_strip_x8(x0, dx, freq, y, z);
         for i in 0..16 {
             let exp = layer.sample_3d((x0 + dx * (i as f64)) * freq, y, z);
-            assert_eq!(s16[i].to_bits(), exp.to_bits(), "s16 diff step={step} i={i}");
+            assert_eq!(
+                s16[i].to_bits(),
+                exp.to_bits(),
+                "s16 diff step={step} i={i}"
+            );
             if i < 8 {
                 assert_eq!(s8[i].to_bits(), exp.to_bits(), "s8 diff step={step} i={i}");
             }
@@ -3673,7 +3714,11 @@ fn v050_noise_zero_ulp_perlin_stack_and_splines() {
                 fz,
                 fy_fade,
             )[0];
-            assert_eq!(got_sm.to_bits(), single.to_bits(), "smeared diff step={step} i={i} fx={fx}");
+            assert_eq!(
+                got_sm.to_bits(),
+                single.to_bits(),
+                "smeared diff step={step} i={i} fx={fx}"
+            );
         }
     }
 
@@ -3751,7 +3796,11 @@ fn v050_noise_zero_ulp_perlin_stack_and_splines() {
         let got16 = spline_find_intervals_x16(&locs, &queries);
         for (i, &q) in queries.iter().enumerate() {
             let exp = vanilla_binary_search(&locs, q);
-            assert_eq!(spline_find_interval_f32(&locs, q), exp, "spline n={n} q={q}");
+            assert_eq!(
+                spline_find_interval_f32(&locs, q),
+                exp,
+                "spline n={n} q={q}"
+            );
             assert_eq!(got16[i] as isize, exp, "spline_x16 n={n} i={i} q={q}");
         }
     }
@@ -3919,11 +3968,35 @@ fn v050_voxel_lighting_nibbles_and_voronoi_oracle() {
 
         // 2. Boundary seeding across all 4 (prev_z, next_z) Option combos
         let cur_s: Vec<u8> = (0..n).map(|_| (rng.next_u32() % 16) as u8).collect();
-        let cur_d: Vec<u8> = (0..n).map(|_| if rng.next_u32().is_multiple_of(5) { 15 } else { 0 }).collect();
+        let cur_d: Vec<u8> = (0..n)
+            .map(|_| {
+                if rng.next_u32().is_multiple_of(5) {
+                    15
+                } else {
+                    0
+                }
+            })
+            .collect();
         let pz_s: Vec<u8> = (0..n).map(|_| (rng.next_u32() % 16) as u8).collect();
-        let pz_d: Vec<u8> = (0..n).map(|_| if rng.next_u32().is_multiple_of(5) { 15 } else { 0 }).collect();
+        let pz_d: Vec<u8> = (0..n)
+            .map(|_| {
+                if rng.next_u32().is_multiple_of(5) {
+                    15
+                } else {
+                    0
+                }
+            })
+            .collect();
         let nz_s: Vec<u8> = (0..n).map(|_| (rng.next_u32() % 16) as u8).collect();
-        let nz_d: Vec<u8> = (0..n).map(|_| if rng.next_u32().is_multiple_of(5) { 15 } else { 0 }).collect();
+        let nz_d: Vec<u8> = (0..n)
+            .map(|_| {
+                if rng.next_u32().is_multiple_of(5) {
+                    15
+                } else {
+                    0
+                }
+            })
+            .collect();
 
         for (use_p, use_n) in [(false, false), (true, false), (false, true), (true, true)] {
             let p = use_p.then_some((pz_s.as_slice(), pz_d.as_slice()));
@@ -4106,12 +4179,12 @@ fn v050_timing_wheel_fifo_and_drop_leak_oracle() {
             if op < 7 {
                 // Push across L0, L1, L2, L3, overflow, and occasional late ticks!
                 let tick = match rng.next_u32() % 10 {
-                    0..=3 => now + (rng.next_u64() % 64),            // L0
-                    4..=5 => now + 64 + (rng.next_u64() % 4_000),    // L1
-                    6 => now + 4_096 + (rng.next_u64() % 250_000),   // L2
-                    7 => now + 262_144 + (rng.next_u64() % 16_000_000), // L3
+                    0..=3 => now + (rng.next_u64() % 64),                  // L0
+                    4..=5 => now + 64 + (rng.next_u64() % 4_000),          // L1
+                    6 => now + 4_096 + (rng.next_u64() % 250_000),         // L2
+                    7 => now + 262_144 + (rng.next_u64() % 16_000_000),    // L3
                     8 => now + 17_000_000 + (rng.next_u64() % 50_000_000), // overflow
-                    _ => now.saturating_sub(1 + (rng.next_u64() % 128)), // late!
+                    _ => now.saturating_sub(1 + (rng.next_u64() % 128)),   // late!
                 };
                 wheel.push(tick, DropToken::new(next_id, &live));
                 oracle.entry(tick).or_default().push(next_id);
@@ -4135,13 +4208,19 @@ fn v050_timing_wheel_fifo_and_drop_leak_oracle() {
                     exp.append(&mut oracle.remove(&k).unwrap());
                 }
                 let got_ids: Vec<u64> = got.iter().map(|t| t.id).collect();
-                assert_eq!(got_ids, exp, "take_upto FIFO mismatch step={step} now={now}");
+                assert_eq!(
+                    got_ids, exp,
+                    "take_upto FIFO mismatch step={step} now={now}"
+                );
             } else {
                 // pop_next_batch
                 let mut got = Vec::new();
                 let got_tick = wheel.pop_next_batch(&mut got);
                 let exp_first = oracle.keys().next().copied();
-                assert_eq!(got_tick, exp_first, "pop_next_batch tick mismatch step={step}");
+                assert_eq!(
+                    got_tick, exp_first,
+                    "pop_next_batch tick mismatch step={step}"
+                );
                 if let Some(t) = exp_first {
                     let exp_ids = oracle.remove(&t).unwrap();
                     let got_ids: Vec<u64> = got.iter().map(|x| x.id).collect();
@@ -4177,5 +4256,9 @@ fn v050_timing_wheel_fifo_and_drop_leak_oracle() {
         assert!(wheel.is_empty());
         assert_eq!(live.load(Ordering::Relaxed), 0);
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "TimingWheel DropToken leak!");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "TimingWheel DropToken leak!"
+    );
 }

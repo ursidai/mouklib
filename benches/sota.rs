@@ -2670,7 +2670,6 @@ mod kway_merge_32 {
     }
 }
 
-
 // ============================================================================
 // 17. Dynamic Connectivity & NetGraph Drop-In Benchmark (Thermine 00300fd5)
 //     Models exact ADR 0019 workloads:
@@ -3198,7 +3197,8 @@ mod ufo_dynamic_tree {
     static FIX: LazyLock<Fixtures> = LazyLock::new(|| {
         let mut rng = Rng::new(8888);
         let path_weights: Vec<u64> = (0..N).map(|_| 100 + (rng.next_u64() % 10_000)).collect();
-        let mut path_tree = UfoForest::with_weights(path_weights.iter().map(|&w| MinU64(w)).collect());
+        let mut path_tree =
+            UfoForest::with_weights(path_weights.iter().map(|&w| MinU64(w)).collect());
         let batch: Vec<(u32, u32, MinU64)> = (0..(N - 1) as u32)
             .map(|i| (i, i + 1, MinU64(50 + (rng.next_u64() % 10_000))))
             .collect();
@@ -3493,7 +3493,6 @@ mod graph_kernels_sota {
     }
 }
 
-
 // ============================================================================
 // 20. v0.5.0: Zero-ULP SIMD Perlin Noise & Splines (`mouklib::noise`)
 // ============================================================================
@@ -3501,9 +3500,7 @@ mod graph_kernels_sota {
 #[divan::bench_group(sample_count = 15)]
 mod noise_perlin_and_splines_sota {
     use super::*;
-    use mouklib::noise::{
-        PerlinLayer, PerlinOctaveStack, spline_find_intervals_x16,
-    };
+    use mouklib::noise::{PerlinLayer, PerlinOctaveStack, spline_find_intervals_x16};
 
     struct Fixtures {
         layer: PerlinLayer,
@@ -3535,9 +3532,7 @@ mod noise_perlin_and_splines_sota {
         let knots: Vec<f32> = (0..24).map(|i| -1.2 + (i as f32) * 0.105).collect();
         let spline_qs: Vec<[f32; 16]> = (0..1_000)
             .map(|_| {
-                std::array::from_fn(|_| {
-                    -1.5 + (rng.next_u32() as f32 / u32::MAX as f32) * 3.0
-                })
+                std::array::from_fn(|_| -1.5 + (rng.next_u32() as f32 / u32::MAX as f32) * 3.0)
             })
             .collect();
         Fixtures {
@@ -3554,7 +3549,9 @@ mod noise_perlin_and_splines_sota {
         bencher.counter(ItemsCount::new(64usize)).bench_local(|| {
             let mut sum = 0.0_f32;
             for b in 0..4 {
-                let v = f.layer.sample_strip_x16(-100.0 + (b as f64) * 20.0, 1.25, 1.0, 13.7, -42.3);
+                let v =
+                    f.layer
+                        .sample_strip_x16(-100.0 + (b as f64) * 20.0, 1.25, 1.0, 13.7, -42.3);
                 sum += v[0] + v[15];
             }
             black_box(sum)
@@ -3629,9 +3626,7 @@ mod noise_perlin_and_splines_sota {
                 for (row, rslot) in sheet.iter_mut().enumerate() {
                     let y = (-64.0 + 8.0 * (row as f64)) * 0.5;
                     for (lane, slot) in rslot.iter_mut().enumerate() {
-                        *slot = f
-                            .stack9
-                            .sample_3d(-64.0 + 4.0 * (lane as f64), y, 128.25);
+                        *slot = f.stack9.sample_3d(-64.0 + 4.0 * (lane as f64), y, 128.25);
                     }
                 }
                 black_box(sheet[48][7])
@@ -4478,9 +4473,9 @@ mod timing_wheel_calendar_sota {
         let mut rng = Rng::new(24_501);
         let delays: Vec<u64> = (0..EVENTS)
             .map(|_| match rng.next_u32() % 10 {
-                0..=6 => 1 + (rng.next_u64() % 60),        // 70% short (fluid / redstone)
-                7..=8 => 64 + (rng.next_u64() % 3_500),    // 20% medium
-                _ => 4_096 + (rng.next_u64() % 120_000),   // 10% far
+                0..=6 => 1 + (rng.next_u64() % 60), // 70% short (fluid / redstone)
+                7..=8 => 64 + (rng.next_u64() % 3_500), // 20% medium
+                _ => 4_096 + (rng.next_u64() % 120_000), // 10% far
             })
             .collect();
         Fixtures { delays }

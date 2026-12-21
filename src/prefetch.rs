@@ -42,10 +42,7 @@ pub fn prefetch_read_l1<T>(ptr: *const T) {
         // SAFETY: `_mm_prefetch` is a pure hardware hint; it never dereferences memory
         // in the Rust abstract machine and cannot fault.
         unsafe {
-            core::arch::x86_64::_mm_prefetch(
-                ptr.cast::<i8>(),
-                core::arch::x86_64::_MM_HINT_T0,
-            );
+            core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -61,10 +58,7 @@ pub fn prefetch_read_l2<T>(ptr: *const T) {
     {
         // SAFETY: Hardware hint only.
         unsafe {
-            core::arch::x86_64::_mm_prefetch(
-                ptr.cast::<i8>(),
-                core::arch::x86_64::_MM_HINT_T1,
-            );
+            core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T1);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -81,10 +75,7 @@ pub fn prefetch_read_nta<T>(ptr: *const T) {
     {
         // SAFETY: Hardware hint only.
         unsafe {
-            core::arch::x86_64::_mm_prefetch(
-                ptr.cast::<i8>(),
-                core::arch::x86_64::_MM_HINT_NTA,
-            );
+            core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_NTA);
         }
     }
     #[cfg(not(target_arch = "x86_64"))]

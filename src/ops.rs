@@ -77,7 +77,10 @@ static COMPRESS_LUT_8X32: [[i32; 8]; 256] = build_compress_lut_8x32();
 /// # Panics
 /// Panics if `out.len() < input.len()`.
 pub fn filter_gt_u32(input: &[u32], threshold: u32, out: &mut [u32]) -> usize {
-    assert!(out.len() >= input.len(), "output buffer must be >= input.len()");
+    assert!(
+        out.len() >= input.len(),
+        "output buffer must be >= input.len()"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
@@ -92,7 +95,10 @@ pub fn filter_gt_u32(input: &[u32], threshold: u32, out: &mut [u32]) -> usize {
 
 /// Branchlessly copy all elements `x < threshold` from `input` into `out`.
 pub fn filter_lt_u32(input: &[u32], threshold: u32, out: &mut [u32]) -> usize {
-    assert!(out.len() >= input.len(), "output buffer must be >= input.len()");
+    assert!(
+        out.len() >= input.len(),
+        "output buffer must be >= input.len()"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
@@ -107,7 +113,10 @@ pub fn filter_lt_u32(input: &[u32], threshold: u32, out: &mut [u32]) -> usize {
 
 /// Branchlessly copy all elements `lo <= x && x <= hi` from `input` into `out`.
 pub fn filter_range_u32(input: &[u32], lo: u32, hi: u32, out: &mut [u32]) -> usize {
-    assert!(out.len() >= input.len(), "output buffer must be >= input.len()");
+    assert!(
+        out.len() >= input.len(),
+        "output buffer must be >= input.len()"
+    );
     if lo > hi {
         return 0;
     }
@@ -129,7 +138,10 @@ pub fn filter_range_u32(input: &[u32], lo: u32, hi: u32, out: &mut [u32]) -> usi
 
 /// Branchlessly copy all `u64` elements `x > threshold` from `input` into `out`.
 pub fn filter_gt_u64(input: &[u64], threshold: u64, out: &mut [u64]) -> usize {
-    assert!(out.len() >= input.len(), "output buffer must be >= input.len()");
+    assert!(
+        out.len() >= input.len(),
+        "output buffer must be >= input.len()"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
@@ -349,7 +361,8 @@ unsafe fn filter_gt_u32_avx2(input: &[u32], threshold: u32, out: &mut [u32]) -> 
         let vb = _mm256_xor_si256(v, bias);
         let cmp = _mm256_cmpgt_epi32(vb, v_thresh);
         let mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp)) as usize;
-        let perm = unsafe { _mm256_loadu_si256(COMPRESS_LUT_8X32[mask].as_ptr().cast::<__m256i>()) };
+        let perm =
+            unsafe { _mm256_loadu_si256(COMPRESS_LUT_8X32[mask].as_ptr().cast::<__m256i>()) };
         let packed = _mm256_permutevar8x32_epi32(v, perm);
         // SAFETY: `k <= i`, so `k + 8 <= i + 8 <= n <= out.len()`.
         unsafe { _mm256_storeu_si256(out_ptr.add(k).cast::<__m256i>(), packed) };
@@ -383,7 +396,8 @@ unsafe fn filter_lt_u32_avx2(input: &[u32], threshold: u32, out: &mut [u32]) -> 
         let vb = _mm256_xor_si256(v, bias);
         let cmp = _mm256_cmpgt_epi32(v_thresh, vb);
         let mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp)) as usize;
-        let perm = unsafe { _mm256_loadu_si256(COMPRESS_LUT_8X32[mask].as_ptr().cast::<__m256i>()) };
+        let perm =
+            unsafe { _mm256_loadu_si256(COMPRESS_LUT_8X32[mask].as_ptr().cast::<__m256i>()) };
         let packed = _mm256_permutevar8x32_epi32(v, perm);
         unsafe { _mm256_storeu_si256(out_ptr.add(k).cast::<__m256i>(), packed) };
         k += mask.count_ones() as usize;
@@ -1274,7 +1288,11 @@ unsafe fn prefix_sum_u32_avx512(slice: &mut [u32]) {
         i += 16;
     }
 
-    let mut acc = if i > 0 { unsafe { *ptr.add(i - 1) } } else { 0u32 };
+    let mut acc = if i > 0 {
+        unsafe { *ptr.add(i - 1) }
+    } else {
+        0u32
+    };
     while i < n {
         acc = acc.wrapping_add(unsafe { *ptr.add(i) });
         unsafe { *ptr.add(i) = acc };
@@ -1309,7 +1327,11 @@ unsafe fn prefix_sum_u32_avx2(slice: &mut [u32]) {
         i += 8;
     }
 
-    let mut acc = if i > 0 { unsafe { *ptr.add(i - 1) } } else { 0u32 };
+    let mut acc = if i > 0 {
+        unsafe { *ptr.add(i - 1) }
+    } else {
+        0u32
+    };
     while i < n {
         acc = acc.wrapping_add(unsafe { *ptr.add(i) });
         unsafe { *ptr.add(i) = acc };
@@ -1341,7 +1363,11 @@ unsafe fn prefix_sum_u64_avx2(slice: &mut [u64]) {
         i += 4;
     }
 
-    let mut acc = if i > 0 { unsafe { *ptr.add(i - 1) } } else { 0u64 };
+    let mut acc = if i > 0 {
+        unsafe { *ptr.add(i - 1) }
+    } else {
+        0u64
+    };
     while i < n {
         acc = acc.wrapping_add(unsafe { *ptr.add(i) });
         unsafe { *ptr.add(i) = acc };

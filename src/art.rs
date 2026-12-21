@@ -256,7 +256,9 @@ impl<V> LeafHeader<V> {
         let len = self.key_len as usize;
         // SAFETY: `alloc_leaf` writes `key_len` initialized bytes immediately after `LeafHeader<V>`.
         unsafe {
-            let base = (self as *const Self).cast::<u8>().add(core::mem::size_of::<Self>());
+            let base = (self as *const Self)
+                .cast::<u8>()
+                .add(core::mem::size_of::<Self>());
             core::slice::from_raw_parts(base, len)
         }
     }
@@ -338,7 +340,12 @@ fn fast_prefix_match(rem: &[u8], hdr_prefix: &[u8; MAX_INLINE_PREFIX], check: us
         ((a ^ b) & mask) == 0
     } else {
         // SAFETY: `check <= rem.len() < 8`.
-        unsafe { fast_bytes_eq(rem.get_unchecked(..check), hdr_prefix.get_unchecked(..check)) }
+        unsafe {
+            fast_bytes_eq(
+                rem.get_unchecked(..check),
+                hdr_prefix.get_unchecked(..check),
+            )
+        }
     }
 }
 
@@ -372,11 +379,11 @@ fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct InnerHeader {
-    exact_leaf: NodePtr,              // 0..8: leaf for key terminating at this node (usually null)
-    prefix: [u8; MAX_INLINE_PREFIX],  // 8..16: first min(prefix_len, 8) bytes inline (8B aligned)
-    prefix_len: u32,                  // 16..20: total compressed prefix length
-    num_children: u16,                // 20..22: 0..=256
-    _pad: u16,                        // 22..24
+    exact_leaf: NodePtr, // 0..8: leaf for key terminating at this node (usually null)
+    prefix: [u8; MAX_INLINE_PREFIX], // 8..16: first min(prefix_len, 8) bytes inline (8B aligned)
+    prefix_len: u32,     // 16..20: total compressed prefix length
+    num_children: u16,   // 20..22: 0..=256
+    _pad: u16,           // 22..24
 }
 
 impl InnerHeader {
@@ -1912,8 +1919,11 @@ impl<'a, V> AmacJob for ArtProbeJob<'a, '_, V> {
                 return Step::Done(None);
             }
             let check = plen.min(MAX_INLINE_PREFIX);
-            if !fast_prefix_match(unsafe { self.key.get_unchecked(self.depth..) }, &hdr.prefix, check)
-            {
+            if !fast_prefix_match(
+                unsafe { self.key.get_unchecked(self.depth..) },
+                &hdr.prefix,
+                check,
+            ) {
                 return Step::Done(None);
             }
             self.depth += plen;
@@ -1996,7 +2006,8 @@ unsafe fn remove_recursive<V>(slot: &mut NodePtr, key: &[u8], depth: usize) -> (
             return (None, false);
         };
         let mut child_ptr = unsafe { *child_slot };
-        let (val, del_child) = unsafe { remove_recursive::<V>(&mut child_ptr, key, next_depth + 1) };
+        let (val, del_child) =
+            unsafe { remove_recursive::<V>(&mut child_ptr, key, next_depth + 1) };
         if del_child {
             let _ = unsafe { inner_remove_child(slot, byte) };
         } else {
@@ -2039,7 +2050,10 @@ unsafe fn remove_recursive<V>(slot: &mut NodePtr, key: &[u8], depth: usize) -> (
             let copy_len = new_plen.min(MAX_INLINE_PREFIX);
             let mut buf = [0u8; MAX_INLINE_PREFIX];
             buf[..copy_len].copy_from_slice(&sample.key()[depth..depth + copy_len]);
-            unsafe { sole.as_header_mut().set_prefix_from(new_plen, &buf[..copy_len]) };
+            unsafe {
+                sole.as_header_mut()
+                    .set_prefix_from(new_plen, &buf[..copy_len])
+            };
         }
         *slot = sole;
     }
@@ -2095,7 +2109,11 @@ impl FrameStack {
             self.spill.last_mut()
         } else if self.len > 0 {
             // SAFETY: slots `0..self.len` are initialized by `push`.
-            Some(unsafe { self.inline.get_unchecked_mut(self.len - 1).assume_init_mut() })
+            Some(unsafe {
+                self.inline
+                    .get_unchecked_mut(self.len - 1)
+                    .assume_init_mut()
+            })
         } else {
             None
         }

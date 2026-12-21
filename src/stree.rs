@@ -82,7 +82,10 @@ impl STreeU32 {
     /// # Panics
     /// Debug-asserts that `sorted` is sorted in non-decreasing order.
     pub fn from_sorted(sorted: &[u32]) -> Self {
-        debug_assert!(sorted.windows(2).all(|w| w[0] <= w[1]), "input must be sorted");
+        debug_assert!(
+            sorted.windows(2).all(|w| w[0] <= w[1]),
+            "input must be sorted"
+        );
         let len = sorted.len();
         let backend = detect_backend();
         if len == 0 {
@@ -458,7 +461,10 @@ pub struct STreeU64 {
 impl STreeU64 {
     /// Build a static SIMD B+ tree from a **sorted** (non-decreasing) slice of `u64` keys.
     pub fn from_sorted(sorted: &[u64]) -> Self {
-        debug_assert!(sorted.windows(2).all(|w| w[0] <= w[1]), "input must be sorted");
+        debug_assert!(
+            sorted.windows(2).all(|w| w[0] <= w[1]),
+            "input must be sorted"
+        );
         let len = sorted.len();
         let backend = detect_backend();
         if len == 0 {

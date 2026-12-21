@@ -219,7 +219,10 @@ unsafe fn vram_cut_avx512(data: &[u8], window: usize, limit: usize) -> usize {
     let hi256 = _mm512_extracti64x4_epi64::<1>(vmax0);
     let lo256 = _mm512_castsi512_si256(vmax0);
     let m256 = _mm256_max_epu8(lo256, hi256);
-    let m128 = _mm_max_epu8(_mm256_castsi256_si128(m256), _mm256_extracti128_si256::<1>(m256));
+    let m128 = _mm_max_epu8(
+        _mm256_castsi256_si128(m256),
+        _mm256_extracti128_si256::<1>(m256),
+    );
     let m128 = _mm_max_epu8(m128, _mm_srli_si128::<8>(m128));
     let m128 = _mm_max_epu8(m128, _mm_srli_si128::<4>(m128));
     let m128 = _mm_max_epu8(m128, _mm_srli_si128::<2>(m128));

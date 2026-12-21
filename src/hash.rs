@@ -83,8 +83,8 @@ pub fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
                 return mum(a ^ (len as u64), b);
             }
             if len >= 4 {
-                let a = ((read_u32_le_ptr(p, 0) as u64) << 32)
-                    | (read_u32_le_ptr(p, len - 4) as u64);
+                let a =
+                    ((read_u32_le_ptr(p, 0) as u64) << 32) | (read_u32_le_ptr(p, len - 4) as u64);
                 return mum(a ^ SECRET1, s ^ (len as u64));
             }
             if len > 0 {
@@ -99,10 +99,7 @@ pub fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
         if len <= 48 {
             let s0 = mum(read_u64_le_ptr(p, 0) ^ SECRET1, read_u64_le_ptr(p, 8) ^ s);
             let s1 = if len > 32 {
-                mum(
-                    read_u64_le_ptr(p, 16) ^ SECRET2,
-                    read_u64_le_ptr(p, 24) ^ s,
-                )
+                mum(read_u64_le_ptr(p, 16) ^ SECRET2, read_u64_le_ptr(p, 24) ^ s)
             } else {
                 SECRET3 ^ s
             };
@@ -114,14 +111,8 @@ pub fn hash_bytes_seeded(bytes: &[u8], seed: u64) -> u64 {
         if len <= 64 {
             // 3 independent parallel lanes + overlapping tail (2-mul critical path!).
             let s0 = mum(read_u64_le_ptr(p, 0) ^ SECRET1, read_u64_le_ptr(p, 8) ^ s);
-            let s1 = mum(
-                read_u64_le_ptr(p, 16) ^ SECRET2,
-                read_u64_le_ptr(p, 24) ^ s,
-            );
-            let s2 = mum(
-                read_u64_le_ptr(p, 32) ^ SECRET3,
-                read_u64_le_ptr(p, 40) ^ s,
-            );
+            let s1 = mum(read_u64_le_ptr(p, 16) ^ SECRET2, read_u64_le_ptr(p, 24) ^ s);
+            let s2 = mum(read_u64_le_ptr(p, 32) ^ SECRET3, read_u64_le_ptr(p, 40) ^ s);
             let a = read_u64_le_ptr(p, len - 16) ^ s0 ^ s2 ^ (len as u64);
             let b = read_u64_le_ptr(p, len - 8) ^ s1;
             return mum(a, b);

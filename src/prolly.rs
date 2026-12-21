@@ -49,7 +49,13 @@ use crate::hash::hash_bytes_seeded;
 // ============================================================================
 
 const BLAKE3_IV: [u32; 8] = [
-    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB,
+    0x6A09_E667,
+    0xBB67_AE85,
+    0x3C6E_F372,
+    0xA54F_F53A,
+    0x510E_527F,
+    0x9B05_688C,
+    0x1F83_D9AB,
     0x5BE0_CD19,
 ];
 
@@ -847,9 +853,7 @@ impl<V: ProllyValue> ProllyTree<V> {
         loop {
             match &cur.kind {
                 NodeKind::Leaf(entries) => {
-                    let idx = entries
-                        .binary_search_by(|e| e.key.as_ref().cmp(key))
-                        .ok()?;
+                    let idx = entries.binary_search_by(|e| e.key.as_ref().cmp(key)).ok()?;
                     return Some(&entries[idx].value);
                 }
                 NodeKind::Internal(children) => {
@@ -876,8 +880,7 @@ impl<V: ProllyValue> ProllyTree<V> {
             return None;
         };
 
-        let (mut new_nodes, old_val) =
-            insert_node(&root, key, value, self.fanout_mask);
+        let (mut new_nodes, old_val) = insert_node(&root, key, value, self.fanout_mask);
         let mut cur_level = root.level;
 
         // If the root split into multiple canonical chunks, grow levels until 1 root remains.
@@ -1065,9 +1068,8 @@ impl<V: ProllyValue> ProllyTree<V> {
         loop {
             match &cur.kind {
                 NodeKind::Leaf(entries) => {
-                    let target_index = entries
-                        .binary_search_by(|e| e.key.as_ref().cmp(key))
-                        .ok()?;
+                    let target_index =
+                        entries.binary_search_by(|e| e.key.as_ref().cmp(key)).ok()?;
                     steps.reverse();
                     return Some(MerkleProof {
                         leaf_entries: entries
@@ -1169,7 +1171,10 @@ fn insert_node<V: ProllyValue>(
             let skip = if absorb_right { idx + 2 } else { idx + 1 };
             new_entries.extend_from_slice(&children[skip..]);
 
-            (chunk_internals(new_entries, node.level, fanout_mask), old_val)
+            (
+                chunk_internals(new_entries, node.level, fanout_mask),
+                old_val,
+            )
         }
     }
 }
@@ -1230,7 +1235,10 @@ fn remove_node<V: ProllyValue>(
             if new_entries.is_empty() {
                 (Vec::new(), removed)
             } else {
-                (chunk_internals(new_entries, node.level, fanout_mask), removed)
+                (
+                    chunk_internals(new_entries, node.level, fanout_mask),
+                    removed,
+                )
             }
         }
     }
@@ -1327,7 +1335,10 @@ impl<'a, V> DiffCursor<'a, V> {
     }
 
     fn is_at_leaf_entry(&self) -> bool {
-        matches!(self.stack.last().map(|f| &f.node.kind), Some(NodeKind::Leaf(_)))
+        matches!(
+            self.stack.last().map(|f| &f.node.kind),
+            Some(NodeKind::Leaf(_))
+        )
     }
 
     fn current_leaf_entry(&self) -> Option<&'a LeafEntry<V>> {
@@ -1353,7 +1364,10 @@ impl<'a, V> DiffCursor<'a, V> {
             && let NodeKind::Internal(children) = &top.node.kind
         {
             let child = &children[top.idx].child;
-            self.stack.push(DiffFrame { node: child, idx: 0 });
+            self.stack.push(DiffFrame {
+                node: child,
+                idx: 0,
+            });
         }
     }
 

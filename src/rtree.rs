@@ -787,7 +787,8 @@ impl<const D: usize, T: Copy> SoaRTree<D, T> {
             }
 
             let vbest = _mm256_set1_epi64x(*best_dist);
-            let m0 = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(vbest, d0_3))) as u16;
+            let m0 =
+                _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(vbest, d0_3))) as u16;
             let m1 = if block.len > 4 {
                 _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpgt_epi64(vbest, d4_7))) as u16
             } else {
@@ -874,7 +875,11 @@ fn build_bounds<const D: usize, T: Copy>(children: &[BuildNode<D, T>]) -> HyperB
 }
 
 #[inline]
-fn node_sort_key<const D: usize, T: Copy>(node: &BuildNode<D, T>, dim: usize, use_abs: bool) -> i64 {
+fn node_sort_key<const D: usize, T: Copy>(
+    node: &BuildNode<D, T>,
+    dim: usize,
+    use_abs: bool,
+) -> i64 {
     let b = node.bounds();
     let mid = ((b.min[dim] as i64) + (b.max[dim] as i64)) / 2;
     if use_abs { mid.abs() } else { mid }

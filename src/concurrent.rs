@@ -89,9 +89,8 @@ impl AtomicF14Chunk {
     #[inline(always)]
     fn set_occupied_and_overflow(&self, occupied: u8, overflow: u8) {
         let cur = self.meta_hi.load(Ordering::Relaxed);
-        let next = (cur & 0x0000_FFFF_FFFF_FFFF)
-            | ((occupied as u64) << 48)
-            | ((overflow as u64) << 56);
+        let next =
+            (cur & 0x0000_FFFF_FFFF_FFFF) | ((occupied as u64) << 48) | ((overflow as u64) << 56);
         self.meta_hi.store(next, Ordering::Relaxed);
     }
 
@@ -439,12 +438,7 @@ impl ConcurrentF14U64Map {
     }
 }
 
-fn insert_into_atomic_chunks(
-    chunks: &[AtomicF14Chunk],
-    key: u64,
-    val: u64,
-    h: u64,
-) -> Option<u64> {
+fn insert_into_atomic_chunks(chunks: &[AtomicF14Chunk], key: u64, val: u64, h: u64) -> Option<u64> {
     let tag = make_tag(h);
     let stride = make_stride(h);
     let n_chunks = chunks.len();
