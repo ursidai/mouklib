@@ -40,9 +40,15 @@
 
 use core::cmp::Ordering;
 use core::ops::{Bound, RangeBounds};
-use std::sync::Arc;
+use std::fmt;
+use std::io;
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::sync::{Arc, OnceLock};
 
 use crate::hash::hash_bytes_seeded;
+
+mod store;
+pub use store::{Commit, ProllyStore, ProllyStored, Version};
 
 // ============================================================================
 // Spec-Exact Zero-Dependency BLAKE3-256 Implementation
@@ -485,7 +491,16 @@ struct LeafEntry<V> {
 struct InternalEntry<V> {
     /// Maximum (inclusive) key in `child`'s subtree.
     max_key: Box<[u8]>,
+    /// `child.hash`, repeated here so that `diff` can skip a shared subtree without touching it.
+    hash: [u8; 32],
     child: Arc<ProllyNode<V>>,
+}
+
+impl<V> InternalEntry<V> {
+    #[inline]
+    fn new(child: Arc<ProllyNode<V>>) -> Self {
+        Self { max_key: child.max_key().into(), hash: child.hash, child }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -494,13 +509,46 @@ enum NodeKind<V> {
     Internal(Vec<InternalEntry<V>>),
 }
 
-#[derive(Clone, Debug)]
 struct ProllyNode<V> {
     hash: [u8; 32],
     level: u32,
     /// Total number of leaf key-value entries in this subtree (enables $O(1)$ len & rank stats).
     count: usize,
-    kind: NodeKind<V>,
+    /// The entries. Empty only for a stored node nobody has looked into yet, which has a `source`.
+    body: OnceLock<NodeKind<V>>,
+    /// Where a [`ProllyStore`] keeps this node.
+    source: OnceLock<Source<V>>,
+}
+
+impl<V: fmt::Debug> fmt::Debug for ProllyNode<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProllyNode")
+            .field("hash", &format_args!("{:02x?}", &self.hash[..4]))
+            .field("level", &self.level)
+            .field("count", &self.count)
+            .field("body", &self.body.get())
+            .finish()
+    }
+}
+
+/// Byte range of a node in a store file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Extent {
+    offset: u64,
+    len: u32,
+}
+
+struct Source<V> {
+    file: Arc<dyn Load<V>>,
+    extent: Extent,
+}
+
+/// Reads nodes back from storage.
+trait Load<V>: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Takes the `Arc` so that it can be handed on to the node's children.
+    fn load(self: Arc<Self>, node: &ProllyNode<V>, at: Extent) -> io::Result<NodeKind<V>>;
+    /// Equal for sources that read the same open file.
+    fn file_id(&self) -> usize;
 }
 
 impl<V: ProllyValue> ProllyNode<V> {
@@ -519,7 +567,8 @@ impl<V: ProllyValue> ProllyNode<V> {
             hash: h.finalize(),
             level: 0,
             count,
-            kind: NodeKind::Leaf(entries),
+            body: OnceLock::from(NodeKind::Leaf(entries)),
+            source: OnceLock::new(),
         })
     }
 
@@ -533,22 +582,47 @@ impl<V: ProllyValue> ProllyNode<V> {
         for c in &children {
             h.update(&(c.max_key.len() as u64).to_le_bytes());
             h.update(&c.max_key);
-            h.update(&c.child.hash);
+            h.update(&c.hash);
             count += c.child.count;
         }
         Arc::new(Self {
             hash: h.finalize(),
             level,
             count,
-            kind: NodeKind::Internal(children),
+            body: OnceLock::from(NodeKind::Internal(children)),
+            source: OnceLock::new(),
         })
     }
 }
 
 impl<V> ProllyNode<V> {
+    /// The entries, read from the store on first use.
+    #[inline]
+    fn kind(&self) -> &NodeKind<V> {
+        match self.body.get() {
+            Some(kind) => kind,
+            None => self.fetch(),
+        }
+    }
+
+    #[cold]
+    fn fetch(&self) -> &NodeKind<V> {
+        self.try_kind().unwrap_or_else(|e| panic!("reading a ProllyTree node from its store: {e}"))
+    }
+
+    fn try_kind(&self) -> io::Result<&NodeKind<V>> {
+        if let Some(kind) = self.body.get() {
+            return Ok(kind);
+        }
+        let source = self.source.get().expect("a node has a body or a source");
+        // Racing readers may both load; they load the same bytes and one result is kept.
+        let kind = source.file.clone().load(self, source.extent)?;
+        Ok(self.body.get_or_init(|| kind))
+    }
+
     #[inline]
     fn max_key(&self) -> &[u8] {
-        match &self.kind {
+        match self.kind() {
             NodeKind::Leaf(es) => &es.last().unwrap().key,
             NodeKind::Internal(cs) => &cs.last().unwrap().max_key,
         }
@@ -558,7 +632,7 @@ impl<V> ProllyNode<V> {
     fn min_key(&self) -> &[u8] {
         let mut cur = self;
         loop {
-            match &cur.kind {
+            match cur.kind() {
                 NodeKind::Leaf(es) => return &es[0].key,
                 NodeKind::Internal(cs) => cur = &cs[0].child,
             }
@@ -626,10 +700,7 @@ fn build_canonical_from_sorted<V: ProllyValue>(
     while nodes.len() > 1 {
         let internal_entries: Vec<InternalEntry<V>> = nodes
             .into_iter()
-            .map(|child| InternalEntry {
-                max_key: child.max_key().into(),
-                child,
-            })
+            .map(InternalEntry::new)
             .collect();
         nodes = chunk_internals(internal_entries, level, fanout_mask);
         level += 1;
@@ -845,7 +916,7 @@ impl<V: ProllyValue> ProllyTree<V> {
     pub fn get(&self, key: &[u8]) -> Option<&V> {
         let mut cur = self.root.as_deref()?;
         loop {
-            match &cur.kind {
+            match cur.kind() {
                 NodeKind::Leaf(entries) => {
                     let idx = entries
                         .binary_search_by(|e| e.key.as_ref().cmp(key))
@@ -885,10 +956,7 @@ impl<V: ProllyValue> ProllyTree<V> {
             cur_level += 1;
             let entries: Vec<InternalEntry<V>> = new_nodes
                 .into_iter()
-                .map(|child| InternalEntry {
-                    max_key: child.max_key().into(),
-                    child,
-                })
+                .map(InternalEntry::new)
                 .collect();
             new_nodes = chunk_internals(entries, cur_level, self.fanout_mask);
         }
@@ -912,16 +980,13 @@ impl<V: ProllyValue> ProllyTree<V> {
             cur_level += 1;
             let entries: Vec<InternalEntry<V>> = new_nodes
                 .into_iter()
-                .map(|child| InternalEntry {
-                    max_key: child.max_key().into(),
-                    child,
-                })
+                .map(InternalEntry::new)
                 .collect();
             new_nodes = chunk_internals(entries, cur_level, self.fanout_mask);
         }
         let mut new_root = new_nodes.into_iter().next().unwrap();
         // Collapse single-child internal roots down to canonical minimal height.
-        while let NodeKind::Internal(children) = &new_root.kind {
+        while let NodeKind::Internal(children) = new_root.kind() {
             if children.len() == 1 {
                 new_root = children[0].child.clone();
             } else {
@@ -1063,7 +1128,7 @@ impl<V: ProllyValue> ProllyTree<V> {
         let mut cur = self.root.as_deref()?;
         let mut steps = Vec::new();
         loop {
-            match &cur.kind {
+            match cur.kind() {
                 NodeKind::Leaf(entries) => {
                     let target_index = entries
                         .binary_search_by(|e| e.key.as_ref().cmp(key))
@@ -1087,7 +1152,7 @@ impl<V: ProllyValue> ProllyTree<V> {
                         level: cur.level,
                         entries: children
                             .iter()
-                            .map(|c| (c.max_key.to_vec(), c.child.hash))
+                            .map(|c| (c.max_key.to_vec(), c.hash))
                             .collect(),
                         child_index: idx,
                     });
@@ -1114,7 +1179,7 @@ fn insert_node<V: ProllyValue>(
     value: V,
     fanout_mask: u64,
 ) -> (Vec<Arc<ProllyNode<V>>>, Option<V>) {
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             let mut next = entries.clone();
             match next.binary_search_by(|e| e.key.as_ref().cmp(key)) {
@@ -1160,12 +1225,7 @@ fn insert_node<V: ProllyValue>(
             // Assemble updated internal entry list and re-chunk at `node.level`.
             let mut new_entries = Vec::with_capacity(children.len() + replaced.len());
             new_entries.extend_from_slice(&children[..idx]);
-            for c in replaced {
-                new_entries.push(InternalEntry {
-                    max_key: c.max_key().into(),
-                    child: c,
-                });
-            }
+            new_entries.extend(replaced.into_iter().map(InternalEntry::new));
             let skip = if absorb_right { idx + 2 } else { idx + 1 };
             new_entries.extend_from_slice(&children[skip..]);
 
@@ -1180,7 +1240,7 @@ fn remove_node<V: ProllyValue>(
     key: &[u8],
     fanout_mask: u64,
 ) -> (Vec<Arc<ProllyNode<V>>>, Option<V>) {
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             let Ok(pos) = entries.binary_search_by(|e| e.key.as_ref().cmp(key)) else {
                 return (vec![node.clone()], None);
@@ -1219,12 +1279,7 @@ fn remove_node<V: ProllyValue>(
 
             let mut new_entries = Vec::with_capacity(children.len() + replaced.len());
             new_entries.extend_from_slice(&children[..idx]);
-            for c in replaced {
-                new_entries.push(InternalEntry {
-                    max_key: c.max_key().into(),
-                    child: c,
-                });
-            }
+            new_entries.extend(replaced.into_iter().map(InternalEntry::new));
             new_entries.extend_from_slice(&children[skip..]);
 
             if new_entries.is_empty() {
@@ -1243,7 +1298,7 @@ fn has_broken_right_edge<V>(mut node: &ProllyNode<V>, fanout_mask: u64) -> bool 
         if !is_chunk_boundary(node.max_key(), node.level, fanout_mask) {
             return true;
         }
-        match &node.kind {
+        match node.kind() {
             NodeKind::Leaf(_) => return false,
             NodeKind::Internal(children) => node = &children.last().unwrap().child,
         }
@@ -1258,7 +1313,7 @@ fn merge_adjacent_nodes<V: ProllyValue>(
     fanout_mask: u64,
 ) -> Vec<Arc<ProllyNode<V>>> {
     debug_assert_eq!(left.level, right.level);
-    match (&left.kind, &right.kind) {
+    match (left.kind(), right.kind()) {
         (NodeKind::Leaf(l), NodeKind::Leaf(r)) => {
             let mut merged = Vec::with_capacity(l.len() + r.len());
             merged.extend_from_slice(l);
@@ -1274,12 +1329,7 @@ fn merge_adjacent_nodes<V: ProllyValue>(
                 merged.extend_from_slice(&l[..l.len() - 1]);
                 let coalesced =
                     merge_adjacent_nodes(&l.last().unwrap().child, &r[0].child, fanout_mask);
-                for c in coalesced {
-                    merged.push(InternalEntry {
-                        max_key: c.max_key().into(),
-                        child: c,
-                    });
-                }
+                merged.extend(coalesced.into_iter().map(InternalEntry::new));
                 merged.extend_from_slice(&r[1..]);
             } else {
                 merged.extend_from_slice(l);
@@ -1297,7 +1347,15 @@ fn merge_adjacent_nodes<V: ProllyValue>(
 
 struct DiffFrame<'a, V> {
     node: &'a ProllyNode<V>,
+    /// `node.kind()`, resolved once on entry.
+    kind: &'a NodeKind<V>,
     idx: usize,
+}
+
+impl<'a, V> DiffFrame<'a, V> {
+    fn new(node: &'a ProllyNode<V>) -> Self {
+        Self { node, kind: node.kind(), idx: 0 }
+    }
 }
 
 /// Cursor walking a [`ProllyTree`] that can either inspect the current subtree node as a whole
@@ -1309,7 +1367,7 @@ struct DiffCursor<'a, V> {
 impl<'a, V> DiffCursor<'a, V> {
     fn new(root: &'a ProllyNode<V>) -> Self {
         Self {
-            stack: vec![DiffFrame { node: root, idx: 0 }],
+            stack: vec![DiffFrame::new(root)],
         }
     }
 
@@ -1320,19 +1378,28 @@ impl<'a, V> DiffCursor<'a, V> {
     /// Return the current whole subtree node if at index 0 of a frame, or current child/leaf.
     fn current_node(&self) -> Option<&'a ProllyNode<V>> {
         let top = self.stack.last()?;
-        match &top.node.kind {
+        match top.kind {
             NodeKind::Internal(children) => Some(&children[top.idx].child),
             NodeKind::Leaf(_) => Some(top.node),
         }
     }
 
+    /// Hash of [`current_node`](Self::current_node), read without visiting the node.
+    fn current_hash(&self) -> Option<&'a [u8; 32]> {
+        let top = self.stack.last()?;
+        match top.kind {
+            NodeKind::Internal(children) => Some(&children[top.idx].hash),
+            NodeKind::Leaf(_) => Some(&top.node.hash),
+        }
+    }
+
     fn is_at_leaf_entry(&self) -> bool {
-        matches!(self.stack.last().map(|f| &f.node.kind), Some(NodeKind::Leaf(_)))
+        matches!(self.stack.last().map(|f| f.kind), Some(NodeKind::Leaf(_)))
     }
 
     fn current_leaf_entry(&self) -> Option<&'a LeafEntry<V>> {
         let top = self.stack.last()?;
-        match &top.node.kind {
+        match top.kind {
             NodeKind::Leaf(entries) => entries.get(top.idx),
             NodeKind::Internal(_) => None,
         }
@@ -1341,7 +1408,7 @@ impl<'a, V> DiffCursor<'a, V> {
     /// Current minimum key remaining at the cursor head.
     fn current_min_key(&self) -> Option<&'a [u8]> {
         let top = self.stack.last()?;
-        match &top.node.kind {
+        match top.kind {
             NodeKind::Leaf(entries) => Some(&entries[top.idx].key),
             NodeKind::Internal(children) => Some(children[top.idx].child.min_key()),
         }
@@ -1350,10 +1417,10 @@ impl<'a, V> DiffCursor<'a, V> {
     /// Descend one level into the current internal child (or into the leaf entries).
     fn descend(&mut self) {
         if let Some(top) = self.stack.last()
-            && let NodeKind::Internal(children) = &top.node.kind
+            && let NodeKind::Internal(children) = top.kind
         {
             let child = &children[top.idx].child;
-            self.stack.push(DiffFrame { node: child, idx: 0 });
+            self.stack.push(DiffFrame::new(child));
         }
     }
 
@@ -1361,7 +1428,7 @@ impl<'a, V> DiffCursor<'a, V> {
     fn advance(&mut self) {
         while let Some(top) = self.stack.last_mut() {
             top.idx += 1;
-            let len = match &top.node.kind {
+            let len = match top.kind {
                 NodeKind::Leaf(es) => es.len(),
                 NodeKind::Internal(cs) => cs.len(),
             };
@@ -1390,9 +1457,7 @@ fn diff_cursors<V: ProllyValue>(
         let a_at_node_start = !ca.is_at_leaf_entry() || ca.stack.last().unwrap().idx == 0;
         let b_at_node_start = !cb.is_at_leaf_entry() || cb.stack.last().unwrap().idx == 0;
         if a_at_node_start && b_at_node_start {
-            let na = ca.current_node().unwrap();
-            let nb = cb.current_node().unwrap();
-            if na.hash == nb.hash {
+            if ca.current_hash() == cb.current_hash() {
                 if ca.is_at_leaf_entry() {
                     ca.skip_leaf_node();
                 } else {
@@ -1406,14 +1471,18 @@ fn diff_cursors<V: ProllyValue>(
                 continue;
             }
 
+            let na = ca.current_node().unwrap();
+            let nb = cb.current_node().unwrap();
+
             // If one cursor is at an internal subtree strictly before the other cursor's min key,
             // emit the entire disjoint subtree directly without descending the other cursor!
-            let min_a = na.min_key();
-            let max_a = na.max_key();
-            let min_b = nb.min_key();
-            let max_b = nb.max_key();
+            //
+            // Smallest keys lie a whole descent away, so ask for one only if the largest keys, which
+            // every node has at hand, leave room for a gap. Between versions they mostly coincide.
+            let (max_a, max_b) = (na.max_key(), nb.max_key());
+            let order = max_a.cmp(max_b);
 
-            if max_a < min_b {
+            if order == Ordering::Less && max_a < nb.min_key() {
                 emit_all_removed(na, out);
                 if ca.is_at_leaf_entry() {
                     ca.skip_leaf_node();
@@ -1422,7 +1491,7 @@ fn diff_cursors<V: ProllyValue>(
                 }
                 continue;
             }
-            if max_b < min_a {
+            if order == Ordering::Greater && max_b < na.min_key() {
                 emit_all_added(nb, out);
                 if cb.is_at_leaf_entry() {
                     cb.skip_leaf_node();
@@ -1529,7 +1598,7 @@ fn diff_cursors<V: ProllyValue>(
 }
 
 fn emit_all_removed<V: Clone>(node: &ProllyNode<V>, out: &mut Vec<ProllyDiff<V>>) {
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             for e in entries {
                 out.push(ProllyDiff::Removed {
@@ -1547,7 +1616,7 @@ fn emit_all_removed<V: Clone>(node: &ProllyNode<V>, out: &mut Vec<ProllyDiff<V>>
 }
 
 fn emit_all_added<V: Clone>(node: &ProllyNode<V>, out: &mut Vec<ProllyDiff<V>>) {
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             for e in entries {
                 out.push(ProllyDiff::Added {
@@ -1574,7 +1643,7 @@ fn diff_key<V>(d: &ProllyDiff<V>) -> &[u8] {
 }
 
 fn collect_all<'a, V>(node: &'a ProllyNode<V>, out: &mut Vec<(&'a [u8], &'a V)>) {
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             for e in entries {
                 out.push((&e.key, &e.value));
@@ -1601,14 +1670,8 @@ fn collect_range<'a, V>(
         Bound::Excluded(s) if max_k <= s => return,
         _ => {}
     }
-    let min_k = node.min_key();
-    match end {
-        Bound::Included(e) if min_k > e => return,
-        Bound::Excluded(e) if min_k >= e => return,
-        _ => {}
-    }
 
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             for e in entries {
                 let k = e.key.as_ref();
@@ -1638,13 +1701,13 @@ fn collect_range<'a, V>(
                 Bound::Excluded(s) => children.partition_point(|c| c.max_key.as_ref() <= s),
             };
             for c in &children[start_idx..] {
-                let cmin = c.child.min_key();
+                collect_range(&c.child, start, end, out);
+                // Every later key is greater than this one. Deciding from it, and not from the next
+                // child's smallest key, leaves that child unread.
                 match end {
-                    Bound::Included(e) if cmin > e => break,
-                    Bound::Excluded(e) if cmin >= e => break,
+                    Bound::Included(e) | Bound::Excluded(e) if c.max_key.as_ref() >= e => break,
                     _ => {}
                 }
-                collect_range(&c.child, start, end, out);
             }
         }
     }
@@ -1655,14 +1718,7 @@ fn collect_prefix<'a, V>(node: &'a ProllyNode<V>, prefix: &[u8], out: &mut Vec<(
         collect_all(node, out);
         return;
     }
-    if node.max_key() < prefix {
-        return;
-    }
-    let min_k = node.min_key();
-    if min_k > prefix && !min_k.starts_with(prefix) {
-        return;
-    }
-    match &node.kind {
+    match node.kind() {
         NodeKind::Leaf(entries) => {
             let idx = entries.partition_point(|e| e.key.as_ref() < prefix);
             for e in &entries[idx..] {
@@ -1675,11 +1731,11 @@ fn collect_prefix<'a, V>(node: &'a ProllyNode<V>, prefix: &[u8], out: &mut Vec<(
         NodeKind::Internal(children) => {
             let idx = children.partition_point(|c| c.max_key.as_ref() < prefix);
             for c in &children[idx..] {
-                let cmin = c.child.min_key();
-                if cmin > prefix && !cmin.starts_with(prefix) {
+                collect_prefix(&c.child, prefix, out);
+                // As in `collect_range`: once a key past the prefix range is seen, stop.
+                if !c.max_key.starts_with(prefix) {
                     break;
                 }
-                collect_prefix(&c.child, prefix, out);
             }
         }
     }
