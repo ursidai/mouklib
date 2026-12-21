@@ -294,7 +294,7 @@ impl EliasFano {
         select_in_word_broadword(word, rank)
     }
 
-    /// Write this sequence as an [image](crate::image) and return its length in bytes.
+    /// Write this sequence as an [image] and return its length in bytes.
     pub fn write_image(&self, w: &mut dyn Write) -> io::Result<u64> {
         let geometry = [self.len as u64, self.lower_bits as u64, self.min_val, self.max_val];
         image::write_image(w, ImageKind::EliasFano, geometry, &self.sections())

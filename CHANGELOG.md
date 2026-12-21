@@ -2,6 +2,19 @@
 
 Dates use UTC. Benchmark results come from each version’s README.
 
+## Unreleased
+
+### Added
+
+- `image::{Image, write_atomic, Advice, ImageError}`: `EliasFano`, `STreeU32`, `STreeU64`, and `StrataBitmap` can be written with `write_image` and queried in place from a memory-mapped file with `from_image`. Opening is $O(1)$ and allocates nothing in proportion to the data; `verify_image` checks the payload.
+- `strata::StrataBitmap`: immutable compressed `u32` set that stores Elias-Fano suffixes transposed, so that SIMD intersects 64 buckets at a time on the compressed form. AVX-512 VBMI2, AVX2, and portable kernels.
+- `prolly::{ProllyStore, ProllyStored, Commit, Version}`: named `ProllyTree` versions in one crash-safe file. Nodes are stored once by hash, commits append only changed nodes, and checked-out trees read nodes when they are first used.
+- `benches/storage`: comparison with CRoaring, `roaring`, `sux`, `prolly-map`, and `redb`. Results are in the README.
+
+### Changed
+
+- `ProllyTree` stores keys of up to 22 bytes in place and prefetches nodes: `get` is 2× faster on 1M entries and about 10% faster on 50k, `insert` about 12% faster. A full `iter` takes about 0.6 ns more per entry.
+
 ## [0.5.0](https://github.com/ursidai/mouklib/compare/v0.4.0...v0.5.0) - 2026-12-17
 
 ### Added

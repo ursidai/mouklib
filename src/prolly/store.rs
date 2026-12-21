@@ -189,9 +189,15 @@ fn put_key(out: &mut Vec<u8>, prev: &[u8], key: &[u8]) {
     put_bytes(out, &key[shared..]);
 }
 
-fn take_key(input: &mut &[u8], prev: &[u8]) -> Option<Box<[u8]>> {
-    let shared = prev.get(..usize::try_from(take_varint(input)?).ok()?)?;
-    Some([shared, take_bytes(input)?].concat().into())
+/// Read a key over `key`, which holds the one before it.
+fn take_key(input: &mut &[u8], key: &mut Vec<u8>) -> Option<()> {
+    let shared = usize::try_from(take_varint(input)?).ok()?;
+    if shared > key.len() {
+        return None;
+    }
+    key.truncate(shared);
+    key.extend(take_bytes(input)?);
+    Some(())
 }
 
 /// Append the record of a node. `child` locates the children, which are already stored.
@@ -242,19 +248,18 @@ fn decode_node<V: ProllyStored>(
     if n == 0 || n > input.len() as u64 / 2 {
         return None;
     }
-    let mut prev: Box<[u8]> = Box::default();
+    let mut key = Vec::new();
     let kind = if node.level == 0 {
         let mut entries = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let key = take_key(input, &prev)?;
-            entries.push(LeafEntry { key: key.clone(), value: V::decode(input)? });
-            prev = key;
+            take_key(input, &mut key)?;
+            entries.push(LeafEntry { key: key[..].into(), value: V::decode(input)? });
         }
         NodeKind::Leaf(entries)
     } else {
         let mut children = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let max_key = take_key(input, &prev)?;
+            take_key(input, &mut key)?;
             let hash = take(input, 32)?.try_into().ok()?;
             let offset = take_varint(input)?;
             let len = u32::try_from(take_varint(input)?).ok()?;
@@ -264,8 +269,7 @@ fn decode_node<V: ProllyStored>(
                 return None;
             }
             let p = Pointer { hash, level: node.level - 1, count, at: Extent { offset, len } };
-            children.push(InternalEntry { max_key: max_key.clone(), hash, child: p.node(file.clone()) });
-            prev = max_key;
+            children.push(InternalEntry { max_key: key[..].into(), hash, child: p.node(file.clone()) });
         }
         NodeKind::Internal(children)
     };
@@ -514,8 +518,8 @@ pub struct Commit {
 /// Named [`ProllyTree`] versions in one file, sharing every node they have in common.
 ///
 /// - **[`commit`](ProllyStore::commit)** appends only nodes that are not stored yet, durably and
-///   atomically, with one `fsync` (two for more than 1 MiB of new nodes). A process or machine crash at any point leaves the last
-///   completed commit.
+///   atomically, with one `fsync` (two for more than 1 MiB of new nodes). A process or machine
+///   crash at any point leaves the last completed commit.
 /// - **[`checkout`](ProllyStore::checkout)** is $O(\log \text{versions})$: the tree comes back
 ///   empty-handed and reads each node the first time something looks at it. Lookups, edits,
 ///   [`diff`](ProllyTree::diff), merges and proofs therefore read only the paths they need, and
@@ -526,13 +530,16 @@ pub struct Commit {
 /// name, and with whatever version the tree was checked out or branched from. Identical nodes
 /// that none of these reaches are written again, and merged by the next `compact`.
 ///
+/// The store holds on to the tree committed last, as much of it as is in memory, to compare the
+/// next one with. A commit of more than 1 MiB is not held on to.
+///
 /// # Where It Shines
 /// - **Snapshots and branches that outlive the process:** file-tree metadata, configuration
 ///   history, replicated state with cheap `diff`.
 ///
 /// # Where to Use Something Else
 /// - A single, always-current key-value map with many small writes: an embedded database such as
-///   `redb` writes less per update and reclaims space as it goes.
+///   `redb` commits and reads faster, and reclaims space as it goes.
 ///
 /// # Reading Can Fail Late
 /// Queries on a checked-out tree return plain references, so an I/O error or a damaged node met
@@ -570,6 +577,9 @@ pub struct ProllyStore<V> {
     /// data file.
     _lock: File,
     current: Superblock,
+    /// The tree committed last, unless that was a bulk load. The next commit most likely edits it
+    /// and can then compare in memory.
+    last: Option<Arc<ProllyNode<V>>>,
     rolled_back: bool,
     /// A write failed, so what the file holds past the last commit is unknown.
     broken: bool,
@@ -640,7 +650,7 @@ impl<V: ProllyStored> ProllyStore<V> {
             return Err(corrupt("the file holds values of another type"));
         }
         let _values = PhantomData;
-        Ok(Self { path, shared, _lock: lock, current, rolled_back, broken: false, _values })
+        Ok(Self { path, shared, _lock: lock, current, last: None, rolled_back, broken: false, _values })
     }
 
     /// The newest superblock that is intact and complete, and whether a newer one was rejected.
@@ -756,6 +766,7 @@ impl<V: ProllyStored> ProllyStore<V> {
         let mut catalog = self.catalog();
         let mut out = Appender::new(&shared, self.current.end);
         let mut latest = self.current.latest;
+        let mut last = None;
         // Nodes written by this commit. They count as stored once it succeeds.
         let mut fresh = Fresh { at: HashMap::new(), nodes: Vec::new() };
         for (name, tree) in versions {
@@ -764,7 +775,13 @@ impl<V: ProllyStored> ProllyStore<V> {
             let previous = self.lookup(&catalog, name)?.and_then(|v| v.1);
             let mut bases: Vec<_> = [previous, latest].into_iter().flatten().collect();
             bases.dedup();
-            let bases: Vec<_> = bases.into_iter().map(|p| self.tree(0, Some(p))).collect();
+            let bases: Vec<_> = bases
+                .into_iter()
+                .map(|p| Base {
+                    memory: self.last.clone().filter(|last| last.hash == p.hash),
+                    disk: p.node(shared.clone()),
+                })
+                .collect();
             let root = match &tree.root {
                 Some(root) => {
                     root.try_kind()?;
@@ -774,6 +791,7 @@ impl<V: ProllyStored> ProllyStore<V> {
             };
             catalog.insert(name.as_bytes(), catalog_value(tree, root));
             latest = root;
+            last = tree.root.clone();
         }
         let commit = self.publish(&catalog, latest, out)?;
         for (node, extent) in fresh.nodes {
@@ -781,6 +799,7 @@ impl<V: ProllyStored> ProllyStore<V> {
             // Fails if the node also belongs to another store, whose copy then stays the known one.
             let _ = node.source.set(Source { file, extent });
         }
+        self.last = last.filter(|_| commit.bytes <= ONE_SYNC_MAX);
         Ok(commit)
     }
 
@@ -872,6 +891,8 @@ impl<V: ProllyStored> ProllyStore<V> {
             // From here on the new file is the store, even if its name is not durable yet.
             let saved = self.current.end.saturating_sub(next.end);
             (self.shared, self.current) = (shared, next);
+            // Its nodes refer to the old file, and would keep that from being freed.
+            self.last = None;
             self.broken = true;
             sync_parent(&self.path)?;
             self.broken = false;
@@ -926,6 +947,13 @@ struct Fresh<V> {
     nodes: Vec<(Arc<ProllyNode<V>>, Extent)>,
 }
 
+/// A stored tree that may share nodes with the one being committed.
+struct Base<V> {
+    /// The same tree in memory. Not all of its nodes need to know where they are stored.
+    memory: Option<Arc<ProllyNode<V>>>,
+    disk: Arc<ProllyNode<V>>,
+}
+
 /// The node that covers `key` on `level` of the tree under `root`.
 fn find<'a, V>(
     root: &'a Arc<ProllyNode<V>>,
@@ -951,7 +979,7 @@ fn find<'a, V>(
 fn append<V: ProllyStored>(
     node: &Arc<ProllyNode<V>>,
     max_key: &[u8],
-    bases: &[ProllyTree<V>],
+    bases: &[Base<V>],
     fresh: &mut Fresh<V>,
     out: &mut Appender<'_>,
 ) -> io::Result<Pointer> {
@@ -959,12 +987,17 @@ fn append<V: ProllyStored>(
         return Ok(p);
     }
     // Chunk boundaries depend on keys alone, so an equal node can only be at the same place.
-    for root in bases.iter().filter_map(|b| b.root.as_ref()) {
-        if let Some(old) = find(root, node.level, max_key)?
-            && old.hash == node.hash
-            && let Some(p) = out.shared.stored(old)
-        {
-            return Ok(p);
+    for base in bases {
+        for root in base.memory.iter().chain([&base.disk]) {
+            match find(root, node.level, max_key)? {
+                Some(old) if old.hash == node.hash => {
+                    if let Some(p) = out.shared.stored(old) {
+                        return Ok(p);
+                    }
+                }
+                // The copy in memory and the one on disk are the same tree.
+                _ => break,
+            }
         }
     }
     let kind = node.try_kind()?;

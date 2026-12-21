@@ -166,6 +166,10 @@ fn equal_nodes_are_shared_even_between_unrelated_trees() {
     let edit = s.commit("c", &t).unwrap();
     assert!(edit.nodes <= t.height() as usize + 2, "{edit:?}");
     assert!(edit.bytes * 100 < full.bytes, "{edit:?} {full:?}");
+    // Nor does the next edit write more, although most of the tree in memory was found on disk and
+    // not written from there.
+    t.insert(&key(12_345), b"changed".to_vec());
+    assert!(s.commit("c", &t).unwrap().nodes <= t.height() as usize + 2);
     // Nor does committing the same tree again cost more than the catalog entry.
     assert!(s.commit("d", &t).unwrap().nodes <= 2);
     // With one version left, compaction brings the file back to the size of one.
@@ -179,6 +183,9 @@ fn equal_nodes_are_shared_even_between_unrelated_trees() {
     assert!(s.file_len() <= full.bytes + DATA_START + 1_000);
     same(&s.checkout("c").unwrap().unwrap(), &t);
     s.verify().unwrap();
+    // The tree in memory still belongs to the file from before, and is recognized all the same.
+    t.insert(&key(777), b"changed".to_vec());
+    assert!(s.commit("c", &t).unwrap().nodes <= t.height() as usize + 2);
     // The file on disk is as long as the store thinks.
     assert_eq!(std::fs::metadata(dir.file()).unwrap().len(), s.file_len());
 }

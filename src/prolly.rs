@@ -18,6 +18,9 @@
 //!   skipping arbitrarily large unchanged subtrees in $O(1)$.
 //! - **Minimal WAN Metadata Sync & POSIX Dentries / Extents:** Ideal for syncing file trees,
 //!   4 KiB–256 KiB extent maps, and snapshot deltas across edge/cloud replicas.
+//! - **Versions on Disk:** [`ProllyStore`] keeps named versions in one file. Each node is stored
+//!   once, under its hash, so a commit writes only the nodes that changed, and reopened versions
+//!   read only the nodes a query touches.
 //!
 //! # Example
 //! ```
@@ -481,16 +484,68 @@ fn is_chunk_boundary(key: &[u8], level: u32, fanout_mask: u64) -> bool {
 // Prolly B+ Tree Nodes (Arc CoW Structural Sharing + BLAKE3 Merkle Hashes)
 // ============================================================================
 
+/// Key bytes, stored in place up to 22 of them, so that searching a node of short keys stays
+/// within the node instead of following a pointer per comparison.
+#[derive(Clone)]
+enum Key {
+    Short(u8, [u8; Key::SHORT]),
+    Long(Box<[u8]>),
+}
+
+impl Key {
+    /// Fills the 24 bytes that `Long` needs anyway.
+    const SHORT: usize = 22;
+}
+
+const _: () = assert!(size_of::<Key>() == 24 || cfg!(not(target_pointer_width = "64")));
+
+impl From<&[u8]> for Key {
+    #[inline]
+    fn from(key: &[u8]) -> Self {
+        if key.len() > Self::SHORT {
+            return Self::Long(key.into());
+        }
+        let mut bytes = [0; Self::SHORT];
+        bytes[..key.len()].copy_from_slice(key);
+        Self::Short(key.len() as u8, bytes)
+    }
+}
+
+impl core::ops::Deref for Key {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Short(len, bytes) => &bytes[..*len as usize],
+            Self::Long(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Key {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LeafEntry<V> {
-    key: Box<[u8]>,
+    key: Key,
     value: V,
 }
 
 #[derive(Clone, Debug)]
 struct InternalEntry<V> {
     /// Maximum (inclusive) key in `child`'s subtree.
-    max_key: Box<[u8]>,
+    max_key: Key,
     /// `child.hash`, repeated here so that `diff` can skip a shared subtree without touching it.
     hash: [u8; 32],
     child: Arc<ProllyNode<V>>,
@@ -828,6 +883,15 @@ pub struct ProllyTree<V> {
     fanout_mask: u64,
 }
 
+/// Start loading all cache lines of a node at once, instead of one per step of the search.
+#[inline(always)]
+fn prefetch_node<T>(entries: &[T]) {
+    let base = entries.as_ptr().cast::<u8>();
+    for at in (0..size_of_val(entries).min(2048)).step_by(64) {
+        crate::prefetch::prefetch_read_l1(base.wrapping_add(at));
+    }
+}
+
 impl<V: ProllyValue> Default for ProllyTree<V> {
     fn default() -> Self {
         Self::new()
@@ -870,14 +934,14 @@ impl<V: ProllyValue> ProllyTree<V> {
         let tree = Self::with_fanout_bits(fanout_bits);
         let mut entries: Vec<LeafEntry<V>> = Vec::new();
         for (k, v) in iter {
-            let kb: Box<[u8]> = k.as_ref().into();
+            let k = k.as_ref();
             if let Some(last) = entries.last_mut()
-                && last.key == kb
+                && *last.key == *k
             {
                 last.value = v;
                 continue;
             }
-            entries.push(LeafEntry { key: kb, value: v });
+            entries.push(LeafEntry { key: k.into(), value: v });
         }
         Self {
             root: build_canonical_from_sorted(entries, tree.fanout_mask),
@@ -918,12 +982,14 @@ impl<V: ProllyValue> ProllyTree<V> {
         loop {
             match cur.kind() {
                 NodeKind::Leaf(entries) => {
+                    prefetch_node(entries);
                     let idx = entries
                         .binary_search_by(|e| e.key.as_ref().cmp(key))
                         .ok()?;
                     return Some(&entries[idx].value);
                 }
                 NodeKind::Internal(children) => {
+                    prefetch_node(children);
                     let idx = children.partition_point(|c| c.max_key.as_ref() < key);
                     if idx >= children.len() {
                         return None;
@@ -1539,7 +1605,7 @@ fn diff_cursors<V: ProllyValue>(
         // Both cursors are at leaf entries: compare keys directly.
         let ea = ca.current_leaf_entry().unwrap();
         let eb = cb.current_leaf_entry().unwrap();
-        match ea.key.cmp(&eb.key) {
+        match (*ea.key).cmp(&*eb.key) {
             Ordering::Less => {
                 out.push(ProllyDiff::Removed {
                     key: ea.key.to_vec(),

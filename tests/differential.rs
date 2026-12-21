@@ -2040,6 +2040,42 @@ fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
     ref_base.clear();
 }
 
+/// Keys of every length around the longest one that a node stores in place, 22 bytes.
+#[test]
+fn prolly_tree_keys_of_all_lengths() {
+    use mouklib::prolly::ProllyTree;
+    let mut rng = Rng::new(0x22);
+    let mut model = BTreeMap::new();
+    let mut tree = ProllyTree::with_fanout_bits(2);
+    for step in 0..6_000u64 {
+        // Few distinct bytes, zeros included, so that keys are often prefixes of each other.
+        let len = [rng.next_usize(48), 20 + rng.next_usize(5)][rng.next_usize(2)];
+        let fill = rng.next_usize(3) as u8;
+        let mut key = vec![fill; len];
+        if let Some(last) = key.last_mut() {
+            *last = rng.next_usize(4) as u8;
+        }
+        if rng.next_usize(4) == 0 {
+            assert_eq!(tree.remove(&key), model.remove(&key));
+        } else {
+            assert_eq!(tree.insert(&key, step), model.insert(key.clone(), step));
+        }
+        assert_eq!(tree.get(&key), model.get(&key));
+        if step % 500 == 0 {
+            assert!(tree.iter().into_iter().eq(model.iter().map(|(k, v)| (&k[..], v))));
+            let bulk = ProllyTree::from_sorted(model.iter().map(|(k, v)| (k, *v)), 2);
+            assert_eq!(tree.root_hash(), bulk.root_hash());
+            let from = &key[..key.len() / 2];
+            assert!(
+                tree.range(from..).into_iter().eq(model
+                    .range::<[u8], _>((std::ops::Bound::Included(from), std::ops::Bound::Unbounded))
+                    .map(|(k, v)| (&k[..], v)))
+            );
+        }
+    }
+    assert!(model.keys().any(|k| k.len() == 22) && model.keys().any(|k| k.len() == 23));
+}
+
 // ============================================================================
 // 21. Rateless IBLT (SIGCOMM '24 Set Reconciliation)
 // ============================================================================

@@ -41,13 +41,14 @@
 //!
 //! # Where It Shines
 //! - **Posting lists, facets, and visibility sets** that are built once and intersected often.
-//!   Never larger than Roaring at a random density, 10% to 60% smaller below one value in 16, and
-//!   faster than the `roaring` crate to intersect into a list.
+//!   At random densities below one value in 16 they are 9% to 59% smaller than Roaring, above
+//!   that never larger.
 //! - **Memory-mapped indexes:** the in-memory form *is* the file form. See [`crate::image`].
 //!
-//! Against CRoaring the picture is mixed when only the *number* of matches is wanted: CRoaring is
-//! faster around 30 to 250 values per 65,536, Strata outside that band and on clustered data. The
-//! repository README has the measurements.
+//! Speed depends on density. Sparse, dense, and clustered sets intersect faster than in Roaring,
+//! up to 6 times when counting and more when listing. The weak spot is the band from about 30 to
+//! 250 values per 65,536: there CRoaring counts up to twice as fast, and around 30 the `roaring`
+//! crate is ahead too. The repository README has the measurements.
 //!
 //! # Where to Use Something Else
 //! - Sets that change element by element: use `roaring`, or [`crate::bit_trie::BitTrie64`] for a
@@ -346,7 +347,7 @@ impl StrataBitmap {
         out
     }
 
-    /// Write this set as an [image](crate::image) and return its length in bytes.
+    /// Write this set as an [image] and return its length in bytes.
     pub fn write_image(&self, w: &mut dyn Write) -> io::Result<u64> {
         image::write_image(w, ImageKind::Strata, self.geometry(), &[bytes_of(&self.words)])
     }
