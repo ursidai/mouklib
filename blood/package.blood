@@ -1,0 +1,7 @@
+/// `mouklib`: succinct, probabilistic and dynamic data structures. No capabilities, no FFI.
+Package {
+    name: "mouklib"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Env, .Fs]
+}

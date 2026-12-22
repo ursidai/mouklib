@@ -1,0 +1,24 @@
+/// Shared by the tests: the generator and digest of `tests/blood_vectors.rs`.
+namespace mouklib
+
+pub struct TestRng { state: u64 }
+
+@overflow(wrap)
+pub fn TestRng.next(mut r: TestRng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    mix64(r.state)
+}
+
+pub fn test_digest(d: u64, x: u64) -> u64 { mix64(d.rotate_left(5) ^ x ^ 1) }
+
+/// `n` sorted values whose gaps are below `bound`.
+pub fn test_sorted(seed: u64, n: u64, bound: u64) -> Vec<u64> {
+    let rng = TestRng { state: seed }
+    let x: u64 = 0
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        x += rng.next() % bound
+        out.push(x)
+    }
+    out
+}

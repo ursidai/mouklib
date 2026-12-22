@@ -1,0 +1,15 @@
+[package]
+name = "mouklib-blood-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+mouklib = { path = "../../.." }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[workspace]

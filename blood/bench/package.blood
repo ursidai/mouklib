@@ -1,0 +1,6 @@
+/// Benchmarks of `mouklib` against its Rust original and Blood's own structures. See `run.sh`.
+Package {
+    name: "mouklib-bench"
+    entry: "mouklib_bench.main"
+    deps: [Dep { name: "mouklib", source: .Path { path: ".." } }]
+}

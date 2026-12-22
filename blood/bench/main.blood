@@ -1,0 +1,91 @@
+/// Prints `name <tab> nanoseconds per operation`, the best of several rounds. The Rust program in
+/// `rust/` prints the same names for the same work.
+namespace mouklib_bench
+
+priv const N: u64 = 1_000_000
+priv const QUERIES: u64 = 100_000
+priv const ROUNDS: u64 = 15
+
+priv struct Rng { state: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    mouklib.mix64(r.state)
+}
+
+@inline
+priv fn time(name: str, ops: u64, f: () -> u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let best = std.u64.MAX
+    for _ in 0..ROUNDS {
+        let start = std.perf.now_ns()
+        let _ = f().black_box()
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    let ns = (best * 100 + ops / 2) / ops
+    let frac = ns % 100
+    std.sys.Stdio.write_out("$name\t${ns / 100}.${frac / 10}${frac % 10}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, mouklib.NotSorted, mouklib.ImageError } {
+    let rng = Rng { state: 42 }
+    let xs: Vec<u64> = Vec.with_capacity(N)
+    let x: u64 = 0
+    for _ in 0..N {
+        x += rng.next() % 64
+        xs.push(x)
+    }
+    let at = [rng.next() % N for _ in 0..QUERIES]
+    let qs = [rng.next() % x for _ in 0..QUERIES]
+    let e = mouklib.EliasFano.from_sorted(xs)?
+    let v = mouklib.EliasFano.View.open(e.image())?
+
+    time("elias_fano/build", N) { if (try mouklib.EliasFano.from_sorted(xs)).ok() is .Some(b) { b.len() } else { 0 } }?
+    time("elias_fano/get", QUERIES) {
+        let sum: u64 = 0
+        for i in at { sum = sum.wrapping_add(v.get(i) ?? 0) }
+        sum
+    }?
+    time("elias_fano/next_geq", QUERIES) {
+        let sum: u64 = 0
+        for q in qs { if v.next_geq(q) is .Some(f) { sum = sum.wrapping_add(f.index) } }
+        sum
+    }?
+    time("elias_fano/iterate", N) {
+        let sum: u64 = 0
+        v.for_each { x => sum = sum.wrapping_add(x) }
+        sum
+    }?
+    time("list/partition_point", QUERIES) {
+        let sum: u64 = 0
+        for q in qs { sum = sum.wrapping_add(xs.view_of().partition_point({ x => x < q })) }
+        sum
+    }?
+
+    let data: Vec<u8> = []
+    for _ in 0..65_536 { data.push(rng.next().to_u8()) }
+    time("hash/u64", N) {
+        let h: u64 = 0
+        for i in 0..N { h ^= mouklib.hash_u64_seeded(i, 7) }
+        h
+    }?
+    for size in [8u64, 32, 64, 256, 4096] {
+        let last = data.len() - size
+        time("hash/$size", QUERIES) {
+            let h: u64 = 0
+            for i in 0..QUERIES {
+                let from = (i * 64) % last
+                h ^= mouklib.hash_bytes_seeded(data.view_of()[from..from + size], i)
+            }
+            h
+        }?
+        time("std.wyhash/$size", QUERIES) {
+            let h: u64 = 0
+            for i in 0..QUERIES {
+                let from = (i * 64) % last
+                h ^= std.hash.wyhash(data.view_of()[from..from + size], i)
+            }
+            h
+        }?
+    }
+}

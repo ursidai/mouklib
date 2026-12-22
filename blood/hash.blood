@@ -1,0 +1,87 @@
+/// Deterministic, seeded, non-cryptographic hashes. The results equal those of the Rust crate's
+/// `mouklib::hash` on every machine, so hashes may be stored and exchanged.
+///
+/// The constants are public, so whoever chooses the keys can also choose collisions.
+namespace mouklib
+
+priv const SECRET0: u64 = 0x2d35_8dcc_aa6c_78a5
+priv const SECRET1: u64 = 0x8bb8_4b93_962e_acc9
+priv const SECRET2: u64 = 0x4b33_a62e_d433_d4a3
+priv const SECRET3: u64 = 0xa076_1d64_78bd_642f
+priv const SECRET4: u64 = 0xe703_7ed1_a0b4_28db
+priv const SECRET5: u64 = 0x8ebc_6af0_9c88_c6e3
+priv const SECRET6: u64 = 0x5899_65cc_7537_4cc3
+priv const SECRET7: u64 = 0x1d8e_4e27_c47d_124f
+
+/// The two halves of the 128-bit product, folded together with xor.
+@inline(always)
+pub fn mum(a: u64, b: u64) -> u64 {
+    let p = std.u64.mul_wide(a, b)
+    p.lo ^ p.hi
+}
+
+/// SplitMix64's finalizer, a bijection over `u64`.
+@inline(always) @overflow(wrap)
+pub fn mix64(x: u64) -> u64 {
+    let a: u64 = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b: u64 = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+@inline(always)
+pub fn hash_u64_seeded(x: u64, seed: u64) -> u64 { mum(x ^ SECRET0, seed ^ SECRET1) }
+
+/// Mixes the 16 bytes at `at` into a lane.
+@inline(always)
+priv fn hash_pair(d: [u8], at: u64, secret: u64, lane: u64) -> u64 {
+    mum(std.bytes.load_u64_le(d, at) ^ secret, std.bytes.load_u64_le(d, at + 8) ^ lane)
+}
+
+pub fn hash_bytes_seeded(d: [u8], seed: u64) -> u64 {
+    let n = d.len()
+    let s = seed ^ SECRET0
+    if n > 64 { return hash_long(d, seed) }
+    if n > 16 {
+        let s0 = hash_pair(d, 0, SECRET1, s)
+        let s1 = if n > 32 { hash_pair(d, 16, SECRET2, s) } else { SECRET3 ^ s }
+        let s2: u64 = if n > 48 { hash_pair(d, 32, SECRET3, s) } else { 0 }
+        return mum(std.bytes.load_u64_le(d, n - 16) ^ s0 ^ s2 ^ n, std.bytes.load_u64_le(d, n - 8) ^ s1)
+    }
+    if n >= 8 {
+        return mum(std.bytes.load_u64_le(d, 0) ^ SECRET1 ^ n, std.bytes.load_u64_le(d, n - 8) ^ s)
+    }
+    if n == 0 { return mum(SECRET1, s) }
+    let a: u64 = if n >= 4 {
+        (std.bytes.load_u32_le(d, 0).to_u64() << 32) | std.bytes.load_u32_le(d, n - 4).to_u64()
+    } else {
+        (d[0].to_u64() << 56) | (d[n >> 1].to_u64() << 32) | d[n - 1].to_u64()
+    }
+    mum(a ^ SECRET1, s ^ n)
+}
+
+/// Four independent lanes over blocks of 64 bytes, for inputs longer than that.
+priv fn hash_long(d: [u8], seed: u64) -> u64 requires d.len() > 64 {
+    let n = d.len()
+    let s0 = seed ^ SECRET0
+    let s1 = seed ^ SECRET1
+    let s2 = seed ^ SECRET2
+    let s3 = seed ^ SECRET3
+    let at: u64 = 0
+    while n - at > 64 {
+        // One bounds check for the block.
+        let b = d[at..at + 64]
+        s0 = hash_pair(b, 0, SECRET0, s0)
+        s1 = hash_pair(b, 16, SECRET1, s1)
+        s2 = hash_pair(b, 32, SECRET2, s2)
+        s3 = hash_pair(b, 48, SECRET3, s3)
+        at += 64
+    }
+    if n - at > 32 {
+        s0 = hash_pair(d, at, SECRET4, s0)
+        s1 = hash_pair(d, at + 16, SECRET5, s1)
+        at += 32
+    }
+    if n - at > 16 { s2 = hash_pair(d, at, SECRET6, s2) }
+    let p = std.u64.mul_wide(std.bytes.load_u64_le(d, n - 16) ^ s0 ^ s2, std.bytes.load_u64_le(d, n - 8) ^ s1 ^ s3)
+    mum(p.lo ^ SECRET7 ^ n, p.hi ^ SECRET0)
+}

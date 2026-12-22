@@ -1,0 +1,266 @@
+/// Elias-Fano coding: a sorted list of `u64` in about `2 + log2(max / len)` bits per value, with
+/// constant-time access and fast successor search on the compressed form.
+///
+/// An [[EliasFano]] keeps its data as the image that a file would hold. Writing it to disk is
+/// writing [[EliasFano.image]], and [[EliasFano.View.open]] queries a mapped file in place. Files
+/// are interchangeable with the Rust crate's.
+namespace mouklib
+
+/// `ELFA`
+priv const EF_KIND: u32 = 0x4146_4c45
+/// Every 256th one and zero of the upper bits has its position stored.
+priv const EF_SAMPLE_SHIFT: u64 = 8
+priv const EF_SAMPLE_MASK: u64 = 255
+priv const EACH_BYTE: u64 = 0x0101_0101_0101_0101
+priv const HIGH_BITS: u64 = 0x8080_8080_8080_8080
+
+/// The input of [[EliasFano.from_sorted]] decreases at index `at`.
+@derive(Copy)
+pub struct NotSorted { pub at: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Found { pub index: u64, pub value: u64 }
+
+pub struct EliasFano { priv bytes: Vec<u8>, priv shape: EfShape }
+
+/// Queries over an image that lives elsewhere, such as in a `std.ReadMap`.
+@derive(Copy)
+pub struct EliasFano.View { priv d: [u8], priv shape: EfShape }
+
+/// Byte offsets are into the image.
+@derive(Copy)
+priv struct EfShape {
+    len: u64
+    low_bits: u64
+    low_mask: u64
+    min: u64
+    max: u64
+    upper: u64
+    ones: u64
+    zeros: u64
+    end: u64
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { a / b + (if a % b != 0 { 1 } else { 0 }) }
+
+priv fn EfShape.new(len: u64, low_bits: u64, min: u64, max: u64) -> EfShape {
+    if len == 0 {
+        return EfShape { len, low_bits: 0, low_mask: 0, min: 0, max: 0, upper: 64, ones: 64, zeros: 64, end: 64 }
+    }
+    let gaps = (max >> low_bits) + 1
+    let upper = 64 + image_pad(8 * (div_up(len * low_bits, 64) + 1))
+    let ones = upper + image_pad(8 * (div_up(len + gaps, 64) + 1))
+    let zeros = ones + image_pad(8 * div_up(len, 256))
+    let end = zeros + image_pad(8 * div_up(gaps, 256))
+    EfShape { len, low_bits, low_mask: (1 << low_bits) - 1, min, max, upper, ones, zeros, end }
+}
+
+/// Compresses non-decreasing values.
+pub fn EliasFano.from_sorted(xs: [u64]) -> EliasFano fails { NotSorted } {
+    let n = xs.len()
+    for i in 1..n {
+        if xs[i] < xs[i - 1] { fail NotSorted { at: i } }
+    }
+    let shape = if n == 0 { EfShape.new(0, 0, 0, 0) } else {
+        let ratio = xs[n - 1] / n
+        let low_bits: u64 = if ratio == 0 { 0 } else { 63 - ratio.leading_zeros() }
+        EfShape.new(n, low_bits, xs[0], xs[n - 1])
+    }
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(shape.end)
+    if n > 0 {
+        ef_write_low(mut bytes, shape, xs)
+        ef_write_high(mut bytes, shape, xs)
+        ef_sample_zeros(mut bytes, shape)
+    }
+    image_seal(mut bytes, EF_KIND, [shape.len, shape.low_bits, shape.min, shape.max])
+    EliasFano { bytes: move bytes, shape }
+}
+
+/// Packs the low bits of all values, a whole word at a time.
+priv fn ef_write_low(mut bytes: Vec<u8>, shape: EfShape, xs: [u64]) {
+    let width = shape.low_bits
+    if width == 0 { return }
+    let at: u64 = 64
+    let word: u64 = 0
+    let used: u64 = 0
+    for x in xs {
+        let low = x & shape.low_mask
+        word |= low << used
+        used += width
+        if used >= 64 {
+            bytes.put_u64_le(at, word)
+            at += 8
+            used -= 64
+            // What did not fit: `width - used` bits are written, at least one and at most 63.
+            word = low >> (width - used)
+        }
+    }
+    bytes.put_u64_le(at, word)
+}
+
+/// Sets bit `(x >> low_bits) + i` for every value, and samples every 256th position.
+priv fn ef_write_high(mut bytes: Vec<u8>, shape: EfShape, xs: [u64]) {
+    let word: u64 = 0
+    let w: u64 = 0
+    for i in 0..xs.len() {
+        let pos = (xs[i] >> shape.low_bits) + i
+        if (pos >> 6) != w {
+            bytes.put_u64_le(shape.upper + 8 * w, word)
+            word = 0
+            w = pos >> 6
+        }
+        word |= 1 << (pos & 63)
+        if (i & EF_SAMPLE_MASK) == 0 { bytes.put_u64_le(shape.ones + 8 * (i >> EF_SAMPLE_SHIFT), pos) }
+    }
+    bytes.put_u64_le(shape.upper + 8 * w, word)
+}
+
+priv fn ef_sample_zeros(mut bytes: Vec<u8>, shape: EfShape) {
+    let gaps = (shape.max >> shape.low_bits) + 1
+    let seen: u64 = 0
+    let next: u64 = 0
+    let w: u64 = 0
+    while next < gaps {
+        let inv = ~std.bytes.load_u64_le(bytes, shape.upper + 8 * w)
+        let count = inv.popcount()
+        if next < seen + count {
+            bytes.put_u64_le(shape.zeros + 8 * (next >> EF_SAMPLE_SHIFT), 64 * w + select_in_word(inv, next - seen))
+            next += 256
+        }
+        seen += count
+        w += 1
+    }
+}
+
+/// The index of the one with `rank` ones below it. `x` must have more than `rank` ones.
+@inline(always) @overflow(wrap)
+pub fn select_in_word(x: u64, rank: u64) -> u64 {
+    // Byte j of `sums` counts the ones in bytes 0..=j.
+    let a = x - ((x >> 1) & 0x5555_5555_5555_5555)
+    let b = (a & 0x3333_3333_3333_3333) + ((a >> 2) & 0x3333_3333_3333_3333)
+    let sums = ((b + (b >> 4)) & 0x0f0f_0f0f_0f0f_0f0f) * EACH_BYTE
+    let below = ((rank * EACH_BYTE | HIGH_BITS) - sums) & HIGH_BITS
+    let at = below.popcount() * 8
+    let left = rank - (((sums << 8) >> at) & 255)
+    let byte = (x >> at) & 255
+    while left > 0 {
+        byte &= byte - 1
+        left -= 1
+    }
+    at + byte.trailing_zeros()
+}
+
+/// The image, ready to be written to a file.
+pub fn EliasFano.image(e: EliasFano) -> [u8] { e.bytes }
+
+@inline(always)
+pub fn EliasFano.view_of(e: EliasFano) -> EliasFano.View { EliasFano.View { d: e.bytes, shape: e.shape } }
+
+pub fn EliasFano.len(e: EliasFano) -> u64 { e.shape.len }
+pub fn EliasFano.is_empty(e: EliasFano) -> bool { e.shape.len == 0 }
+@inline
+pub fn EliasFano.get(e: EliasFano, i: u64) -> Option<u64> { e.view_of().get(i) }
+@inline
+pub fn EliasFano.next_geq(e: EliasFano, target: u64) -> Option<Found> { e.view_of().next_geq(target) }
+
+/// Opens the image at the start of `image` without copying it.
+pub fn EliasFano.View.open(image: [u8]) -> EliasFano.View fails { ImageError } {
+    let h = image_open(image, EF_KIND)?
+    let len = h.words[0]
+    let low_bits = h.words[1]
+    let min = h.words[2]
+    let max = h.words[3]
+    if low_bits > 63 || min > max || (len == 0 && (low_bits != 0 || max != 0)) { fail .BadHeader }
+    // Each value and each gap takes a bit, so larger numbers can't be true, and would overflow.
+    if len > 8 * h.total || (max >> low_bits) >= 8 * h.total { fail .Truncated }
+    let shape = EfShape.new(len, low_bits, min, max)
+    if shape.end > h.total { fail .Truncated }
+    if shape.end != h.total { fail .BadHeader }
+    EliasFano.View { d: image[..h.total], shape }
+}
+
+pub fn EliasFano.View.len(v: EliasFano.View) -> u64 { v.shape.len }
+pub fn EliasFano.View.is_empty(v: EliasFano.View) -> bool { v.shape.len == 0 }
+
+/// The value at index `i`.
+@inline
+pub fn EliasFano.View.get(v: EliasFano.View, i: u64) -> Option<u64> {
+    if i >= v.shape.len { return .None }
+    let pos = ef_select(v, v.shape.ones, i, 0)
+    .Some((pos.wrapping_sub(i) << v.shape.low_bits) | ef_low(v, i))
+}
+
+/// The first value that is at least `target`, with its index.
+@inline
+pub fn EliasFano.View.next_geq(v: EliasFano.View, target: u64) -> Option<Found> {
+    if v.shape.len == 0 || target > v.shape.max { return .None }
+    if target <= v.shape.min { return .Some(Found { index: 0, value: v.shape.min }) }
+    let high = target >> v.shape.low_bits
+    let low = target & v.shape.low_mask
+    let pos: u64 = if high == 0 { 0 } else { ef_select(v, v.shape.zeros, high - 1, ~0).wrapping_add(1) }
+    let i = pos.wrapping_sub(high)
+    // An element qualifies because of the check against `max`, unless the image is damaged.
+    while i < v.shape.len {
+        pos = ef_next_one(v, pos)
+        let h = pos.wrapping_sub(i)
+        let l = ef_low(v, i)
+        if h > high || l >= low { return .Some(Found { index: i, value: (h << v.shape.low_bits) | l }) }
+        i += 1
+        pos += 1
+    }
+    .None
+}
+
+/// Calls `f` with every value in order.
+@inline
+pub fn EliasFano.View.for_each(v: EliasFano.View, f: u64 -> () fails E) fails E {
+    let pos: u64 = 0
+    for i in 0..v.shape.len {
+        pos = ef_next_one(v, pos)
+        f((pos.wrapping_sub(i) << v.shape.low_bits) | ef_low(v, i))?
+        pos += 1
+    }
+}
+
+/// The low bits of value `i`, which must be below `len`.
+@inline(always) @overflow(wrap)
+priv fn ef_low(v: EliasFano.View, i: u64) -> u64 {
+    let bit = i * v.shape.low_bits
+    // One load from the byte where the value starts covers 57 bits.
+    let at = 64 + (bit >> 3)
+    let shift = bit & 7
+    let x = std.bytes.load_u64_le(v.d, at) >> shift
+    if v.shape.low_bits <= 57 { return x & v.shape.low_mask }
+    (x | ((v.d[at + 8].to_u64() << 1) << (63 - shift))) & v.shape.low_mask
+}
+
+@inline(always)
+priv fn ef_word(v: EliasFano.View, w: u64) -> u64 { std.bytes.load_u64_le(v.d, v.shape.upper + 8 * w) }
+
+/// The position of the one with rank `rank`, or of the zero if `flip` is all ones.
+@inline(always)
+priv fn ef_select(v: EliasFano.View, samples: u64, rank: u64, flip: u64) -> u64 {
+    let start = std.bytes.load_u64_le(v.d, samples + 8 * (rank >> EF_SAMPLE_SHIFT))
+    let left = rank & EF_SAMPLE_MASK
+    if left == 0 { return start }
+    let w = start >> 6
+    let word = (ef_word(v, w) ^ flip) & (~0 << (start & 63))
+    loop {
+        let count = word.popcount()
+        if left < count { return 64 * w + select_in_word(word, left) }
+        left -= count
+        w += 1
+        word = ef_word(v, w) ^ flip
+    }
+}
+
+@inline(always)
+priv fn ef_next_one(v: EliasFano.View, pos: u64) -> u64 {
+    let w = pos >> 6
+    let word = ef_word(v, w) & (~0 << (pos & 63))
+    while word == 0 {
+        w += 1
+        word = ef_word(v, w)
+    }
+    64 * w + word.trailing_zeros()
+}

@@ -1,0 +1,94 @@
+/// The file format that this package shares with the Rust crate's `mouklib::image`. An image is a
+/// 64-byte header followed by arrays, each padded with zeros to 64 bytes, all little-endian.
+///
+/// Opening an image checks the header only, so it takes the same time at any size. A damaged
+/// payload can give wrong answers or trap. [[image_verify]] reads everything to rule that out. The
+/// checksums detect accidents, not attackers.
+namespace mouklib
+
+@derive(Copy, Eq, Show)
+pub enum ImageError {
+    /// Shorter than a header, or than the header says.
+    Truncated
+    /// Not an image, or its header is damaged.
+    BadHeader
+    /// An image of another structure.
+    WrongKind
+    UnsupportedVersion
+    ChecksumMismatch
+}
+
+priv const IMAGE_ALIGN: u64 = 64
+/// `MK`, then format version 1.
+priv const IMAGE_MAGIC: u64 = 0x4b4d
+priv const IMAGE_VERSION: u64 = 1
+priv const IMAGE_SEED: u64 = 0x6d6f_756b_6c69_6221
+priv const LANE0: u64 = 0x9e37_79b9_7f4a_7c15
+priv const LANE1: u64 = 0xd1b5_4a32_d192_ed03
+priv const LANE2: u64 = 0xabc9_8388_fb8f_ac03
+priv const LANE3: u64 = 0x8cb9_2ba7_2f3d_8dd7
+
+/// What a header says about the structure behind it.
+@derive(Copy)
+pub struct ImageHeader { pub total: u64, pub words: [u64; 4] }
+
+/// `bytes` rounded up to whole 64-byte lines.
+@inline(always)
+pub fn image_pad(bytes: u64) -> u64 { (bytes + IMAGE_ALIGN - 1) & ~(IMAGE_ALIGN - 1) }
+
+priv fn image_checksum(d: [u8]) -> u64 {
+    let s0 = LANE0
+    let s1 = LANE1
+    let s2 = LANE2
+    let s3 = LANE3
+    let at: u64 = 0
+    while d.len() - at >= IMAGE_ALIGN {
+        let b = d[at..at + IMAGE_ALIGN]
+        s0 = hash_pair(b, 0, LANE0, s0)
+        s1 = hash_pair(b, 16, LANE1, s1)
+        s2 = hash_pair(b, 32, LANE2, s2)
+        s3 = hash_pair(b, 48, LANE3, s3)
+        at += IMAGE_ALIGN
+    }
+    mum(mum(mum(mum(IMAGE_SEED ^ s0, LANE1) ^ s1, LANE1) ^ s2, LANE1) ^ s3, LANE1)
+}
+
+/// Fills in the header of an image whose payload is complete. `kind` holds four ASCII bytes.
+pub fn image_seal(mut image: Vec<u8>, kind: u32, words: [u64; 4])
+    requires image.len() >= 64 && image.len() % 64 == 0
+{
+    let total = image.len()
+    let sum = image_checksum(image.view_of()[64..])
+    image.put_u64_le(0, IMAGE_MAGIC | (IMAGE_VERSION << 16) | (kind.to_u64() << 32))
+    image.put_u64_le(8, total)
+    image.put_u64_le(16, sum)
+    for i in 0..4 { image.put_u64_le(24 + 8 * i, words[i]) }
+    let check = hash_bytes_seeded(image.view_of()[..56], IMAGE_SEED)
+    image.put_u64_le(56, check)
+}
+
+/// Reads and checks the header. `image` may go on behind the structure.
+pub fn image_open(image: [u8], kind: u32) -> ImageHeader fails { ImageError } {
+    if image.len() < IMAGE_ALIGN { fail .Truncated }
+    let first = std.bytes.load_u64_le(image, 0)
+    let check = hash_bytes_seeded(image[..56], IMAGE_SEED)
+    if (first & 0xffff) != IMAGE_MAGIC || std.bytes.load_u64_le(image, 56) != check { fail .BadHeader }
+    if ((first >> 16) & 0xffff) != IMAGE_VERSION { fail .UnsupportedVersion }
+    let total = std.bytes.load_u64_le(image, 8)
+    if total > image.len() { fail .Truncated }
+    if total < IMAGE_ALIGN || total % IMAGE_ALIGN != 0 { fail .BadHeader }
+    if (first >> 32) != kind.to_u64() { fail .WrongKind }
+    let words: [u64; 4] = [
+        std.bytes.load_u64_le(image, 24), std.bytes.load_u64_le(image, 32),
+        std.bytes.load_u64_le(image, 40), std.bytes.load_u64_le(image, 48),
+    ]
+    ImageHeader { total, words }
+}
+
+/// Compares the payload of the structure at the start of `image` with its checksum.
+pub fn image_verify(image: [u8]) fails { ImageError } {
+    if image.len() < IMAGE_ALIGN { fail .Truncated }
+    let kind = (std.bytes.load_u64_le(image, 0) >> 32).to_u32()
+    let h = image_open(image, kind)?
+    if image_checksum(image[64..h.total]) != std.bytes.load_u64_le(image, 16) { fail .ChecksumMismatch }
+}

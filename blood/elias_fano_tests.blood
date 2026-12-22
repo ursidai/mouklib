@@ -1,0 +1,166 @@
+namespace mouklib
+
+priv fn ef_look(v: EliasFano.View, d: u64, q: u64) -> u64 {
+    let f = v.next_geq(q) ?? Found { index: std.u64.MAX, value: std.u64.MAX }
+    test_digest(test_digest(d, f.index), f.value)
+}
+
+test "images and answers equal those of Rust" {
+    for c in VEC_ELIAS_FANO {
+        let xs = test_sorted(c[0], c[1], c[2])
+        let e = EliasFano.from_sorted(xs)?
+        assert e.image().len() == c[3]
+        assert hash_bytes_seeded(e.image(), 0) == c[4]
+        image_verify(e.image())?
+
+        let v = EliasFano.View.open(e.image())?
+        let gets: u64 = 0
+        for i in 0..v.len() { gets = test_digest(gets, v.get(i) ?? 0) }
+        assert gets == c[5]
+
+        let found: u64 = 0
+        for x in xs {
+            found = ef_look(v, found, x.wrapping_sub(1))
+            found = ef_look(v, found, x)
+            found = ef_look(v, found, x.wrapping_add(1))
+        }
+        let rng = TestRng { state: 9 }
+        let max: u64 = if xs.len() == 0 { 1 } else { std.num.max(xs[xs.len() - 1], 1) }
+        for _ in 0..500 { found = ef_look(v, found, rng.next() % max) }
+        assert found == c[6]
+    }
+    let e = EliasFano.from_sorted([5, 10, 42, 100, 1_000])?
+    assert e.image().eq(VEC_ELIAS_FANO_IMAGE)
+}
+
+/// Compares every operation with a search in the plain list.
+priv fn ef_agrees(xs: [u64], queries: [u64]) -> bool fails { NotSorted } {
+    let e = EliasFano.from_sorted(xs)?
+    let ok = e.len() == xs.len() && e.is_empty() == (xs.len() == 0) && e.get(xs.len()) is .None
+    for i in 0..xs.len() { ok = ok && e.get(i) == Option<u64>.Some(xs[i]) }
+    let at: u64 = 0
+    e.view_of().for_each { x =>
+        ok = ok && x == xs[at]
+        at += 1
+    }
+    ok = ok && at == xs.len()
+    for q in queries {
+        let i: u64 = 0
+        while i < xs.len() && xs[i] < q { i += 1 }
+        ok = ok && match e.next_geq(q) {
+            .Some(f) => i < xs.len() && f.index == i && f.value == xs[i]
+            .None => i == xs.len()
+        }
+    }
+    ok
+}
+
+test "edge cases agree with a plain list" {
+    let max = std.u64.MAX
+    let queries: [u64; 9] = [0, 1, 5, 6, 7, 1 << 63, (1 << 63) + 8, max - 1, max]
+    assert ef_agrees([], queries)?
+    assert ef_agrees([0], queries)?
+    assert ef_agrees([0, 0, 0, 0], queries)?
+    assert ef_agrees([max], queries)?
+    assert ef_agrees([0, max], queries)?
+    assert ef_agrees([max, max, max], queries)?
+    assert ef_agrees([5, 6, 6, (1 << 63) + 7, max - 1, max], queries)?
+}
+
+test "random lists agree with a plain list" (seed: u64) {
+    let rng = TestRng { state: seed.wrapping_mul(77) }
+    for _ in 0..20 {
+        let bound: u64 = 1 << (rng.next() % 55)
+        let xs = test_sorted(rng.next(), rng.next() % 400, bound)
+        let max: u64 = if xs.len() == 0 { 9 } else { xs[xs.len() - 1] }
+        let queries: Vec<u64> = []
+        for _ in 0..60 { queries.push(rng.next() % (max + 3)) }
+        assert ef_agrees(xs, queries)?
+    }
+}
+
+test "select_in_word finds every one" (seed: u64) {
+    let rng = TestRng { state: seed }
+    let words: Vec<u64> = [std.u64.MAX, 1, 1 << 63]
+    for i in 0..200 { words.push(if i % 2 == 0 { rng.next() } else { rng.next() & rng.next() & rng.next() }) }
+    let wrong: u64 = 0
+    for w in words {
+        let rank: u64 = 0
+        for bit in 0..64 {
+            if ((w >> bit) & 1) == 1 {
+                if select_in_word(w, rank) != bit { wrong += 1 }
+                rank += 1
+            }
+        }
+    }
+    assert wrong == 0
+}
+
+test "unsorted input is refused where it decreases" {
+    let at = try { EliasFano.from_sorted([1, 2, 2, 1, 5])?.len() } catch { NotSorted { at } => at }
+    assert at == 3
+}
+
+priv fn ef_refusal(image: [u8]) -> Option<ImageError> {
+    try {
+        let _ = EliasFano.View.open(image)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "damaged images are refused" {
+    let e = EliasFano.from_sorted(test_sorted(3, 1000, 500))?
+    let good = e.image().to_vec()
+    assert ef_refusal(good) is .None
+    assert ef_refusal(good.view_of()[..63]) is .Some(.Truncated)
+    assert ef_refusal(good.view_of()[..good.len() - 1]) is .Some(.Truncated)
+    for i in 0..64 {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 4
+        assert ef_refusal(bad) is .Some(_)
+    }
+    let long = good.clone()
+    long.push(7)
+    assert EliasFano.View.open(long)?.len() == 1000
+
+    let bad = good.clone()
+    bad[200] = bad[200] ^ 1
+    assert (try image_verify(bad)) is .Err(.ChecksumMismatch)
+
+    // A sealed header can still lie about what follows it.
+    let lies: [[u64; 4]; 5] = [
+        [std.u64.MAX, 8, 0, 100], [1000, 64, 0, 100], [1000, 0, 0, std.u64.MAX], [0, 1, 0, 0], [1000, 3, 9, 8],
+    ]
+    for words in lies {
+        let bad = good.clone()
+        image_seal(mut bad, 0x4146_4c45, words)
+        assert ef_refusal(bad) is .Some(_)
+    }
+}
+
+priv fn close_map(move map: std.ReadMap) {
+    let _ = (try std.ReadMap.close(move map)).ok()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ef_queries_only(v: EliasFano.View) -> u64 {
+    let sum: u64 = 0
+    for i in 0..v.len() { sum = sum.wrapping_add(v.get(i) ?? 0) ^ (v.next_geq(i * 7) ?? Found { index: 0, value: 0 }).value }
+    sum
+}
+
+test "a file written here is queried in place, without allocating" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let xs = test_sorted(5, 10_000, 90)
+        let e = EliasFano.from_sorted(xs)?
+        let dir = std.r#test.TempDir.with_prefix("mouklib")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("list.ef")?
+        std.sys.Fs.write(path, e.image().to_vec())?
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer close_map(move map)
+        let v = EliasFano.View.open(map.view_of())?
+        assert v.next_geq(xs[1234]) is .Some(_)
+        assert ef_queries_only(v) == ef_queries_only(e.view_of())
+    }
+}

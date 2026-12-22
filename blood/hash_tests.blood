@@ -1,0 +1,20 @@
+namespace mouklib
+
+test "hash_bytes_seeded agrees with Rust at every length up to 299" {
+    let rng = TestRng { state: 1 }
+    let data: Vec<u8> = []
+    for _ in 0..300 { data.push(rng.next().to_u8()) }
+    let wrong: u64 = 0
+    for i in 0..300 {
+        if hash_bytes_seeded(data.view_of()[..i], i * i) != VEC_HASH_BYTES[i] { wrong += 1 }
+    }
+    assert wrong == 0
+
+    let d: u64 = 0
+    for _ in 0..1000 {
+        let x = rng.next()
+        let seed = rng.next()
+        d = test_digest(d, hash_u64_seeded(x, seed))
+    }
+    assert d == VEC_HASH_U64
+}

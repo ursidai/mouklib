@@ -1,8 +1,9 @@
 # Porting `mouklib` to Blood
 
 Plan for a port of this crate to the [Blood](https://github.com/anomalyco/blood) language, written
-from the documentation, the Blood sources and the Rust sources. **Nothing here has been compiled
-yet.** Points that only the compiler can settle are listed under [Probes](#probes).
+from the documentation, the Blood sources and the Rust sources. The pilot (`hash`, `elias_fano`)
+has since confirmed the approach. Points that only the compiler can settle are listed under
+[Probes](#probes).
 
 - **Compiler:** pinned to `v0.0.19` (commit `2d107f1`), a pre-alpha with no compatibility promise.
   Paths below such as `std/simd.blood` refer to that tag.
@@ -33,15 +34,18 @@ It is out of scope until measurements show a loss that matters.
 ## Design rules
 
 1. **One package**, in `blood/`, with `caps: []`, no FFI and no dependencies. Others add it with
-   `blood pkg add <repository> --path blood`. Tests, vectors and benchmarks that need opponents
-   live in a second package, so that users never fetch them.
+   `blood pkg add <repository> --path blood`. Benchmarks live in a second package,
+   `bench/`.
 2. **Same algorithms, same stored bytes.** Where Rust has a stable format (images, Merkle roots,
    coded symbols), the port produces identical bytes. In-memory layouts may differ.
 3. **Blood's surface, not Rust's.** Names and signatures follow `docs/guide/naming.md` and
    `docs/blood-style.md`: `fails` instead of panics on bad input, `view` for borrowed results.
 4. **Scalar first, SIMD second.** Each SIMD kernel keeps its scalar version as a tested reference.
-5. **No copied code** from Blood's own packages, which serve as opponents only.
-6. **Known compiler bug to avoid:** in `f(p, g(mut p))`, `f` can see `p` after `g` changed it (release
+5. **A static structure is its own image.** Building one produces the bytes of the file, and all
+   queries run on a view over `[u8]`, so owned and mapped data share one kernel. In the pilot this
+   costs nothing measurable.
+6. **No copied code** from Blood's own packages, which serve as opponents only.
+7. **Known compiler bug to avoid:** in `f(p, g(mut p))`, `f` can see `p` after `g` changed it (release
    notes of 0.0.19). Bind arguments with `let` first.
 
 ## Modules
@@ -182,15 +186,15 @@ To answer with the compiler before the design of the modules that depend on them
 |---|---|
 | Can application structs use `@align(64)`, and does a `Vec` of them stay aligned? | `stree`, `f14`, `filter`, `spatial` |
 | Are there const parameters (`struct Box<const D>`)? I found none in `std` | `rtree` |
-| Does the prover remove bounds checks behind a mask or a `requires`? | all kernels |
+| Does the prover remove bounds checks behind a mask or a `requires`? **Partly answered:** slicing a block first and loading at constant offsets leaves one check per block, which made hashing 4 KiB 1.9 times faster | all kernels |
 | Does LLVM vectorize a `u64` count loop with checks on? | `stree`, `pgm` |
-| Does an `if` expression become `cmov` in a tournament loop? | `merge` |
+| Does an `if` expression become `cmov` in a tournament loop? **A warning:** `std`'s binary search is 3 to 5 times slower than Rust's | `merge`, `pgm` |
 | Do arrays of `Vec` (64 slots) work in a struct, with `std.mem.take` on one slot? | `timing_wheel`, `graph` |
 | What does `Option<(K, V)>` cost as a slot, compared with dense entries? | `f14`, `elastic` |
-| Is a kernel over `[u8]` as fast as one over `[u64]`? | `image`, `elias_fano` |
 | Does touching memory ahead with plain loads recover part of the batching gain? | `amac` and all batch lookups |
 
 ## Open point outside this directory
 
 `Cargo.toml` excludes only `.github/`, so a published crate would contain `blood/`. Adding `"blood/"`
-to `exclude` fixes that. It is left alone here because the port is not supposed to touch the crate.
+and `"tests/blood_vectors.rs"` to `exclude` fixes that. It is left alone here because the port is not
+supposed to touch the crate.
