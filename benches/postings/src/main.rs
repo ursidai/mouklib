@@ -11,7 +11,7 @@ use std::{env, ffi::c_void, fs};
 
 use croaring::Bitmap;
 use croaring_sys as sys;
-use mouklib::strata::StrataBitmap;
+use mouklib::strata::{Layout, StrataBitmap};
 use roaring::RoaringBitmap;
 
 unsafe extern "C" {
@@ -74,14 +74,20 @@ fn contestants(l: &Lists, only: &str) -> Vec<Contestant> {
     let mut all = Vec::new();
     let want = |name: &str| only.split(',').any(|part| name.contains(part));
 
-    if want("StrataBitmap") {
+    for (name, layout) in [
+        ("StrataBitmap", Layout::Strata),
+        ("StrataBitmap, sliced", Layout::Sliced),
+    ] {
+        if !want(name) {
+            continue;
+        }
         let sets: Vec<_> = l
             .lists
             .iter()
-            .map(|v| StrataBitmap::from_sorted(v))
+            .map(|v| StrataBitmap::with_layout(v, layout))
             .collect();
         all.push(Contestant {
-            name: "StrataBitmap",
+            name,
             bytes: sets.iter().map(StrataBitmap::memory_bytes).collect(),
             query: Box::new(move |q, out| {
                 out.clear();

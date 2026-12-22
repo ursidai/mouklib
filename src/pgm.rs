@@ -16,18 +16,23 @@
 //!   window.
 //! - **100% Exact:** Handles arbitrary distributions, duplicates, `0`, and `u64::MAX`, always
 //!   matching `slice::partition_point(|&k| k < target)`.
+//! - **Memory-mapped:** index and keys can both stay in a file. See [`crate::image`].
 
 use crate::amac::{AmacJob, DEFAULT_LANES, Step, run_amac_into};
+use crate::image::{ImageError, Load, Mappable, Pod, SharedSlice, Store};
 use crate::prefetch::prefetch_read_l1;
 
 /// Single piecewise-linear CDF approximation segment:
 /// `approx_pos(key) = ((key - first_key) as f64 * slope + intercept)`.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 struct Segment {
     first_key: u64,
     slope: f64,
     intercept: f64,
 }
+// SAFETY: three 8-byte fields without padding. `predict` clamps whatever the floats hold.
+unsafe impl Pod for Segment {}
 
 impl Segment {
     #[inline(always)]
@@ -66,11 +71,49 @@ impl Segment {
 /// ```
 #[derive(Clone, Debug)]
 pub struct PgmIndex {
-    levels: Vec<Vec<Segment>>,
+    levels: Vec<SharedSlice<Segment>>,
     epsilon: usize,
     n: usize,
     use_avx512: bool,
     use_avx2: bool,
+}
+
+/// Whether AVX-512F and AVX2 are available.
+fn detect() -> (bool, bool) {
+    #[cfg(target_arch = "x86_64")]
+    return (
+        std::arch::is_x86_feature_detected!("avx512f"),
+        std::arch::is_x86_feature_detected!("avx2"),
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    (false, false)
+}
+
+/// Does not include the sorted array, which [`SharedSlice`] can map. Opening reads the headers of
+/// the levels.
+impl Mappable for PgmIndex {
+    const KIND: [u8; 4] = *b"PGMI";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        out.word(self.n as u64);
+        out.word(self.epsilon as u64);
+        out.word(self.levels.len() as u64);
+        self.levels.iter().for_each(|l| out.nested(l));
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let (n, epsilon, height) = (from.size()?, from.size()?, from.size()?);
+        // Levels at least halve, and sums of positions and errors must not overflow.
+        if height > 64 || (height == 0) != (n == 0) || epsilon > 1 << 40 || n > isize::MAX as usize {
+            return Err(ImageError::BadHeader);
+        }
+        let levels = (0..height).map(|_| from.nested()).collect::<Result<Vec<SharedSlice<_>>, _>>()?;
+        if levels.iter().any(|l| l.is_empty()) {
+            return Err(ImageError::BadHeader);
+        }
+        let (use_avx512, use_avx2) = detect();
+        Ok(Self { levels, epsilon, n, use_avx512, use_avx2 })
+    }
 }
 
 impl PgmIndex {
@@ -83,13 +126,7 @@ impl PgmIndex {
         let epsilon = epsilon.max(2);
         let n = sorted.len();
 
-        #[cfg(target_arch = "x86_64")]
-        let (use_avx512, use_avx2) = (
-            std::arch::is_x86_feature_detected!("avx512f"),
-            std::arch::is_x86_feature_detected!("avx2"),
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        let (use_avx512, use_avx2) = (false, false);
+        let (use_avx512, use_avx2) = detect();
 
         if n == 0 {
             return Self {
@@ -106,11 +143,11 @@ impl PgmIndex {
         loop {
             let n_segs = segs.len();
             if n_segs <= 1 {
-                levels.push(segs);
+                levels.push(segs.into());
                 break;
             }
             let level_keys: Vec<u64> = segs.iter().map(|s| s.first_key).collect();
-            levels.push(segs);
+            levels.push(segs.into());
             // Upper recursive levels use a compact error bound `eps_rec = 4` so each upper
             // level local search touches <= 1 cache line!
             let next = build_optimal_segments(&level_keys, 4);
@@ -154,7 +191,7 @@ impl PgmIndex {
 
     /// Total segments across all levels.
     pub fn total_segments(&self) -> usize {
-        self.levels.iter().map(Vec::len).sum()
+        self.levels.iter().map(|l| l.len()).sum()
     }
 
     /// Index metadata memory footprint in bytes (typically 100×–1000× smaller than `sorted`!).
@@ -207,9 +244,12 @@ impl PgmIndex {
     /// Exact `lower_bound(target)` on `sorted` using learned prediction + AVX-512/AVX2 local scan!
     ///
     /// Guaranteed identical to `sorted.partition_point(|&k| k < target)`.
+    ///
+    /// # Panics
+    /// Panics if `sorted` does not have the length of the array the index was built over.
     #[inline]
     pub fn lower_bound(&self, sorted: &[u64], target: u64) -> usize {
-        debug_assert_eq!(sorted.len(), self.n);
+        assert_eq!(sorted.len(), self.n);
         if self.n == 0 {
             return 0;
         }
@@ -230,7 +270,7 @@ impl PgmIndex {
     /// target windows in `sorted` simultaneously, and runs AVX-512/AVX2 local scans!
     pub fn lower_bound_batch_into(&self, sorted: &[u64], queries: &[u64], out: &mut [usize]) {
         assert_eq!(queries.len(), out.len());
-        debug_assert_eq!(sorted.len(), self.n);
+        assert_eq!(sorted.len(), self.n);
         if self.n == 0 {
             out.fill(0);
             return;

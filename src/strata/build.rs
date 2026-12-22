@@ -1,6 +1,9 @@
 //! Encoder: choose the smallest form for every chunk and lay out the words.
 
-use super::{KIND_BLOCKS, KIND_LANES, KIND_NARROW, KIND_RAW, KIND_RUNS, LANES, PAD_WORDS};
+use super::{
+    KIND_BLOCKS, KIND_LANES, KIND_NARROW, KIND_RAW, KIND_RUNS, KIND_SLICES, LANES, Layout,
+    PAD_WORDS, slices,
+};
 
 /// Chunks with more values than this always get their own container, which bounds the depth of
 /// the span-level strata.
@@ -12,15 +15,17 @@ const MAX_BUCKET: usize = 40;
 const MAX_NARROW: usize = 192;
 /// A block chunk must be at most this fraction of a plain bitmap, which intersects faster.
 const BLOCKS_MAX_BITS: usize = 1 << 15;
+/// A sliced chunk larger than this, three quarters of a plain bitmap, becomes one.
+const SLICES_MAX_BITS: usize = 3 << 14;
 
 /// Encode ascending values. Returns `(words, spans, distinct values)`.
-pub(super) fn encode(sorted: &[u32]) -> (Vec<u64>, usize, u64) {
+pub(super) fn encode(sorted: &[u32], layout: Layout) -> (Vec<u64>, usize, u64) {
     let spans: Vec<&[u32]> = sorted.chunk_by(|a, b| a >> 24 == b >> 24).collect();
     let mut words = vec![0u64; 2 * spans.len()];
     let mut len = 0u64;
     for (i, span) in spans.iter().enumerate() {
         words[2 * i + 1] = words.len() as u64;
-        words[2 * i] = encode_span(span, &mut words, &mut len);
+        words[2 * i] = encode_span(span, layout, &mut words, &mut len);
     }
     let end = (words.len() + PAD_WORDS).next_multiple_of(8);
     words.resize(end, 0);
@@ -28,7 +33,7 @@ pub(super) fn encode(sorted: &[u32]) -> (Vec<u64>, usize, u64) {
     (words, spans.len(), len)
 }
 
-fn encode_span(span: &[u32], words: &mut Vec<u64>, len: &mut u64) -> u64 {
+fn encode_span(span: &[u32], layout: Layout, words: &mut Vec<u64>, len: &mut u64) -> u64 {
     let mut heavy = [0u64; 4];
     let mut plans = Vec::new();
     let mut light: Vec<u32> = Vec::new();
@@ -41,7 +46,7 @@ fn encode_span(span: &[u32], words: &mut Vec<u64>, len: &mut u64) -> u64 {
         let plan = Plan::new(&vals);
         // 16-bit suffix and about one bit of count, against the container and its directory word.
         // Close calls go to the shared strata: spans whose chunks agree on a form intersect faster.
-        if vals.len() <= MAX_LIGHT && 15 * vals.len() <= 64 + plan.bits() {
+        if vals.len() <= MAX_LIGHT && 15 * vals.len() <= 64 + plan.choose(layout).1 {
             light.extend(vals.iter().map(|&v| (chunk[0] & 0xFF_0000) | v as u32));
         } else {
             let c = (chunk[0] >> 16 & 0xFF) as usize;
@@ -57,7 +62,7 @@ fn encode_span(span: &[u32], words: &mut Vec<u64>, len: &mut u64) -> u64 {
     let shape = encode_lanes(&light, 16, words);
     for (i, (vals, plan)) in plans.iter().enumerate() {
         let at = (words.len() - start) as u64;
-        let (kind, aux) = plan.encode(vals, words);
+        let (kind, aux) = plan.encode(layout, vals, words);
         words[dir + i] = at | (vals.len() as u64 - 1) << 32 | aux << 48 | kind << 60;
     }
     (span[0] >> 24) as u64
@@ -100,6 +105,7 @@ struct Plan {
     lanes_bits: usize,
     narrow_bits: usize,
     blocks_bits: usize,
+    slices_bits: usize,
 }
 
 impl Plan {
@@ -138,30 +144,43 @@ impl Plan {
             payload += (single + literal).div_ceil(8) + (3 * single).div_ceil(8) + literal;
         }
         let blocks_bits = 128 + 64 * (stored + usize::div_ceil(stored, 16)) + 8 * payload;
-        Self { counts: counts.map(|c| c.min(255) as u8), runs, lanes_bits, narrow_bits, blocks_bits }
+        Self {
+            slices_bits: slices::bits(&counts),
+            counts: counts.map(|c| c.min(255) as u8),
+            runs,
+            lanes_bits,
+            narrow_bits,
+            blocks_bits,
+        }
     }
 
-    fn choose(&self) -> (u64, usize) {
+    fn choose(&self, layout: Layout) -> (u64, usize) {
+        let runs = 32 * self.runs;
+        if layout == Layout::Sliced {
+            return if runs <= self.slices_bits {
+                (KIND_RUNS, runs)
+            } else if self.slices_bits <= SLICES_MAX_BITS {
+                (KIND_SLICES, self.slices_bits)
+            } else {
+                (KIND_RAW, 1 << 16)
+            };
+        }
         let blocks = if self.blocks_bits <= BLOCKS_MAX_BITS { self.blocks_bits } else { usize::MAX };
         [
             (KIND_NARROW, self.narrow_bits),
             (KIND_LANES, self.lanes_bits),
             (KIND_BLOCKS, blocks),
             (KIND_RAW, 1 << 16),
-            (KIND_RUNS, 32 * self.runs),
+            (KIND_RUNS, runs),
         ]
         .into_iter()
         .min_by_key(|&(_, bits)| bits)
         .expect("five candidates")
     }
 
-    fn bits(&self) -> usize {
-        self.choose().1
-    }
-
     /// Append the container. Returns its kind and auxiliary directory field.
-    fn encode(&self, vals: &[u16], words: &mut Vec<u64>) -> (u64, u64) {
-        let kind = self.choose().0;
+    fn encode(&self, layout: Layout, vals: &[u16], words: &mut Vec<u64>) -> (u64, u64) {
+        let kind = self.choose(layout).0;
         let aux = match kind {
             KIND_LANES | KIND_NARROW => {
                 let v: Vec<u32> = vals.iter().map(|&v| v as u32).collect();
@@ -169,6 +188,10 @@ impl Plan {
             }
             KIND_BLOCKS => {
                 encode_blocks(vals, words);
+                0
+            }
+            KIND_SLICES => {
+                slices::encode(vals, words);
                 0
             }
             KIND_RAW => {
@@ -194,7 +217,7 @@ impl Plan {
     }
 }
 
-fn push_bytes(words: &mut Vec<u64>, bytes: &[u8]) {
+pub(super) fn push_bytes(words: &mut Vec<u64>, bytes: &[u8]) {
     let (whole, tail) = bytes.as_chunks::<8>();
     words.extend(whole.iter().map(|c| u64::from_ne_bytes(*c)));
     if !tail.is_empty() {

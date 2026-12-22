@@ -78,6 +78,12 @@ pub(super) trait Kernel: Copy {
     /// The `r`-th lane set in `m` names the byte `(lane, p[r])`; bit `r` of the result is bit
     /// `lane * 256 + p[r]` of the 2 KiB bitmap at `bits`.
     unsafe fn probe(bits: *const u64, m: u64, p: *const u8) -> u64;
+    /// Whether `x` is among the first `n < 32` of the 32 bytes at `p`.
+    #[inline(always)]
+    unsafe fn find(p: *const u8, n: usize, x: u8) -> bool {
+        // SAFETY: `n` bytes are readable.
+        unsafe { core::slice::from_raw_parts(p, n) }.contains(&x)
+    }
     /// Hint that the cache line of `p`, which may be any address, is needed soon.
     #[inline(always)]
     unsafe fn prefetch(p: *const u8) {
@@ -744,6 +750,14 @@ mod x86 {
             }
         }
         #[inline(always)]
+        unsafe fn find(p: *const u8, n: usize, x: u8) -> bool {
+            unsafe {
+                let v = _mm256_loadu_si256(p.cast());
+                let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(x as i8)));
+                _bzhi_u32(eq as u32, n as u32) != 0
+            }
+        }
+        #[inline(always)]
         unsafe fn emit(out: *mut u32, base: u32, w: u64) -> usize {
             unsafe {
                 let n = w.count_ones() as usize;
@@ -1168,6 +1182,14 @@ mod x86 {
         #[inline(always)]
         unsafe fn probe(bits: *const u64, m: u64, p: *const u8) -> u64 {
             unsafe { probe_scalar(bits, m, p) }
+        }
+        #[inline(always)]
+        unsafe fn find(p: *const u8, n: usize, x: u8) -> bool {
+            unsafe {
+                let v = _mm256_loadu_si256(p.cast());
+                let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(x as i8)));
+                _bzhi_u32(eq as u32, n as u32) != 0
+            }
         }
         #[inline(always)]
         unsafe fn emit(out: *mut u32, base: u32, w: u64) -> usize {

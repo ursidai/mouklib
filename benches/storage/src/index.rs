@@ -1,17 +1,22 @@
-//! Mapped `EliasFano` and `STreeU64` against `sux` with ε-serde, and against a plain sorted array.
+//! Mapped `EliasFano`, search trees and filters against `sux` with ε-serde, `xorf`, and a plain
+//! sorted array.
 //!
 //! Every row runs in a process of its own, started like a daemon that opens one index.
 
 use crate::{Rng, Scratch};
 use epserde::prelude::*;
 use mouklib::elias_fano::EliasFano;
-use mouklib::image::{Advice, Image, write_atomic};
+use mouklib::filter::BinaryFuse8;
+use mouklib::image::{Advice, Bundle, BundleWriter, Image, Mappable, SharedSlice, write_atomic};
+use mouklib::pgm::PgmIndex;
+use mouklib::range_filter::GrafiteFilter;
 use mouklib::stree::STreeU64;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 use sux::dict::elias_fano::{EfSeqDict, EliasFanoBuilder};
 use sux::traits::{IndexedSeq, Succ};
+use xorf::{BinaryFuse8Ref, DmaSerializable, Filter, FilterRef};
 
 /// First argument of a process that measures one row.
 pub const ROW: &str = "index-row";
@@ -23,10 +28,14 @@ const EF: &str = "ef.img";
 const SUX: &str = "ef.sux";
 const TREE: &str = "stree.img";
 const RAW: &str = "sorted.raw";
+const PGM: &str = "pgm.bundle";
+const FUSE: &str = "fuse.img";
+const XORF: &str = "fuse.xorf";
+const GRAFITE: &str = "grafite.img";
 
 /// What to query, and the rows: name, file, and how to open and query it.
 type Row = (&'static str, &'static str, fn(&Path, &[u64]));
-const SECTIONS: [(&str, bool, &[Row]); 3] = [
+const SECTIONS: [(&str, bool, &[Row]); 4] = [
     (
         "Elias-Fano, value at a random position",
         true,
@@ -72,8 +81,38 @@ const SECTIONS: [(&str, bool, &[Row]); 3] = [
             ("`STreeU64`, rebuilt from the sorted array", RAW, |p, q| {
                 measure(p, q, rebuild, |s, x| s.lower_bound(x) as u64)
             }),
+            ("`PgmIndex` and the sorted array, mapped", PGM, |p, q| {
+                measure(p, q, map_pgm, |(pgm, keys), x| {
+                    pgm.lower_bound(keys, x) as u64
+                })
+            }),
             ("binary search in the mapped sorted array", RAW, |p, q| {
                 measure(p, q, map, binary_search)
+            }),
+        ],
+    ),
+    (
+        "filter, whether a value may be present",
+        false,
+        &[
+            ("`BinaryFuse8`, mapped", FUSE, |p, q| {
+                measure(
+                    p,
+                    q,
+                    |p| BinaryFuse8::from_image(&map(p)).unwrap(),
+                    |s, x| s.contains(&x) as u64,
+                )
+            }),
+            ("`xorf::BinaryFuse8Ref`, mapped", XORF, |p, q| {
+                measure(p, q, map_xorf, |s, x| s.contains(&x) as u64)
+            }),
+            ("`GrafiteFilter`, mapped", GRAFITE, |p, q| {
+                measure(
+                    p,
+                    q,
+                    |p| GrafiteFilter::from_image(&map(p)).unwrap(),
+                    |s, x| s.may_contain(x) as u64,
+                )
             }),
         ],
     ),
@@ -84,6 +123,18 @@ fn map(path: &Path) -> Image {
     let image = unsafe { Image::map(path) }.unwrap();
     image.advise(Advice::Random).unwrap();
     image
+}
+
+fn map_pgm(path: &Path) -> (PgmIndex, SharedSlice<u64>) {
+    let bundle = Bundle::open(&map(path)).unwrap();
+    let pgm = bundle.get("pgm").unwrap().unwrap();
+    (pgm, bundle.get("keys").unwrap().unwrap())
+}
+
+fn map_xorf(path: &Path) -> BinaryFuse8Ref<'static> {
+    let image: &'static Image = Box::leak(Box::new(map(path)));
+    let (descriptor, fingerprints) = image.as_bytes().split_at(64);
+    BinaryFuse8Ref::from_dma(descriptor, fingerprints)
 }
 
 fn map_ef(path: &Path) -> EliasFano {
@@ -148,8 +199,9 @@ fn measure<T>(
     for _ in 0..3 {
         let t = Instant::now();
         (sum, _) = probes.iter().fold((0u64, 0u64), |(sum, link), &q| {
-            // Answers are below 2^63. Each query waits for the one before it, so this is latency.
-            let link = query(&index, q | (link & (1 << 63)));
+            // Answers are below 2^63, which the compiler must not know: each query waits for the one
+            // before it, so this is latency.
+            let link = query(&index, q | (std::hint::black_box(link) & (1 << 63)));
             (sum.wrapping_add(link), link)
         });
         fastest = fastest.min(t.elapsed().as_nanos() as f64 / probes.len() as f64);
@@ -189,6 +241,29 @@ fn write_files(scratch: &Scratch) -> u64 {
     .unwrap();
     write_atomic(scratch.path(TREE), |w| {
         STreeU64::from_sorted(&values).write_image(w)
+    })
+    .unwrap();
+    write_atomic(scratch.path(FUSE), |w| {
+        BinaryFuse8::from_keys(&values).write_image(w)
+    })
+    .unwrap();
+    write_atomic(scratch.path(GRAFITE), |w| {
+        GrafiteFilter::build(&values, 9).write_image(w)
+    })
+    .unwrap();
+    write_atomic(scratch.path(XORF), |w| {
+        let filter = xorf::BinaryFuse8::try_from(&values).unwrap();
+        let mut descriptor = [0; 64];
+        filter.dma_copy_descriptor_to(&mut descriptor[..xorf::BinaryFuse8::DESCRIPTOR_LEN]);
+        w.write_all(&descriptor)?;
+        w.write_all(filter.dma_fingerprints())
+    })
+    .unwrap();
+    write_atomic(scratch.path(PGM), |w| {
+        let mut bundle = BundleWriter::new(w);
+        bundle.add("pgm", &PgmIndex::build(&values, 16))?;
+        bundle.add("keys", &SharedSlice::from(values.clone()))?;
+        bundle.finish()
     })
     .unwrap();
     let mut builder = EliasFanoBuilder::<u64>::new(N, max);
@@ -234,7 +309,10 @@ pub fn run() {
                 );
                 let out = String::from_utf8(out.stdout).unwrap();
                 let (numbers, sum) = out.trim().rsplit_once(' ').unwrap();
-                assert_eq!(*expected.get_or_insert(sum.to_owned()), sum, "{name}");
+                // Each filter has its own false positives.
+                if !title.starts_with("filter") {
+                    assert_eq!(*expected.get_or_insert(sum.to_owned()), sum, "{name}");
+                }
                 for (best, number) in best.iter_mut().zip(numbers.split(' ')) {
                     *best = best.min(number.parse().unwrap());
                 }

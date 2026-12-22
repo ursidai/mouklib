@@ -7,12 +7,11 @@
 //! - **$O(1)$ expected-time [`EliasFano::next_geq`]** (forward skip / successor search directly
 //!   on compressed bits without decompressing!) via sampled `select0` + `tzcnt` scanning.
 //! - Zero external dependencies, handles duplicates, all-zero sequences, and values up to `u64::MAX`.
-//! - **Zero-copy images:** [`EliasFano::write_image`] / [`EliasFano::from_image`] query a
+//! - **Zero-copy images:** as a [`Mappable`], it can be queried in a
 //!   memory-mapped file in place, with the select samples included. See [`crate::image`].
 
-use std::io::{self, Write};
 
-use crate::image::{self, Image, ImageError, ImageKind, Sections, SharedSlice, bytes_of};
+use crate::image::{ImageError, Load, Mappable, SharedSlice, Store};
 
 /// Sampling interval for `select1` and `select0` acceleration pointers (every 256 bits).
 const SELECT_SAMPLE_SHIFT: usize = 8;
@@ -50,8 +49,39 @@ pub struct EliasFano {
     /// Bit position of every `SELECT_SAMPLE_RATE`-th `0`-bit in `upper`.
     select0_samples: SharedSlice<u64>,
     use_bmi2: bool,
-    /// Payload checksum of the image this was opened from.
-    checksum: Option<u64>,
+}
+
+impl Mappable for EliasFano {
+    const KIND: [u8; 4] = *b"ELFA";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        for word in [self.len as u64, self.lower_bits as u64, self.min_val, self.max_val] {
+            out.word(word);
+        }
+        for slice in [&self.lower, &self.upper, &self.select1_samples, &self.select0_samples] {
+            out.slice(slice);
+        }
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let [len, lower_bits, min_val, max_val] = [from.word()?, from.word()?, from.word()?, from.word()?];
+        let sizes = Self::section_words(len, lower_bits, max_val).ok_or(ImageError::BadHeader)?;
+        if min_val > max_val {
+            return Err(ImageError::BadHeader);
+        }
+        Ok(Self {
+            len: len as usize,
+            lower_bits: lower_bits as u32,
+            lower_mask: (1u64 << lower_bits) - 1,
+            min_val,
+            max_val,
+            lower: from.slice(sizes[0])?,
+            upper: from.slice(sizes[1])?,
+            select1_samples: from.slice(sizes[2])?,
+            select0_samples: from.slice(sizes[3])?,
+            use_bmi2: detect_bmi2(),
+        })
+    }
 }
 
 impl EliasFano {
@@ -75,7 +105,6 @@ impl EliasFano {
                 select1_samples: SharedSlice::empty(),
                 select0_samples: SharedSlice::empty(),
                 use_bmi2,
-                checksum: None,
             };
         }
 
@@ -172,7 +201,6 @@ impl EliasFano {
             select1_samples: select1_samples.into(),
             select0_samples: select0_samples.into(),
             use_bmi2,
-            checksum: None,
         }
     }
 
@@ -276,7 +304,7 @@ impl EliasFano {
         let w = bit_pos >> 6;
         let off = (bit_pos & 63) as u32;
         // SAFETY: every caller checked `index < len`, and `lower` has +1 trailing padding word
-        // (`from_image` checks its size), so `w + 1 < lower.len()`.
+        // (`load` checks its size), so `w + 1 < lower.len()`.
         let mut v = unsafe { *self.lower.get_unchecked(w) } >> off;
         if off + self.lower_bits > 64 {
             v |= unsafe { *self.lower.get_unchecked(w + 1) } << (64 - off);
@@ -292,51 +320,6 @@ impl EliasFano {
             return unsafe { select_in_word_bmi2(word, rank) };
         }
         select_in_word_broadword(word, rank)
-    }
-
-    /// Write this sequence as an [image] and return its length in bytes.
-    pub fn write_image(&self, w: &mut dyn Write) -> io::Result<u64> {
-        let geometry = [self.len as u64, self.lower_bits as u64, self.min_val, self.max_val];
-        image::write_image(w, ImageKind::EliasFano, geometry, &self.sections())
-    }
-
-    /// Open a sequence in place from an [`Image`] that starts with one written by
-    /// [`EliasFano::write_image`]. $O(1)$: only the header is read.
-    pub fn from_image(image: &Image) -> Result<Self, ImageError> {
-        let ([len, lower_bits, min_val, max_val], total) = image.open_header(ImageKind::EliasFano)?;
-        let sizes = Self::section_words(len, lower_bits, max_val).ok_or(ImageError::BadHeader)?;
-        if min_val > max_val {
-            return Err(ImageError::BadHeader);
-        }
-        let mut sections = Sections::new(image, total);
-        let lower = sections.next(sizes[0])?;
-        let upper = sections.next(sizes[1])?;
-        let select1_samples = sections.next(sizes[2])?;
-        let select0_samples = sections.next(sizes[3])?;
-        sections.finish()?;
-        Ok(Self {
-            len: len as usize,
-            lower_bits: lower_bits as u32,
-            lower_mask: (1u64 << lower_bits) - 1,
-            min_val,
-            max_val,
-            lower,
-            upper,
-            select1_samples,
-            select0_samples,
-            use_bmi2: detect_bmi2(),
-            checksum: image::recorded_checksum(image),
-        })
-    }
-
-    /// Check the payload of a sequence opened with [`EliasFano::from_image`] against its
-    /// checksum. Reads every page. Always `Ok` for a sequence built in memory.
-    pub fn verify_image(&self) -> Result<(), ImageError> {
-        image::verify(self.checksum, &self.sections())
-    }
-
-    fn sections(&self) -> [&[u8]; 4] {
-        [&self.lower, &self.upper, &self.select1_samples, &self.select0_samples].map(|s| bytes_of(s))
     }
 
     /// Words in each section of a sequence with this header, or `None` if it cannot exist.

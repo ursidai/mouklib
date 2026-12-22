@@ -43,6 +43,9 @@
 //! intersected without a scalar merge loop. When a 64-lane chunk meets a 256-lane one, each wide
 //! lane is replicated over the four beneath it and the crumb selects the right copy.
 //!
+//! That is [`Layout::Strata`]. [`Layout::Sliced`] stores every chunk as slices of 256 values
+//! instead, each a list of bytes or a 256-bit map. Choose it if values are clustered.
+//!
 //! # Where It Shines
 //! - **Posting lists, facets, and visibility sets** that are built once and intersected often.
 //!   At random densities below one value in 16 they are 9% to 59% smaller than Roaring, above
@@ -50,7 +53,7 @@
 //! - **Memory-mapped indexes:** the in-memory form *is* the file form. See [`crate::image`].
 //!
 //! Speed depends on the CPU and on density. The figures below were measured with **AVX-512
-//! VBMI2**. With only AVX2, real queries take about 1.2 times as long, still less than in CRoaring.
+//! VBMI2**. With only AVX2, real queries take about 1.3 times as long, still less than in CRoaring.
 //!
 //! Sparse, dense, and clustered sets intersect faster than in Roaring,
 //! up to 6 times when counting and more when listing. The weak spot is the band from about 30 to
@@ -79,17 +82,18 @@
 mod build;
 mod kernel;
 mod narrow;
+mod slices;
 #[cfg(test)]
 mod tests;
 
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::ops::Range;
-use std::io::{self, Write};
 
-use crate::image::{self, Image, ImageError, ImageKind, Sections, SharedSlice, bytes_of};
+use crate::image::{ImageError, Load, Mappable, SharedSlice, Store};
 use kernel::{Backend, Kernel, Op, read_u64};
 use narrow::Narrow;
+use slices::Slices;
 
 /// Stack room for a node's expanded strata: at most 63, and one of padding.
 const MAX_DEPTH: usize = 64;
@@ -103,6 +107,25 @@ const KIND_BLOCKS: u64 = 1;
 const KIND_RAW: u64 = 2;
 const KIND_RUNS: u64 = 3;
 const KIND_NARROW: u64 = 4;
+const KIND_SLICES: u64 = 5;
+
+/// How a [`StrataBitmap`] stores chunks of 65,536 values.
+///
+/// Any two sets can be intersected, but it is fastest if they share a layout, so choose one for
+/// an entire index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Layout {
+    /// The smallest form for each chunk, mostly transposed.
+    #[default]
+    Strata,
+    /// Every 256 values as a list of bytes or a 256-bit map, as in
+    /// [sliced sequences](https://arxiv.org/abs/1907.01032). Made for **clustered** values, such as
+    /// posting lists over documents that are numbered so that similar ones are neighbours. On the
+    /// repository's lists of that kind, intersections take 32% less time without AVX-512 and 15%
+    /// less with it, in 5% more space. On lists without such an order this layout is larger by 18%
+    /// and slower.
+    Sliced,
+}
 
 /// Compressed immutable set of `u32` with SIMD intersection on the compressed form.
 ///
@@ -118,7 +141,7 @@ pub struct StrataBitmap {
     spans: usize,
     min: u32,
     max: u32,
-    checksum: Option<u64>,
+    layout: Layout,
     backend: Backend,
 }
 
@@ -134,8 +157,8 @@ impl fmt::Debug for StrataBitmap {
 }
 
 impl PartialEq for StrataBitmap {
-    /// Construction is deterministic, so equal sets built by the same version are equal bytes;
-    /// otherwise elements are compared.
+    /// Whether the values are equal, whatever the layouts. Equal sets of the same layout and
+    /// version are equal bytes; otherwise the values are compared.
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && (self.words[..] == other.words[..] || self.iter().eq(other.iter()))
     }
@@ -168,23 +191,70 @@ impl<'a> IntoIterator for &'a StrataBitmap {
     }
 }
 
+impl Mappable for StrataBitmap {
+    const KIND: [u8; 4] = *b"STRA";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        out.word(self.len);
+        out.word(self.layout as u64 | (self.spans as u64) << 8);
+        out.word(self.min as u64 | (self.max as u64) << 32);
+        out.word(self.words.len() as u64);
+        out.slice(&self.words);
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let (len, shape, bounds, words) = (from.word()?, from.word()?, from.word()?, from.size()?);
+        let layout = match shape & 0xFF {
+            0 => Layout::Strata,
+            1 => Layout::Sliced,
+            _ => return Err(ImageError::BadHeader),
+        };
+        let spans = shape >> 8;
+        if spans > 256 || words < spans as usize * 2 + PAD_WORDS || (len == 0) != (spans == 0) {
+            return Err(ImageError::BadHeader);
+        }
+        Ok(Self {
+            words: from.slice(words)?,
+            len,
+            spans: spans as usize,
+            min: bounds as u32,
+            max: (bounds >> 32) as u32,
+            layout,
+            backend: Backend::detect(),
+        })
+    }
+}
+
 impl StrataBitmap {
     /// Compress a **non-decreasing** slice. Duplicates are stored once.
     ///
     /// # Panics
     /// Panics if `sorted` is not sorted.
     pub fn from_sorted(sorted: &[u32]) -> Self {
+        Self::with_layout(sorted, Layout::default())
+    }
+
+    /// Compress a **non-decreasing** slice in the given [`Layout`]. Duplicates are stored once.
+    ///
+    /// # Panics
+    /// Panics if `sorted` is not sorted.
+    pub fn with_layout(sorted: &[u32], layout: Layout) -> Self {
         assert!(sorted.is_sorted(), "StrataBitmap input must be non-decreasing");
-        let (words, spans, len) = build::encode(sorted);
+        let (words, spans, len) = build::encode(sorted, layout);
         Self {
             words: words.into(),
             len,
             spans,
             min: sorted.first().copied().unwrap_or(0),
             max: sorted.last().copied().unwrap_or(0),
-            checksum: None,
+            layout,
             backend: Backend::detect(),
         }
+    }
+
+    /// The layout this set was built with. Set operations keep that of their left side.
+    pub fn layout(&self) -> Layout {
+        self.layout
     }
 
     /// Number of values.
@@ -352,7 +422,7 @@ impl StrataBitmap {
                 }
             }
         }
-        Self::from_sorted(&out)
+        Self::with_layout(&out, self.layout)
     }
 
     /// Iterate over the values in ascending order.
@@ -368,44 +438,6 @@ impl StrataBitmap {
             key = next;
         }
         out
-    }
-
-    /// Write this set as an [image] and return its length in bytes.
-    pub fn write_image(&self, w: &mut dyn Write) -> io::Result<u64> {
-        image::write_image(w, ImageKind::Strata, self.geometry(), &[bytes_of(&self.words)])
-    }
-
-    /// Open a set in place from an [`Image`] that starts with one written by
-    /// [`StrataBitmap::write_image`]. $O(1)$: only the header is read.
-    pub fn from_image(image: &Image) -> Result<Self, ImageError> {
-        let (g, total) = image.open_header(ImageKind::Strata)?;
-        let [len, spans, bounds, _] = g;
-        let words = (total - image::HEADER_WORDS * 8) / 8;
-        let mut sections = Sections::new(image, total);
-        let body = sections.next::<u64>(words)?;
-        sections.finish()?;
-        if spans > 256 || words < spans as usize * 2 + PAD_WORDS || (len == 0) != (spans == 0) {
-            return Err(ImageError::BadHeader);
-        }
-        Ok(Self {
-            words: body,
-            len,
-            spans: spans as usize,
-            min: bounds as u32,
-            max: (bounds >> 32) as u32,
-            checksum: image::recorded_checksum(image),
-            backend: Backend::detect(),
-        })
-    }
-
-    /// Check the payload of a set opened with [`StrataBitmap::from_image`] against its checksum.
-    /// Reads every page. Always `Ok` for a set built in memory.
-    pub fn verify_image(&self) -> Result<(), ImageError> {
-        image::verify(self.checksum, &[bytes_of(&self.words)])
-    }
-
-    fn geometry(&self) -> [u64; 4] {
-        [self.len, self.spans as u64, self.min as u64 | (self.max as u64) << 32, 0]
     }
 
     fn intersect_with<S: Sink>(&self, other: &Self, sink: S) -> S {
@@ -630,6 +662,7 @@ enum Container<'a> {
     Lanes(Ctx<'a>, Lanes),
     Narrow(Narrow<'a>),
     Blocks(Blocks<'a>),
+    Slices(Slices<'a>),
     Raw(&'a [u64; 1024]),
     Runs(&'a [u64], usize),
 }
@@ -675,6 +708,7 @@ impl<'a> Span<'a> {
                 let payload = (at + 2 + count + skip.len()) * 8;
                 Container::Blocks(Blocks { ctx: self.ctx, present: [m0, m1], masks, skip, payload })
             }
+            KIND_SLICES => Container::Slices(Slices::new(self.ctx, at)?),
             KIND_RAW => Container::Raw(body.first_chunk()?),
             KIND_RUNS => Container::Runs(body.get(..aux.div_ceil(2))?, aux),
             _ => return None,
@@ -708,7 +742,7 @@ impl<'a> Span<'a> {
         let mut buf = MaybeUninit::uninit();
         // SAFETY: the caller runs with `K`'s features.
         unsafe {
-            let bits = container.bitmap::<K>(&mut buf, [!0; 2]);
+            let bits = container.bitmap::<K>(&mut buf, [!0; 4]);
             for (i, b) in bits.as_chunks::<8>().0.iter().enumerate() {
                 emit_block::<K>(out, base + (i as u32) * 512, K::load(b.as_ptr().cast()));
             }
@@ -990,8 +1024,9 @@ impl Blocks<'_> {
             let occupied = mask.count_ones();
             // Stored blocks are never empty, but a damaged mask may be.
             let packed = read_u64(self.ctx.ptr().add(pos)) & (!0 >> (64 - occupied.max(1)));
+            // Counted before `pdep`, so that the walk over the blocks does not wait for it.
+            let n = packed.count_ones().min(occupied);
             let literal = K::pdep(packed, mask);
-            let n = literal.count_ones();
             let singles = pos + occupied.div_ceil(8) as usize;
             let literals = singles + (3 * (occupied - n)).div_ceil(8) as usize;
             let end = literals + n as usize;
@@ -1032,15 +1067,24 @@ impl Blocks<'_> {
                 }
             }
             let Some(b) = self.parts::<K>(r, pos) else { return false };
-            let below = (1u64 << byte) - 1;
-            let literals = (b.literal & below).count_ones() as usize;
-            let p = self.ctx.ptr();
-            if b.literal >> byte & 1 != 0 {
-                return *p.add(b.literals + literals) >> bit & 1 != 0;
+            self.byte(&b, byte as u32) >> bit & 1 != 0
+        }
+    }
+
+    /// Byte `i < 64` of a block. It must be occupied.
+    #[inline(always)]
+    unsafe fn byte(&self, b: &BlockParts, i: u32) -> u8 {
+        let below = (1u64 << i) - 1;
+        let literals = (b.literal & below).count_ones() as usize;
+        let p = self.ctx.ptr();
+        // SAFETY: `parts` checked that 64 bytes can be read from either part.
+        unsafe {
+            if b.literal >> i & 1 != 0 {
+                return *p.add(b.literals + literals);
             }
             let at = 3 * ((b.mask & below).count_ones() as usize - literals);
             let field = p.add(b.singles + at / 8).cast::<u16>().read_unaligned() >> (at % 8);
-            field as u8 & 7 == bit
+            1 << (field & 7)
         }
     }
 
@@ -1093,13 +1137,13 @@ fn run(words: &[u64], i: usize) -> (usize, usize) {
 }
 
 impl<'a> Container<'a> {
-    /// The chunk as a plain bitmap, borrowed when it already is one. Blocks outside `wanted` may
-    /// be left empty.
+    /// The chunk as a plain bitmap, borrowed when it already is one. Every 256 values outside
+    /// `wanted` may be left empty.
     #[inline(always)]
     unsafe fn bitmap<'b, K: Kernel>(
         &self,
         buf: &'b mut MaybeUninit<Bitmap>,
-        wanted: [u64; 2],
+        wanted: [u64; 4],
     ) -> &'b Bitmap
     where
         'a: 'b,
@@ -1119,7 +1163,11 @@ impl<'a> Container<'a> {
                         fill(bits, s, e);
                     }
                 }
-                Container::Blocks(blocks) => blocks.write::<K>(wanted, bits),
+                Container::Slices(slices) => slices.write(&wanted, bits),
+                Container::Blocks(blocks) => {
+                    let [a, b, c, d] = wanted.map(pair_mask);
+                    blocks.write::<K>([a | b << 32, c | d << 32], bits);
+                }
                 Container::Narrow(node) => {
                     let mut vals = [0; 256];
                     let n = node.values::<K>(&mut vals);
@@ -1161,6 +1209,7 @@ enum ChunkProbe<'a, K: Kernel> {
     Lanes(Ctx<'a>, Groups<K>),
     Narrow(Narrow<'a>),
     Blocks(Blocks<'a>),
+    Slices(Slices<'a>),
     Raw(&'a Bitmap),
     Runs(&'a [u64], usize),
     Empty,
@@ -1177,6 +1226,7 @@ impl<'a, K: Kernel> ChunkProbe<'a, K> {
             },
             Some(Container::Narrow(n)) => Self::Narrow(n),
             Some(Container::Blocks(b)) => Self::Blocks(b),
+            Some(Container::Slices(s)) => Self::Slices(s),
             Some(Container::Raw(r)) => Self::Raw(r),
             Some(Container::Runs(w, n)) => Self::Runs(w, n),
             None => Self::Empty,
@@ -1192,6 +1242,8 @@ impl<'a, K: Kernel> ChunkProbe<'a, K> {
             Self::Narrow(n) => unsafe { n.has::<K>(x) },
             // SAFETY: as above.
             Self::Blocks(b) => unsafe { b.test::<K>(x) },
+            // SAFETY: as above.
+            Self::Slices(s) => unsafe { s.test::<K>(x) },
             Self::Raw(r) => r[(x >> 6) as usize] >> (x & 63) & 1 != 0,
             Self::Runs(words, n) => {
                 let (mut lo, mut hi) = (0, *n);
@@ -1357,6 +1409,7 @@ impl Sieve {
                 ChunkProbe::Lanes(ctx, g) => self.lanes(*ctx, g),
                 ChunkProbe::Narrow(node) => node.sift::<K>(self),
                 ChunkProbe::Blocks(blocks) => self.blocks::<K>(blocks),
+                ChunkProbe::Slices(slices) => slices.sift::<K>(self),
                 _ => {}
             }
         }
@@ -1366,7 +1419,13 @@ impl Sieve {
     #[inline(always)]
     fn fits<K: Kernel>(n: usize, chunk: &ChunkProbe<'_, K>) -> bool {
         n >= SIFT_MIN
-            && matches!(chunk, ChunkProbe::Lanes(..) | ChunkProbe::Narrow(_) | ChunkProbe::Blocks(_))
+            && matches!(
+                chunk,
+                ChunkProbe::Lanes(..)
+                    | ChunkProbe::Narrow(_)
+                    | ChunkProbe::Blocks(_)
+                    | ChunkProbe::Slices(_)
+            )
     }
 
     /// Look the whole list up in one stratum. `find` maps a value to the suffix it is after,
@@ -1699,6 +1758,12 @@ unsafe fn intersect_chunks<K: Kernel, S: Sink>(
                 sieve.blocks::<K>(y);
                 sieve.report(base, sink);
             }
+            (Container::Narrow(x), Container::Slices(y)) | (Container::Slices(y), Container::Narrow(x)) => {
+                let mut sieve = Sieve::new();
+                x.list::<K>(&mut sieve);
+                y.sift::<K>(&mut sieve);
+                sieve.report(base, sink);
+            }
             (Container::Lanes(ca, x), Container::Lanes(cb, y)) => {
                 lanes8::<K, S>(*ca, x, *cb, y, base, sink);
             }
@@ -1720,13 +1785,9 @@ unsafe fn intersect_chunks<K: Kernel, S: Sink>(
                 for (l, c) in lanes.iter_mut().zip(g.counts) {
                     *l = K::gt8(c, 0);
                 }
-                // Decode only the blocks that these lanes can hit.
-                let wanted = [
-                    pair_mask(lanes[0]) | pair_mask(lanes[1]) << 32,
-                    pair_mask(lanes[2]) | pair_mask(lanes[3]) << 32,
-                ];
+                // Decode only what these lanes can hit.
                 let mut buf = MaybeUninit::uninit();
-                let bits = other.bitmap::<K>(&mut buf, wanted);
+                let bits = other.bitmap::<K>(&mut buf, lanes);
                 let mut found = Found::<K>::new();
                 for w in 0..4 {
                     let bits = bits[256 * w..][..256].as_ptr();
@@ -1746,10 +1807,16 @@ unsafe fn intersect_chunks<K: Kernel, S: Sink>(
                     }
                 }
             }
+            (Container::Slices(x), Container::Slices(y)) => {
+                slices::slices_slices::<K, S>(x, y, base, sink);
+            }
+            (Container::Slices(x), y) | (y, Container::Slices(x)) => {
+                slices::slices_bits::<K, S>(x, y, base, sink);
+            }
             _ => {
                 let (mut x, mut y) = (MaybeUninit::uninit(), MaybeUninit::uninit());
-                let x = a.bitmap::<K>(&mut x, [!0; 2]);
-                bitmaps::<K, S>(x, b.bitmap::<K>(&mut y, [!0; 2]), base, sink);
+                let x = a.bitmap::<K>(&mut x, [!0; 4]);
+                bitmaps::<K, S>(x, b.bitmap::<K>(&mut y, [!0; 4]), base, sink);
             }
         }
     }
@@ -1827,12 +1894,33 @@ unsafe fn blocks<K: Kernel, S: Sink>(a: &Blocks<'_>, b: &Blocks<'_>, base: u32, 
                 }
                 if let (Some(x), Some(y)) = (x, y) {
                     let base = base + ((h as u32) << 6 | i) * 512;
-                    emit_and::<K, S>(a.decode::<K>(x), b.decode::<K>(y), base, sink);
+                    let mut common = x.mask & y.mask;
+                    if common.count_ones() > if K::PERMUTES { 0 } else { FEW_BYTES } {
+                        emit_and::<K, S>(a.decode::<K>(x), b.decode::<K>(y), base, sink);
+                        continue;
+                    }
+                    while common != 0 {
+                        let i = common.trailing_zeros();
+                        common &= common - 1;
+                        let mut both = a.byte(&x, i) & b.byte(&y, i);
+                        let Some(out) = sink.out() else {
+                            sink.add(both.count_ones() as usize);
+                            continue;
+                        };
+                        while both != 0 {
+                            out.push(base + 8 * i + both.trailing_zeros());
+                            both &= both - 1;
+                        }
+                    }
                 }
             }
         }
     }
 }
+
+/// Up to this many bytes that two blocks both occupy are compared one by one, where decoding a
+/// block takes many instructions.
+const FEW_BYTES: u32 = 8;
 
 /// Matches of one 64-lane group, stratum by stratum.
 ///

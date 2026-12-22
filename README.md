@@ -31,7 +31,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
 | `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 | `mouklib::strata` | `StrataBitmap` | **Transposed Elias-Fano Bitmap**: immutable compressed `u32` set, intersected 64 buckets per instruction without decompressing. **9%–59% smaller than Roaring** on random sets below one value in 16, **41%–58%** on clustered ones |
-| `mouklib::image` | `Image`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, and `StrataBitmap` are written as images and queried in place from a memory-mapped file. Opening takes under 0.1 ms at any size and allocates nothing |
+| `mouklib::image` | `Mappable`, `Image`, `Bundle`, `SharedSlice`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, `StrataBitmap`, `PgmIndex`, `BinaryFuse8`, `BinaryFuse16`, `GrafiteFilter`, `CsrGraph`, `AliasTable`, plain arrays, and your own `Mappable` types are queried in place from a memory-mapped file, one or many per file. Opening takes about 0.1 ms at any size and allocates nothing |
 | `mouklib::prolly` | `ProllyTree`, `ProllyStore`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()` & `three_way_merge()`, Merkle inclusion proofs. `ProllyStore` keeps versions in one crash-safe file and writes only changed nodes |
 | `mouklib::cow_btree` | `CowBTreeMap` | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`, right-biased splits, vectorized intra-node scan): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes (**394× faster than `Arc<BTreeMap>`**), **1.23× faster lookups & 1.49× faster sorted batch writes than `imbl::OrdMap`**, **2.03× faster lookups than `std::BTreeMap`** |
 
@@ -256,25 +256,28 @@ CRoaring is the better choice when you mostly *count* matches between sets of 30
 
 | | Bits per posting: natural / clustered | Mean query: natural | Mean query: clustered |
 |---|---:|---:|---:|
-| **`StrataBitmap`** | 8.05 / 7.19 | **63.7 µs** | **41.5 µs** |
-| [Sliced](https://github.com/jermp/s_indexes) (Pibiri, 2019), with `StrataBitmap`'s query plan | 10.32 / 8.02 | 78.9 µs | 42.3 µs |
-| Sliced, with its author's plan | 10.32 / 8.02 | 368 µs | 158 µs |
-| CRoaring | 11.95 / 10.93 | 108 µs | 64.3 µs |
-| `roaring` | 11.95 / 10.93 | 105 µs | 69.6 µs |
-| [Partitioned Elias-Fano](https://github.com/ot/partitioned_elias_fano) (Ottaviano & Venturini, 2014) | **6.99 / 5.75** | 179 µs | 98.8 µs |
-| [Tries](https://github.com/jpcastillog/compressed-binary-tries) (Arroyuelo & Castillo, 2022), 64-bit leaves | 25.45 / 17.76 | 468 µs | 175 µs |
-| Tries, plain | 10.64 / 8.64 | 628 µs | 239 µs |
+| **`StrataBitmap`** | 8.05 / 7.19 | **57.8 µs** | 38.7 µs |
+| **`StrataBitmap`, `Layout::Sliced`** | 9.46 / 7.53 | 67.7 µs | **32.8 µs** |
+| [Sliced](https://github.com/jermp/s_indexes) (Pibiri, 2019), with `StrataBitmap`'s query plan | 10.32 / 8.02 | 73.2 µs | 39.4 µs |
+| Sliced, with its author's plan | 10.32 / 8.02 | 361 µs | 154 µs |
+| CRoaring | 11.95 / 10.93 | 89.6 µs | 59.8 µs |
+| `roaring` | 11.95 / 10.93 | 97.0 µs | 67.4 µs |
+| [Partitioned Elias-Fano](https://github.com/ot/partitioned_elias_fano) (Ottaviano & Venturini, 2014) | **6.99 / 5.75** | 170 µs | 96.7 µs |
+| [Tries](https://github.com/jpcastillog/compressed-binary-tries) (Arroyuelo & Castillo, 2022), 64-bit leaves | 25.45 / 17.76 | 449 µs | 165 µs |
+| Tries, plain | 10.64 / 8.64 | 588 µs | 238 µs |
 
-- **On clustered lists, `StrataBitmap` and Sliced are level:** `StrataBitmap` was 2% to 5% faster in every run, which is less than single results vary. Sliced takes 12% more space.
-- **Without AVX-512, Sliced is faster on clustered lists.** The same machine with AVX-512 turned off for `StrataBitmap`, Sliced and CRoaring:
+- **Choose the layout by the order of the ids.** `Layout::Sliced` stores values the way Sliced does, with a smaller directory. Use it if ids are clustered, and the default otherwise.
+- **Without AVX-512,** measured by turning it off for `StrataBitmap`, Sliced and CRoaring on the same machine:
 
   | Without AVX-512 | Mean query: natural | Mean query: clustered |
   |---|---:|---:|
-  | **`StrataBitmap`** | **76.5 µs** | 51.1 µs |
-  | Sliced, with `StrataBitmap`'s query plan | 78.1 µs | **40.7 µs** |
-  | CRoaring | 104 µs | 67.1 µs |
+  | **`StrataBitmap`** | **76.4 µs** | 47.4 µs |
+  | **`StrataBitmap`, `Layout::Sliced`** | 81.8 µs | **32.3 µs** |
+  | Sliced, with `StrataBitmap`'s query plan | **76.4 µs** | 39.0 µs |
+  | CRoaring | 104 µs | 60.1 µs |
 
-  The first row is level with Sliced on natural lists. On clustered ones Sliced's lead was between 17% and 39% from run to run. This stands in for a CPU that has only AVX2; no such CPU, AMD or ARM, was measured.
+  This stands in for a CPU that has only AVX2; no such CPU, AMD or ARM, was measured.
+- Times vary by 5% to 10% from run to run.
 - "Query plan" means intersecting the two shortest lists, then testing the matches against the rest. For CRoaring it makes little difference.
 
 Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and builds the index in about 12 minutes.
@@ -291,14 +294,20 @@ Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and 
 
 | Index | Operation | File | Open | Private memory | Query |
 |---|---|---:|---:|---:|---:|
-| **`EliasFano`, mapped** | `get` | 31.7 MB | 0.08 ms | 0 MB | 203 ns |
-| `EliasFano`, read into memory | `get` | 31.7 MB | 22.8 ms | 30.3 MB | 230 ns |
-| `sux` + ε-serde, mapped | `get` | 32.0 MB | 0.05 ms | 0 MB | **154 ns** |
-| **`EliasFano`, mapped** | `next_geq` | 31.7 MB | 0.08 ms | 0 MB | **233 ns** |
-| `sux` + ε-serde, mapped | `succ` | 32.0 MB | 0.06 ms | 0 MB | 282 ns |
-| **`STreeU64`, mapped** | `lower_bound` | 183 MB | 0.07 ms | 0 MB | **417 ns** |
-| `STreeU64`, rebuilt at startup | `lower_bound` | 160 MB | 297 ms | 174.7 MB | 471 ns |
-| Binary search in the mapped array | `lower_bound` | 160 MB | 0.02 ms | 0 MB | 471 ns |
+| **`EliasFano`, mapped** | `get` | 31.7 MB | 0.12 ms | 0 MB | 219 ns |
+| `EliasFano`, read into memory | `get` | 31.7 MB | 21.6 ms | 30.3 MB | 304 ns |
+| `sux` + ε-serde, mapped | `get` | 32.0 MB | 0.07 ms | 0 MB | **166 ns** |
+| **`EliasFano`, mapped** | `next_geq` | 31.7 MB | 0.10 ms | 0 MB | **280 ns** |
+| `sux` + ε-serde, mapped | `succ` | 32.0 MB | 0.07 ms | 0 MB | 301 ns |
+| **`PgmIndex` and the sorted array, mapped** | `lower_bound` | 160 MB | 0.12 ms | 0 MB | **307 ns** |
+| `STreeU64`, mapped | `lower_bound` | 183 MB | 0.10 ms | 0 MB | 493 ns |
+| `STreeU64`, rebuilt at startup | `lower_bound` | 160 MB | 284 ms | 174.7 MB | 551 ns |
+| Binary search in the mapped array | `lower_bound` | 160 MB | 0.03 ms | 0 MB | 1,153 ns |
+| **`BinaryFuse8`, mapped** | `contains` | 22.5 MB | 0.11 ms | 0 MB | 81 ns |
+| `xorf::BinaryFuse8Ref` on a mapped file | `contains` | 22.5 MB | 0.03 ms | 0 MB | 80 ns |
+| **`GrafiteFilter`, mapped** | `may_contain` | 25.8 MB | 0.12 ms | 0 MB | 224 ns |
+
+These keys are evenly spread, which suits `PgmIndex`: its 20M keys need 0.2 MB of index.
 
 **Durable versions:** 1M entries of 8-byte keys and values, then 100 commits of 100 random updates, each synced to disk. `prolly-map` 0.7 on `redb` writes each version in one transaction. `redb` alone keeps only the newest version and is here as the reference for the cost of a durable commit.
 
@@ -320,8 +329,8 @@ Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and 
 | Dynamic **tree/forest** needing **path queries** (resistance, bottleneck `min`), **rooted subtree queries**, LCA, or **nearest marked vertex** | `mouklib::ufo_tree::UfoForest` | $O(\log V)$ for all queries simultaneously, handles 10k-degree hubs without ternarization, supports batch `link`/`cut`. Use `DynamicGraph` if cycles exist. |
 | In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
 | Versions, snapshots, or branches that must **survive a restart** and share storage | `mouklib::prolly::ProllyStore` | A commit writes only changed nodes with one `fsync`; old versions open instantly and `diff` skips what they share. If you only need the newest version, `redb` commits and reads faster. |
-| Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and usually faster to intersect, with AVX-512 VBMI2 or AVX2. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536. |
-| Large static indexes in a daemon that must **start fast and stay small** | `mouklib::image::Image` + `EliasFano` / `STreeU32` / `STreeU64` / `StrataBitmap` | Queried in the mapped file; the kernel shares and evicts the pages. |
+| Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and usually faster to intersect, with AVX-512 VBMI2 or AVX2. Pick `Layout::Sliced` if similar items have neighbouring ids. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536. |
+| Large static indexes in a daemon that must **start fast and stay small** | `mouklib::image::{Image, Bundle}` + any `Mappable` | Queried in the mapped file; the kernel shares and evicts the pages. `PgmIndex` + `SharedSlice` for sorted keys, `EliasFano` if they must be small, `BinaryFuse8` or `GrafiteFilter` in front of either. |
 | Incremental DAG cycle detection & live topological order (plugin call graphs, recipe/build DAGs) | `mouklib::graph::DynamicDag` | $O(1)$ forward edges + warm-start order hints (**130× faster than `petgraph`**). |
 | Mutable sorted-neighborhood graphs or static CSR analytics (Dijkstra, bridges, triangles) | `mouklib::graph::PackedGraph` / `CsrGraph` | Sortledton/CPMA-style 64-elem hub blocks (`PackedGraph`) freezing cleanly into `CsrGraph` for `dijkstra_radix`, iterative Tarjan `bridges`/`articulation_points`/`biconnected_components`, and `count_triangles`. |
 | Deterministic 0-ULP 3D Perlin noise, multi-octave terrain columns & cubic splines | `mouklib::noise::PerlinLayer` / `PerlinOctaveStack` / `spline_find_intervals_x16` | Strictly non-FMA IEEE-754 bit-exact across x86-64/AArch64 with AVX-512 VBMI 4-ZMM in-register permutation tables (**6.7×–22.8× faster**), keeping caller crates `#![forbid(unsafe_code)]`. |

@@ -18,10 +18,8 @@
 //!   from a memory-mapped file. [`STreeMapU32`] holds arbitrary Rust values and stays on the heap;
 //!   to map one, store the values in your own file, indexed by [`STreeU32::lower_bound`].
 
-use std::io::{self, Write};
-
 use crate::amac::{AmacJob, DEFAULT_LANES, Step, run_amac_into};
-use crate::image::{self, Image, ImageError, ImageKind, Pod, Sections, SharedSlice, bytes_of};
+use crate::image::{ImageError, Load, Mappable, Pod, SharedSlice, Store};
 use crate::prefetch::prefetch_read_l1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,42 +72,31 @@ unsafe fn block<const CHECK: bool, T>(blocks: &[T], i: usize) -> &T {
     if CHECK { &blocks[i] } else { unsafe { blocks.get_unchecked(i) } }
 }
 
-macro_rules! impl_image {
-    ($tree:ident, $block:ident, $width:expr) => {
-        impl $tree {
-            /// Write this tree as an [image](crate::image) and return its length in bytes.
-            pub fn write_image(&self, w: &mut dyn Write) -> io::Result<u64> {
-                let geometry = [self.len as u64, 0, 0, 0];
-                image::write_image(w, ImageKind::$tree, geometry, &[bytes_of(&self.blocks)])
+macro_rules! impl_mappable {
+    ($tree:ident, $width:expr, $kind:expr) => {
+        impl Mappable for $tree {
+            const KIND: [u8; 4] = *$kind;
+
+            fn store<'a>(&'a self, out: &mut Store<'a>) {
+                out.word(self.len as u64);
+                out.slice(&self.blocks);
             }
 
-            /// Open a tree in place from an [`Image`] that starts with one written by
-            /// `write_image`. $O(1)$: only the header is read.
-            pub fn from_image(image: &Image) -> Result<Self, ImageError> {
-                let ([len, ..], total) = image.open_header(ImageKind::$tree)?;
-                // Every key takes at least four bytes, which rules out absurd lengths early.
-                if len > total as u64 / 4 {
+            fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+                let len = from.size()?;
+                // Rules out lengths whose size in bytes would overflow.
+                if len > isize::MAX as usize / 16 {
                     return Err(ImageError::BadHeader);
                 }
-                let len = len as usize;
                 let (level_offsets, count) = levels(len, $width);
-                let mut sections = Sections::new(image, total);
-                let blocks = sections.next::<$block>(count)?;
-                sections.finish()?;
-                let checksum = image::recorded_checksum(image);
-                Ok(Self { blocks, level_offsets, len, backend: detect_backend(), checksum })
-            }
-
-            /// Check the payload of a tree opened with `from_image` against its checksum. Reads
-            /// every page. Always `Ok` for a tree built in memory.
-            pub fn verify_image(&self) -> Result<(), ImageError> {
-                image::verify(self.checksum, &[bytes_of(&self.blocks)])
+                let blocks = from.slice(count)?;
+                Ok(Self { blocks, level_offsets, len, backend: detect_backend(), mapped: true })
             }
         }
     };
 }
-impl_image!(STreeU32, BlockU32, B32);
-impl_image!(STreeU64, BlockU64, B64);
+impl_mappable!(STreeU32, B32, b"ST32");
+impl_mappable!(STreeU64, B64, b"ST64");
 
 // ============================================================================
 // STreeU32: 16-way 64-byte Cache-Line SIMD Static B+ Tree
@@ -146,8 +133,8 @@ pub struct STreeU32 {
     level_offsets: Vec<usize>,
     len: usize,
     backend: SimdBackend,
-    /// Payload checksum of the image this was opened from.
-    checksum: Option<u64>,
+    /// Whether the blocks come from an image, so that they may be damaged.
+    mapped: bool,
 }
 
 impl STreeU32 {
@@ -165,7 +152,7 @@ impl STreeU32 {
                 level_offsets: Vec::new(),
                 len: 0,
                 backend,
-                checksum: None,
+                mapped: false,
             };
         }
 
@@ -221,7 +208,7 @@ impl STreeU32 {
             level_offsets,
             len,
             backend,
-            checksum: None,
+            mapped: false,
         }
     }
 
@@ -266,11 +253,11 @@ impl STreeU32 {
         match self.backend {
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx512 => unsafe {
-                if self.checksum.is_none() { self.lower_bound_avx512::<false>(target) } else { self.lower_bound_avx512::<true>(target) }
+                if !self.mapped { self.lower_bound_avx512::<false>(target) } else { self.lower_bound_avx512::<true>(target) }
             },
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx2 => unsafe {
-                if self.checksum.is_none() { self.lower_bound_avx2::<false>(target) } else { self.lower_bound_avx2::<true>(target) }
+                if !self.mapped { self.lower_bound_avx2::<false>(target) } else { self.lower_bound_avx2::<true>(target) }
             },
             SimdBackend::Scalar => unsafe { self.lower_bound_scalar::<true>(target) },
         }
@@ -295,11 +282,11 @@ impl STreeU32 {
         match self.backend {
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx512 => unsafe {
-                if self.checksum.is_none() { self.batch_avx512::<false>(queries, out) } else { self.batch_avx512::<true>(queries, out) }
+                if !self.mapped { self.batch_avx512::<false>(queries, out) } else { self.batch_avx512::<true>(queries, out) }
             },
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx2 => unsafe {
-                if self.checksum.is_none() { self.batch_avx2::<false>(queries, out) } else { self.batch_avx2::<true>(queries, out) }
+                if !self.mapped { self.batch_avx2::<false>(queries, out) } else { self.batch_avx2::<true>(queries, out) }
             },
             SimdBackend::Scalar => unsafe { self.batch_scalar::<true>(queries, out) },
         }
@@ -528,8 +515,8 @@ pub struct STreeU64 {
     level_offsets: Vec<usize>,
     len: usize,
     backend: SimdBackend,
-    /// Payload checksum of the image this was opened from.
-    checksum: Option<u64>,
+    /// Whether the blocks come from an image, so that they may be damaged.
+    mapped: bool,
 }
 
 impl STreeU64 {
@@ -544,7 +531,7 @@ impl STreeU64 {
                 level_offsets: Vec::new(),
                 len: 0,
                 backend,
-                checksum: None,
+                mapped: false,
             };
         }
 
@@ -596,7 +583,7 @@ impl STreeU64 {
             level_offsets,
             len,
             backend,
-            checksum: None,
+            mapped: false,
         }
     }
 
@@ -633,11 +620,11 @@ impl STreeU64 {
         match self.backend {
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx512 => unsafe {
-                if self.checksum.is_none() { self.lower_bound_avx512::<false>(target) } else { self.lower_bound_avx512::<true>(target) }
+                if !self.mapped { self.lower_bound_avx512::<false>(target) } else { self.lower_bound_avx512::<true>(target) }
             },
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx2 => unsafe {
-                if self.checksum.is_none() { self.lower_bound_avx2::<false>(target) } else { self.lower_bound_avx2::<true>(target) }
+                if !self.mapped { self.lower_bound_avx2::<false>(target) } else { self.lower_bound_avx2::<true>(target) }
             },
             SimdBackend::Scalar => unsafe { self.lower_bound_scalar::<true>(target) },
         }
@@ -659,11 +646,11 @@ impl STreeU64 {
         match self.backend {
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx512 => unsafe {
-                if self.checksum.is_none() { self.batch_avx512::<false>(queries, out) } else { self.batch_avx512::<true>(queries, out) }
+                if !self.mapped { self.batch_avx512::<false>(queries, out) } else { self.batch_avx512::<true>(queries, out) }
             },
             #[cfg(target_arch = "x86_64")]
             SimdBackend::Avx2 => unsafe {
-                if self.checksum.is_none() { self.batch_avx2::<false>(queries, out) } else { self.batch_avx2::<true>(queries, out) }
+                if !self.mapped { self.batch_avx2::<false>(queries, out) } else { self.batch_avx2::<true>(queries, out) }
             },
             SimdBackend::Scalar => {
                 for (q, o) in queries.iter().zip(out.iter_mut()) {

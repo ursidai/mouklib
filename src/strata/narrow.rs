@@ -393,9 +393,9 @@ pub(super) unsafe fn narrow_bits<K: Kernel, S: Sink>(
     // SAFETY: the caller runs with `K`'s features.
     unsafe {
         let n = a.values::<K>(&mut vals);
-        let mut wanted = [0u64; 2];
+        let mut wanted = [0u64; 4];
         for v in &vals[..n] {
-            wanted[(v >> 15) as usize] |= 1 << (v >> 9 & 63);
+            wanted[(v >> 14) as usize] |= 1 << (v >> 8 & 63);
         }
         let mut buf = MaybeUninit::uninit();
         let bits = b.bitmap::<K>(&mut buf, wanted);

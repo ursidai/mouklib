@@ -3,7 +3,7 @@
 use crate::{Rng, Scratch, best, median};
 use croaring::{Bitmap as CBitmap, BitmapView, Portable};
 use mouklib::elias_fano::EliasFano;
-use mouklib::image::{Image, write_atomic};
+use mouklib::image::{Image, Mappable, write_atomic};
 use mouklib::strata::StrataBitmap;
 use roaring::RoaringBitmap;
 use std::io::Write;

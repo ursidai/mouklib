@@ -1,80 +1,121 @@
-//! Zero-copy, memory-mappable **images** of static structures ([`Image`], [`ImageError`],
-//! [`write_atomic`]).
+//! Memory-mappable **images** of static structures, for `mouklib`'s types and your own
+//! ([`Mappable`], [`Image`], [`Bundle`]).
 //!
-//! [`EliasFano`](crate::elias_fano::EliasFano), [`STreeU32`](crate::stree::STreeU32),
-//! [`STreeU64`](crate::stree::STreeU64) and [`StrataBitmap`](crate::strata::StrataBitmap) can
-//! be written as a position-independent image and opened again **in place**: opening reads one
-//! 64-byte header, allocates nothing proportional to the data, and queries fault in only the
+//! A [`Mappable`] structure can be written to a file and opened again **in place**: opening reads
+//! a 64-byte header, allocates nothing proportional to the data, and queries fault in only the
 //! pages they touch. The opened value is the *same type* as the heap-built one and runs the same
-//! query kernels.
+//! query kernels, because its arrays are [`SharedSlice`]s, which own a `Vec` or borrow a mapping.
+//!
+//! | Structure | Use |
+//! |---|---|
+//! | [`EliasFano`](crate::elias_fano::EliasFano), [`StrataBitmap`](crate::strata::StrataBitmap) | compressed sorted lists and sets |
+//! | [`STreeU32`](crate::stree::STreeU32), [`STreeU64`](crate::stree::STreeU64), [`PgmIndex`](crate::pgm::PgmIndex) | search in sorted keys |
+//! | [`BinaryFuse8`](crate::filter::BinaryFuse8), [`BinaryFuse16`](crate::filter::BinaryFuse16), [`GrafiteFilter`](crate::range_filter::GrafiteFilter) | point and range filters |
+//! | [`CsrGraph`](crate::graph::CsrGraph), [`AliasTable`](crate::alias_table::AliasTable) | graphs, weighted sampling |
+//! | [`SharedSlice<T>`] | plain arrays, such as the keys a `PgmIndex` searches |
+//! | [`Bundle`] | any number of the above in one file, found by key |
 //!
 //! # Trust Model
 //! - **Opening is $O(1)$.** The header is checksummed and every section size is re-derived from it
 //!   and checked against the image, so truncated, foreign, or mislabelled files are rejected.
 //! - **Payload corruption is memory-safe.** Offsets read from the payload are bounds-checked
 //!   where they are used: a damaged payload can produce wrong answers or a panic, never an
-//!   out-of-bounds access. Call `verify_image()` on the opened structure to check the whole
-//!   payload checksum when you want certainty (this reads every page).
+//!   out-of-bounds access. Call [`Image::verify`] to check the whole payload when you want
+//!   certainty (this reads every page).
 //! - **The checksum detects accidents, not attackers.** It is a fast 64-bit hash, not a MAC.
 //!
-//! # Where It Shines
-//! - **Daemons over large static indexes:** cold start is independent of index size, resident
-//!   memory follows the working set, the page cache is shared between processes, and clean pages
-//!   can be dropped by the kernel under pressure.
-//! - **Many structures in one file:** images are self-delimiting and 64-byte aligned, so
-//!   concatenate thousands of posting lists and open each with [`Image::slice`].
-//!
-//! # Example
+//! # Example: an index over sorted keys in one file
 //! ```
-//! use mouklib::{elias_fano::EliasFano, image::{Image, write_atomic}, stree::STreeU32};
+//! use mouklib::filter::BinaryFuse8;
+//! use mouklib::image::{Bundle, BundleWriter, Image, Mappable, SharedSlice, write_atomic};
+//! use mouklib::pgm::PgmIndex;
 //!
 //! let path = std::env::temp_dir().join(format!("mouklib-doc-{}.img", std::process::id()));
-//! let (ef, tree) = (EliasFano::from_sorted(&[5, 10, 42]), STreeU32::from_sorted(&[1, 7, 9]));
-//! let mut split = 0;
+//! let keys: SharedSlice<u64> = (0..10_000u64).map(|i| i * 17).collect::<Vec<_>>().into();
 //! write_atomic(&path, |w| {
-//!     split = ef.write_image(w)?;
-//!     tree.write_image(w).map(drop)
+//!     let mut bundle = BundleWriter::new(w);
+//!     bundle.add("keys", &keys)?;
+//!     bundle.add("pgm", &PgmIndex::build(&keys, 16))?;
+//!     bundle.add("filter", &BinaryFuse8::from_keys(&keys))?;
+//!     bundle.finish()
 //! })?;
 //!
 //! // SAFETY: nothing truncates or rewrites the file in place (`write_atomic` replaces it).
-//! let image = unsafe { Image::map(&path)? };
-//! let ef2 = EliasFano::from_image(&image)?;
-//! let tree2 = STreeU32::from_image(&image.slice(split as usize..).unwrap())?;
-//! assert_eq!(ef2.next_geq(11), Some((2, 42)));
-//! assert_eq!(tree2.lower_bound(8), 2);
+//! let bundle = Bundle::open(&unsafe { Image::map(&path)? })?;
+//! let keys: SharedSlice<u64> = bundle.get("keys")?.unwrap();
+//! let pgm: PgmIndex = bundle.get("pgm")?.unwrap();
+//! let filter: BinaryFuse8 = bundle.get("filter")?.unwrap();
+//! assert!(filter.contains(&1700u64));
+//! assert_eq!(pgm.lower_bound(&keys, 1700), 100);
 //! # std::fs::remove_file(&path)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Example: mapping your own structure
+//! Name the small values and the arrays in the same order in both functions. Structures nest.
+//! ```
+//! use mouklib::elias_fano::EliasFano;
+//! use mouklib::image::{Image, ImageError, Load, Mappable, SharedSlice, Store};
+//!
+//! /// Strings back to back, and where each ends.
+//! struct Strings {
+//!     ends: EliasFano,
+//!     bytes: SharedSlice<u8>,
+//! }
+//!
+//! impl Mappable for Strings {
+//!     const KIND: [u8; 4] = *b"strs";
+//!
+//!     fn store<'a>(&'a self, out: &mut Store<'a>) {
+//!         out.word(self.bytes.len() as u64);
+//!         out.slice(&self.bytes);
+//!         out.nested(&self.ends);
+//!     }
+//!
+//!     fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+//!         let len = from.size()?;
+//!         Ok(Self { bytes: from.slice(len)?, ends: from.nested()? })
+//!     }
+//! }
+//!
+//! let s = Strings { ends: EliasFano::from_sorted(&[3, 8]), bytes: b"cathorse".to_vec().into() };
+//! let mut file = Vec::new();
+//! s.write_image(&mut file)?;
+//! let image = Image::copy_from(&file); // or `Image::map`
+//! let s = Strings::from_image(&image)?;
+//! let (start, end) = (s.ends.get(0).unwrap() as usize, s.ends.get(1).unwrap() as usize);
+//! assert_eq!(&s.bytes[start..end], b"horse");
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use core::any::Any;
 use core::fmt;
-use core::mem::{align_of, size_of};
+use core::mem::{align_of, size_of, size_of_val};
 use core::ops::{Bound, Deref, RangeBounds};
 use core::ptr::NonNull;
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::hash::hash_bytes_seeded;
+use crate::hash::{hash_bytes_seeded, mum};
+
+mod bundle;
+
+pub use bundle::{Bundle, BundleWriter};
 
 /// Alignment of every image and of every section inside it.
 pub const IMAGE_ALIGN: usize = 64;
 
-const MAGIC: u32 = u32::from_le_bytes(*b"MKIM");
+const MAGIC: u16 = u16::from_le_bytes(*b"MK");
 const VERSION: u16 = 1;
-pub(crate) const HEADER_WORDS: usize = 8;
+const HEADER_WORDS: usize = 8;
+const HEADER_BYTES: usize = HEADER_WORDS * 8;
+/// Words of the header that belong to the structure.
+const GEOMETRY_WORDS: usize = 4;
 const HEADER_SEED: u64 = 0x6D6F_756B_6C69_6221;
-
-/// Which structure an image holds (stored in the header, checked on open).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u16)]
-pub(crate) enum ImageKind {
-    EliasFano = 1,
-    STreeU32 = 2,
-    STreeU64 = 3,
-    Strata = 4,
-}
+const _: () = assert!(HEADER_BYTES == IMAGE_ALIGN);
 
 /// Why an image could not be opened or did not verify.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +133,10 @@ pub enum ImageError {
     UnsupportedVersion,
     /// The payload does not match its checksum.
     ChecksumMismatch,
+    /// The keys of this filter were hashed differently from how this CPU or version of `mouklib`
+    /// hashes them, so it would miss keys. Filters built from hashes that you computed are
+    /// portable.
+    HasherMismatch,
     /// Images are little-endian and are not readable on this big-endian target.
     UnsupportedTarget,
 }
@@ -105,6 +150,7 @@ impl fmt::Display for ImageError {
             Self::WrongKind => "image holds a different structure",
             Self::UnsupportedVersion => "image uses an unsupported format version",
             Self::ChecksumMismatch => "image payload does not match its checksum",
+            Self::HasherMismatch => "filter was built with a different key hasher",
             Self::UnsupportedTarget => "images are little-endian only",
         })
     }
@@ -122,19 +168,29 @@ impl From<ImageError> for io::Error {
 // SharedSlice: one read-only slice type for heap-built and mapped sections
 // ============================================================================
 
-/// Types for which every bit pattern is a valid value and which have no padding.
+/// Plain data: types for which every bit pattern is a valid value and which have no padding.
+///
+/// Implemented for fixed-width integers, floats, and arrays of plain data.
 ///
 /// # Safety
-/// Implementors must be inhabited by every bit pattern, padding-free, and `Send + Sync`.
-pub(crate) unsafe trait Pod: Copy + Send + Sync + 'static {}
-// SAFETY: plain integers.
-unsafe impl Pod for u8 {}
-// SAFETY: plain integers.
-unsafe impl Pod for u64 {}
+/// Every bit pattern of the type must be a valid value, and it must have no padding bytes. Give
+/// structs `#[repr(C)]`, or their layout may change with the compiler.
+pub unsafe trait Pod: Copy + Send + Sync + 'static {}
 
-/// Immutable slice that is either an owned heap allocation or a window into an [`Image`].
-/// Derefs with the cost of a `Box<[T]>`; cloning shares the backing storage.
-pub(crate) struct SharedSlice<T: Pod> {
+macro_rules! pod {
+    ($($t:ty)*) => {$(
+        // SAFETY: a fixed-width integer or float.
+        unsafe impl Pod for $t {}
+    )*};
+}
+pod!(u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64);
+// SAFETY: arrays add no padding between or after their elements.
+unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
+
+/// Immutable slice that is either an owned `Vec` or a window into an [`Image`].
+///
+/// Reading costs the same as from a `Box<[T]>`. Cloning is $O(1)$ and shares the storage.
+pub struct SharedSlice<T: Pod> {
     ptr: NonNull<T>,
     len: usize,
     owner: Option<Arc<dyn Any + Send + Sync>>,
@@ -146,8 +202,43 @@ unsafe impl<T: Pod> Send for SharedSlice<T> {}
 unsafe impl<T: Pod> Sync for SharedSlice<T> {}
 
 impl<T: Pod> SharedSlice<T> {
-    pub(crate) const fn empty() -> Self {
+    /// A slice without elements.
+    pub const fn empty() -> Self {
         Self { ptr: NonNull::dangling(), len: 0, owner: None }
+    }
+}
+
+impl<T: Pod> Default for SharedSlice<T> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<T: Pod + PartialEq> PartialEq for SharedSlice<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl<T: Pod + Eq> Eq for SharedSlice<T> {}
+
+impl<T: Pod> Mappable for SharedSlice<T> {
+    const KIND: [u8; 4] = *b"LIST";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        out.word(self.len as u64);
+        out.word(size_of::<T>() as u64);
+        out.slice(self);
+    }
+
+    /// Fails with [`ImageError::WrongKind`] if the elements have a different size. Other
+    /// differences between element types are not detected.
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let len = from.size()?;
+        if from.size()? != size_of::<T>() {
+            return Err(ImageError::WrongKind);
+        }
+        from.slice(len)
     }
 }
 
@@ -186,9 +277,9 @@ impl<T: Pod> fmt::Debug for SharedSlice<T> {
 
 /// View a `Pod` slice as bytes.
 #[inline]
-pub(crate) fn bytes_of<T: Pod>(s: &[T]) -> &[u8] {
+fn bytes_of<T: Pod>(s: &[T]) -> &[u8] {
     // SAFETY: `Pod` types are padding-free, so every byte is initialized.
-    unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), core::mem::size_of_val(s)) }
+    unsafe { core::slice::from_raw_parts(s.as_ptr().cast(), size_of_val(s)) }
 }
 
 // ============================================================================
@@ -309,8 +400,10 @@ impl Image {
         Ok(())
     }
 
-    /// `count` values of `T` at byte offset `offset`, or `None` if out of bounds or misaligned.
-    pub(crate) fn section<T: Pod>(&self, offset: usize, count: usize) -> Option<SharedSlice<T>> {
+    /// `count` values of `T` at byte offset `offset`, sharing the storage of this image, or `None`
+    /// if they are out of bounds or misaligned. Use it to read files in formats other than
+    /// `mouklib`'s in place.
+    pub fn section<T: Pod>(&self, offset: usize, count: usize) -> Option<SharedSlice<T>> {
         let end = count.checked_mul(size_of::<T>())?.checked_add(offset)?;
         if end > self.data.len {
             return None;
@@ -323,109 +416,250 @@ impl Image {
         Some(SharedSlice { ptr, len: count, owner: self.data.owner.clone() })
     }
 
-    /// Check the header and return `(geometry, total image length)`.
-    pub(crate) fn open_header(&self, kind: ImageKind) -> Result<([u64; 4], usize), ImageError> {
-        if cfg!(target_endian = "big") {
-            return Err(ImageError::UnsupportedTarget);
-        }
-        if !self.data.ptr.as_ptr().addr().is_multiple_of(IMAGE_ALIGN) {
-            return Err(ImageError::Misaligned);
-        }
-        let h = self.section::<u64>(0, HEADER_WORDS).ok_or(ImageError::Truncated)?;
-        if h[0] as u32 != MAGIC || h[7] != header_checksum(&h[..7]) {
-            return Err(ImageError::BadHeader);
-        }
-        if (h[0] >> 32) as u16 != VERSION {
-            return Err(ImageError::UnsupportedVersion);
-        }
-        if (h[0] >> 48) as u16 != kind as u16 {
-            return Err(ImageError::WrongKind);
-        }
-        let total = usize::try_from(h[1]).map_err(|_| ImageError::Truncated)?;
-        if total > self.data.len {
-            return Err(ImageError::Truncated);
-        }
-        Ok(([h[3], h[4], h[5], h[6]], total))
+    /// Check the payload of the structure that starts this image against its checksum.
+    ///
+    /// This reads all of it, including nested structures. Opening a structure does not.
+    pub fn verify(&self) -> Result<(), ImageError> {
+        self.verify_first().map(drop)
+    }
+
+    /// The same, returning the length of the structure in bytes.
+    fn verify_first(&self) -> Result<usize, ImageError> {
+        let header = Header::read(self)?;
+        let mut sum = Checksum::new();
+        sum.update(&self.data[HEADER_BYTES..header.total]);
+        if sum.finish() == header.checksum { Ok(header.total) } else { Err(ImageError::ChecksumMismatch) }
     }
 }
 
-/// Sections of an image laid out back to back, each starting on a 64-byte boundary.
-pub(crate) struct Sections<'a> {
+// ============================================================================
+// Mappable
+// ============================================================================
+
+/// A structure that can be written to a file and used there **in place**.
+///
+/// Implementations name the contents of the structure once in each direction; the header, checksum,
+/// alignment and size checks are taken care of. See the [module documentation](self) for an example.
+pub trait Mappable: Sized {
+    /// Identifies the type in a file. Use at least one lower-case letter, since `mouklib` uses
+    /// none, and change it when you change what [`Mappable::store`] writes.
+    const KIND: [u8; 4];
+
+    /// Add the contents: up to four words, and any number of arrays and nested structures.
+    fn store<'a>(&'a self, out: &mut Store<'a>);
+
+    /// Take the contents in the order in which [`Mappable::store`] added them. The words are
+    /// covered by a checksum, but **what the arrays hold may be damaged**.
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError>;
+
+    /// Write this structure as an [image](self) and return its length in bytes, which is a multiple
+    /// of [`IMAGE_ALIGN`].
+    fn write_image(&self, w: &mut dyn Write) -> io::Result<u64> {
+        if cfg!(target_endian = "big") {
+            return Err(ImageError::UnsupportedTarget.into());
+        }
+        let (header, parts) = image_of(self);
+        w.write_all(&header)?;
+        for part in &parts {
+            w.write_all(part)?;
+            w.write_all(&[0; IMAGE_ALIGN][..padding(part)])?;
+        }
+        Ok(image_len(&parts) as u64)
+    }
+
+    /// Open the structure that starts `image` in place. Only the header is read, unless noted
+    /// otherwise.
+    fn from_image(image: &Image) -> Result<Self, ImageError> {
+        open_first(image).map(|(value, _)| value)
+    }
+}
+
+/// Collects the contents of a structure. See [`Mappable::store`].
+pub struct Store<'a> {
+    words: [u64; GEOMETRY_WORDS],
+    used: usize,
+    parts: Vec<Cow<'a, [u8]>>,
+}
+
+impl<'a> Store<'a> {
+    /// Add a small value, kept in the header.
+    ///
+    /// # Panics
+    /// Panics if it is the fifth.
+    pub fn word(&mut self, word: u64) {
+        assert!(self.used < GEOMETRY_WORDS, "the header has room for {GEOMETRY_WORDS} words");
+        self.words[self.used] = word;
+        self.used += 1;
+    }
+
+    /// Add an array. Its length is not recorded: add it as a word unless it follows from others.
+    pub fn slice<T: Pod>(&mut self, slice: &'a [T]) {
+        self.parts.push(Cow::Borrowed(bytes_of(slice)));
+    }
+
+    /// Add another structure.
+    pub fn nested<M: Mappable>(&mut self, value: &'a M) {
+        let (header, parts) = image_of(value);
+        self.parts.push(Cow::Owned(header));
+        self.parts.extend(parts);
+    }
+}
+
+/// Hands out the contents of a structure. See [`Mappable::load`].
+pub struct Load<'a> {
     image: &'a Image,
+    words: [u64; GEOMETRY_WORDS],
+    used: usize,
     offset: usize,
     end: usize,
 }
 
-impl<'a> Sections<'a> {
-    pub(crate) fn new(image: &'a Image, total: usize) -> Self {
-        Self { image, offset: HEADER_WORDS * 8, end: total }
+impl Load<'_> {
+    /// The next word.
+    ///
+    /// # Panics
+    /// Panics if it is the fifth.
+    pub fn word(&mut self) -> Result<u64, ImageError> {
+        self.used += 1;
+        Ok(self.words[self.used - 1])
     }
 
-    pub(crate) fn next<T: Pod>(&mut self, count: usize) -> Result<SharedSlice<T>, ImageError> {
-        let s = self.image.section::<T>(self.offset, count).ok_or(ImageError::Truncated)?;
-        self.offset = (self.offset + count * size_of::<T>()).next_multiple_of(IMAGE_ALIGN);
-        if self.offset > self.end { Err(ImageError::Truncated) } else { Ok(s) }
+    /// The next word, which must fit a `usize`.
+    pub fn size(&mut self) -> Result<usize, ImageError> {
+        usize::try_from(self.word()?).map_err(|_| ImageError::BadHeader)
     }
 
-    /// Every byte must be accounted for.
-    pub(crate) fn finish(self) -> Result<(), ImageError> {
-        if self.offset == self.end { Ok(()) } else { Err(ImageError::BadHeader) }
+    /// The next array, which has `len` elements.
+    pub fn slice<T: Pod>(&mut self, len: usize) -> Result<SharedSlice<T>, ImageError> {
+        const { assert!(size_of::<T>() != 0 && align_of::<T>() <= IMAGE_ALIGN) };
+        let s = self.image.section::<T>(self.offset, len).ok_or(ImageError::Truncated)?;
+        self.advance(size_of_val(&s[..]))?;
+        Ok(s)
+    }
+
+    /// The next structure.
+    pub fn nested<M: Mappable>(&mut self) -> Result<M, ImageError> {
+        let rest = self.image.slice(self.offset..self.end).ok_or(ImageError::Truncated)?;
+        let (value, len) = open_first(&rest)?;
+        self.advance(len)?;
+        Ok(value)
+    }
+
+    fn advance(&mut self, bytes: usize) -> Result<(), ImageError> {
+        self.offset = (self.offset + bytes).next_multiple_of(IMAGE_ALIGN);
+        if self.offset > self.end { Err(ImageError::Truncated) } else { Ok(()) }
     }
 }
 
-fn header_checksum(words: &[u64]) -> u64 {
-    hash_bytes_seeded(bytes_of(words), HEADER_SEED)
+/// Open the structure at the start of `image` and return it with its length in bytes.
+fn open_first<M: Mappable>(image: &Image) -> Result<(M, usize), ImageError> {
+    let h = Header::read(image)?;
+    if h.kind != M::KIND {
+        return Err(ImageError::WrongKind);
+    }
+    let mut from = Load { image, words: h.words, used: 0, offset: HEADER_BYTES, end: h.total };
+    let value = M::load(&mut from)?;
+    // Everything must be accounted for.
+    let done = from.offset == from.end && h.words[from.used..].iter().all(|&w| w == 0);
+    if done { Ok((value, h.total)) } else { Err(ImageError::BadHeader) }
 }
 
-fn payload_checksum(sections: &[&[u8]]) -> u64 {
-    // Chained by section: the seed carries everything before it.
-    sections.iter().fold(HEADER_SEED, |seed, s| hash_bytes_seeded(s, seed))
+struct Header {
+    kind: [u8; 4],
+    /// Length of the image, including the header.
+    total: usize,
+    checksum: u64,
+    words: [u64; GEOMETRY_WORDS],
 }
 
-pub(crate) fn header(kind: ImageKind, geometry: [u64; 4], sections: &[&[u8]]) -> [u64; 8] {
-    let total = image_len(sections);
+impl Header {
+    fn read(image: &Image) -> Result<Self, ImageError> {
+        if cfg!(target_endian = "big") {
+            return Err(ImageError::UnsupportedTarget);
+        }
+        if !image.data.ptr.as_ptr().addr().is_multiple_of(IMAGE_ALIGN) {
+            return Err(ImageError::Misaligned);
+        }
+        let h = image.section::<u64>(0, HEADER_WORDS).ok_or(ImageError::Truncated)?;
+        if h[0] as u16 != MAGIC || h[7] != hash_bytes_seeded(bytes_of(&h[..7]), HEADER_SEED) {
+            return Err(ImageError::BadHeader);
+        }
+        if (h[0] >> 16) as u16 != VERSION {
+            return Err(ImageError::UnsupportedVersion);
+        }
+        let total = usize::try_from(h[1]).map_err(|_| ImageError::Truncated)?;
+        if total > image.data.len {
+            return Err(ImageError::Truncated);
+        }
+        if total < HEADER_BYTES || !total.is_multiple_of(IMAGE_ALIGN) {
+            return Err(ImageError::BadHeader);
+        }
+        let kind = ((h[0] >> 32) as u32).to_le_bytes();
+        Ok(Self { kind, total, checksum: h[2], words: [h[3], h[4], h[5], h[6]] })
+    }
+}
+
+/// The header of `value`, and the parts that follow it, each to be padded to [`IMAGE_ALIGN`].
+fn image_of<M: Mappable>(value: &M) -> (Vec<u8>, Vec<Cow<'_, [u8]>>) {
+    let mut out = Store { words: [0; GEOMETRY_WORDS], used: 0, parts: Vec::new() };
+    value.store(&mut out);
+    let mut sum = Checksum::new();
+    out.parts.iter().for_each(|p| sum.update(p));
+
     let mut h = [0u64; HEADER_WORDS];
-    h[0] = MAGIC as u64 | (VERSION as u64) << 32 | (kind as u64) << 48;
-    h[1] = total as u64;
-    h[2] = payload_checksum(sections);
-    h[3..7].copy_from_slice(&geometry);
-    h[7] = header_checksum(&h[..7]);
-    h
+    h[0] = MAGIC as u64 | (VERSION as u64) << 16 | (u32::from_le_bytes(M::KIND) as u64) << 32;
+    h[1] = image_len(&out.parts) as u64;
+    h[2] = sum.finish();
+    h[3..7].copy_from_slice(&out.words);
+    h[7] = hash_bytes_seeded(bytes_of(&h[..7]), HEADER_SEED);
+    (bytes_of(&h).to_vec(), out.parts)
 }
 
-pub(crate) fn image_len(sections: &[&[u8]]) -> usize {
-    HEADER_WORDS * 8 + sections.iter().map(|s| s.len().next_multiple_of(IMAGE_ALIGN)).sum::<usize>()
+fn padding(part: &[u8]) -> usize {
+    part.len().next_multiple_of(IMAGE_ALIGN) - part.len()
 }
 
-/// Write header and sections, zero-padding each section to [`IMAGE_ALIGN`]. Returns the length.
-pub(crate) fn write_image(
-    w: &mut dyn Write,
-    kind: ImageKind,
-    geometry: [u64; 4],
-    sections: &[&[u8]],
-) -> io::Result<u64> {
-    if cfg!(target_endian = "big") {
-        return Err(ImageError::UnsupportedTarget.into());
+fn image_len(parts: &[Cow<'_, [u8]>]) -> usize {
+    HEADER_BYTES + parts.iter().map(|p| p.len() + padding(p)).sum::<usize>()
+}
+
+/// Four lanes of multiply-and-fold, like [`hash_bytes_seeded`], but over any number of parts, each
+/// padded with zeros to whole lines.
+struct Checksum([u64; 4]);
+
+impl Checksum {
+    const LANES: [u64; 4] =
+        [0x9E37_79B9_7F4A_7C15, 0xD1B5_4A32_D192_ED03, 0xABC9_8388_FB8F_AC03, 0x8CB9_2BA7_2F3D_8DD7];
+
+    fn new() -> Self {
+        Self(Self::LANES)
     }
-    w.write_all(bytes_of(&header(kind, geometry, sections)))?;
-    for s in sections {
-        w.write_all(s)?;
-        w.write_all(&[0u8; IMAGE_ALIGN][..s.len().next_multiple_of(IMAGE_ALIGN) - s.len()])?;
-    }
-    Ok(image_len(sections) as u64)
-}
 
-/// Compare the payload with the checksum the structure was opened with.
-pub(crate) fn verify(expected: Option<u64>, sections: &[&[u8]]) -> Result<(), ImageError> {
-    match expected {
-        Some(sum) if sum != payload_checksum(sections) => Err(ImageError::ChecksumMismatch),
-        _ => Ok(()),
+    fn update(&mut self, part: &[u8]) {
+        let (lines, tail) = part.as_chunks::<IMAGE_ALIGN>();
+        // A local copy keeps the lanes in registers.
+        let mut lanes = self.0;
+        lines.iter().for_each(|l| Self::line(&mut lanes, l));
+        if !tail.is_empty() {
+            let mut last = [0; IMAGE_ALIGN];
+            last[..tail.len()].copy_from_slice(tail);
+            Self::line(&mut lanes, &last);
+        }
+        self.0 = lanes;
     }
-}
 
-/// Payload checksum recorded in a header that [`Image::open_header`] already accepted.
-pub(crate) fn recorded_checksum(image: &Image) -> Option<u64> {
-    image.section::<u64>(0, HEADER_WORDS).map(|h| h[2])
+    #[inline(always)]
+    fn line(lanes: &mut [u64; 4], line: &[u8; IMAGE_ALIGN]) {
+        let words = line.as_chunks::<8>().0;
+        for i in 0..4 {
+            let (a, b) = (u64::from_le_bytes(words[2 * i]), u64::from_le_bytes(words[2 * i + 1]));
+            lanes[i] = mum(a ^ Self::LANES[i], b ^ lanes[i]);
+        }
+    }
+
+    fn finish(self) -> u64 {
+        self.0.iter().fold(HEADER_SEED, |h, &lane| mum(h ^ lane, Self::LANES[1]))
+    }
 }
 
 /// Create or replace the file at `path` atomically and durably.

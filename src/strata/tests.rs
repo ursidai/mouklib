@@ -1,4 +1,5 @@
 use super::*;
+use crate::image::Image;
 use std::collections::BTreeSet;
 
 struct Rng(u64);
@@ -73,14 +74,33 @@ fn shapes() -> Vec<(&'static str, Vec<u32>)> {
     v
 }
 
+fn both_layouts() -> impl Iterator<Item = ((&'static str, Vec<u32>), Layout)> {
+    shapes().into_iter().flat_map(|s| [Layout::Strata, Layout::Sliced].map(|l| (s.clone(), l)))
+}
+
 fn on(set: &StrataBitmap, backend: Backend) -> StrataBitmap {
     StrataBitmap { backend, ..set.clone() }
 }
 
 #[test]
-fn every_backend_matches_a_sorted_vec() {
+fn strata_match_a_sorted_vec() {
+    every_backend_matches_a_sorted_vec(Layout::Strata, Layout::Strata);
+}
+
+#[test]
+fn slices_match_a_sorted_vec() {
+    every_backend_matches_a_sorted_vec(Layout::Sliced, Layout::Sliced);
+}
+
+#[test]
+fn slices_match_strata() {
+    every_backend_matches_a_sorted_vec(Layout::Sliced, Layout::Strata);
+}
+
+fn every_backend_matches_a_sorted_vec(left: Layout, right: Layout) {
     let shapes = shapes();
-    let built: Vec<_> = shapes.iter().map(|(_, v)| StrataBitmap::from_sorted(v)).collect();
+    let build = |l| shapes.iter().map(|(_, v)| StrataBitmap::with_layout(v, l)).collect();
+    let (built, rights): (Vec<_>, Vec<_>) = (build(left), build(right));
     let mut r = Rng(9);
     for backend in Backend::all() {
         for ((name, v), s) in shapes.iter().zip(&built) {
@@ -97,7 +117,7 @@ fn every_backend_matches_a_sorted_vec() {
         }
         for ((na, va), a) in shapes.iter().zip(&built) {
             let a = on(a, backend);
-            for ((nb, vb), b) in shapes.iter().zip(&built) {
+            for ((nb, vb), b) in shapes.iter().zip(&rights) {
                 let want: Vec<u32> = va.iter().copied().filter(|x| vb.binary_search(x).is_ok()).collect();
                 assert_eq!(a.intersection_len(b), want.len(), "{na} & {nb} {backend:?}");
                 let mut got = vec![42];
@@ -116,7 +136,8 @@ fn set_algebra_matches_btreeset() {
     let shapes = shapes();
     for i in 0..shapes.len() {
         let (a, b) = (&shapes[i].1, &shapes[(i * 5 + 3) % shapes.len()].1);
-        let (sa, sb) = (StrataBitmap::from_sorted(a), StrataBitmap::from_sorted(b));
+        let (sa, sb) = (StrataBitmap::with_layout(a, Layout::Sliced), StrataBitmap::from_sorted(b));
+        assert_eq!((sa.union(&sb).layout(), sb.union(&sa).layout()), (sa.layout(), sb.layout()));
         let (ta, tb): (BTreeSet<u32>, BTreeSet<u32>) = (a.iter().copied().collect(), b.iter().copied().collect());
         assert!(sa.union(&sb).iter().eq(ta.union(&tb).copied()));
         assert!(sa.difference(&sb).iter().eq(ta.difference(&tb).copied()));
@@ -133,8 +154,8 @@ fn set_algebra_matches_btreeset() {
 #[test]
 fn retain_keeps_order_and_duplicates() {
     let mut r = Rng(5);
-    for (name, v) in shapes() {
-        let s = StrataBitmap::from_sorted(&v);
+    for ((name, v), layout) in both_layouts() {
+        let s = StrataBitmap::with_layout(&v, layout);
         let mut input = Vec::new();
         for _ in 0..30 {
             let chunk = if v.is_empty() {
@@ -170,8 +191,8 @@ fn every_container_kind_is_exercised() {
     let (mut light, mut masked) = (false, BTreeSet::new());
     // Deepest narrow and 256-lane node of each chunk number.
     let mut depths = [[0; 2]; 256];
-    for (_, v) in shapes() {
-        let s = StrataBitmap::from_sorted(&v);
+    for ((_, v), layout) in both_layouts() {
+        let s = StrataBitmap::with_layout(&v, layout);
         for i in 0..s.spans {
             let span = s.span(i).unwrap();
             light |= span.light.n > 0;
@@ -191,7 +212,7 @@ fn every_container_kind_is_exercised() {
     assert!(depths.iter().any(|d| d[0] * d[1] >= SIFT_DEEP as u64));
     assert_eq!(
         kinds,
-        BTreeSet::from([KIND_LANES, KIND_BLOCKS, KIND_RAW, KIND_RUNS, KIND_NARROW])
+        BTreeSet::from([KIND_LANES, KIND_BLOCKS, KIND_RAW, KIND_RUNS, KIND_NARROW, KIND_SLICES])
     );
     assert_eq!(masked.len(), 2);
 }
@@ -201,18 +222,19 @@ fn damaged_payloads_are_memory_safe_and_detected() {
     let mut r = Rng(3);
     let shapes = shapes();
     let other = StrataBitmap::from_sorted(&shapes.last().unwrap().1);
-    for (name, v) in &shapes {
+    for ((name, v), layout) in both_layouts() {
         let mut bytes = Vec::new();
-        StrataBitmap::from_sorted(v).write_image(&mut bytes).unwrap();
-        for round in 0..60 {
+        StrataBitmap::with_layout(&v, layout).write_image(&mut bytes).unwrap();
+        for round in 0..40 {
             let mut bad = bytes.clone();
             for _ in 0..1 + round % 8 {
                 let span = if round % 2 == 0 { bad.len() - 64 } else { (bad.len() - 64).min(600) };
                 let at = 64 + r.below(span as u64) as usize;
                 bad[at] = r.next() as u8;
             }
-            let s = StrataBitmap::from_image(&Image::copy_from(&bad)).unwrap();
-            assert_eq!(s.verify_image().is_err(), bad != bytes, "{name}");
+            let image = Image::copy_from(&bad);
+            assert_eq!(image.verify().is_err(), bad != bytes, "{name}");
+            let s = StrataBitmap::from_image(&image).unwrap();
             for backend in Backend::all() {
                 // Any answer is acceptable; reading out of bounds is not.
                 let s = on(&s, backend);

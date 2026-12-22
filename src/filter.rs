@@ -13,6 +13,7 @@ use core::hash::Hash;
 
 use crate::amac::{AmacJob, DEFAULT_LANES, Step, run_amac_into, run_amac_vec};
 use crate::hash::{FastBuildHasher, hash_one, mix64};
+use crate::image::{ImageError, Load, Mappable, SharedSlice, Store};
 use crate::prefetch::prefetch_read_l1;
 
 // ============================================================================
@@ -322,6 +323,58 @@ impl FuseParams {
     }
 }
 
+/// Identifies how [`FastBuildHasher`] hashes keys here: long byte strings take a path that depends
+/// on the CPU. Never 0.
+fn hasher_id() -> u64 {
+    hash_one(&FastBuildHasher::new(), &(1u32, "mouklib", &[1u8; 200][..])) | 1
+}
+
+/// The fingerprints and what is needed to find them. Filters built from keys can only be opened
+/// where keys have the same hashes, and those built from hashes anywhere.
+macro_rules! impl_mappable {
+    ($filter:ident, $kind:expr) => {
+        impl Mappable for $filter {
+            const KIND: [u8; 4] = *$kind;
+
+            fn store<'a>(&'a self, out: &mut Store<'a>) {
+                out.word(self.params.seed);
+                out.word(self.params.segment_length as u64 | (self.len as u64) << 20);
+                out.word(self.params.segment_count_length as u64);
+                out.word(self.hasher);
+                out.slice(&self.fingerprints);
+            }
+
+            /// Fails with [`ImageError::HasherMismatch`] if the filter was built from keys on a CPU,
+            /// or with a version of this crate, that hashes keys differently.
+            fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+                let (seed, shape, slots, hasher) = (from.word()?, from.word()?, from.size()?, from.word()?);
+                let segment = shape as usize & ((1 << 20) - 1);
+                // These bound every index that `hash_triple` returns by the number of slots.
+                if !segment.is_power_of_two() || slots == 0 || slots % segment != 0 {
+                    return Err(ImageError::BadHeader);
+                }
+                if hasher != 0 && hasher != hasher_id() {
+                    return Err(ImageError::HasherMismatch);
+                }
+                let array_length = slots.checked_add(2 * segment).ok_or(ImageError::BadHeader)?;
+                Ok(Self {
+                    params: FuseParams {
+                        seed,
+                        segment_length: segment,
+                        segment_length_mask: segment - 1,
+                        segment_count_length: slots,
+                        array_length,
+                    },
+                    fingerprints: from.slice(array_length)?,
+                    len: (shape >> 20) as usize,
+                    hash_builder: FastBuildHasher::new(),
+                    hasher,
+                })
+            }
+        }
+    };
+}
+
 /// Core 3-wise Binary Fuse peeling engine shared by `BinaryFuse8` and `BinaryFuse16`.
 fn build_fuse_order(unique_hashes: &[u64]) -> (FuseParams, Vec<(u64, usize)>) {
     let n = unique_hashes.len();
@@ -433,10 +486,14 @@ fn fingerprint16(h: u64) -> u16 {
 #[derive(Clone, Debug)]
 pub struct BinaryFuse8 {
     params: FuseParams,
-    fingerprints: Box<[u8]>,
+    fingerprints: SharedSlice<u8>,
     len: usize,
     hash_builder: FastBuildHasher,
+    /// [`hasher_id`] if the keys were hashed here, or 0 if the caller provided hashes.
+    hasher: u64,
 }
+
+impl_mappable!(BinaryFuse8, b"BFU8");
 
 impl BinaryFuse8 {
     /// Construct from an arbitrary slice of keys (duplicates are handled automatically).
@@ -445,6 +502,7 @@ impl BinaryFuse8 {
         let mut hashes: Vec<u64> = keys.iter().map(|k| hash_one(&hash_builder, k)).collect();
         let mut f = Self::from_hashes(&mut hashes);
         f.hash_builder = hash_builder;
+        f.hasher = hasher_id();
         f
     }
 
@@ -469,9 +527,10 @@ impl BinaryFuse8 {
 
         Self {
             params,
-            fingerprints: fingerprints.into_boxed_slice(),
+            fingerprints: fingerprints.into(),
             len: n,
             hash_builder: FastBuildHasher::new(),
+            hasher: 0,
         }
     }
 
@@ -577,10 +636,14 @@ impl AmacJob for Fuse8ProbeJob<'_> {
 #[derive(Clone, Debug)]
 pub struct BinaryFuse16 {
     params: FuseParams,
-    fingerprints: Box<[u16]>,
+    fingerprints: SharedSlice<u16>,
     len: usize,
     hash_builder: FastBuildHasher,
+    /// [`hasher_id`] if the keys were hashed here, or 0 if the caller provided hashes.
+    hasher: u64,
 }
+
+impl_mappable!(BinaryFuse16, b"BF16");
 
 impl BinaryFuse16 {
     pub fn from_keys<K: Hash>(keys: &[K]) -> Self {
@@ -588,6 +651,7 @@ impl BinaryFuse16 {
         let mut hashes: Vec<u64> = keys.iter().map(|k| hash_one(&hash_builder, k)).collect();
         let mut f = Self::from_hashes(&mut hashes);
         f.hash_builder = hash_builder;
+        f.hasher = hasher_id();
         f
     }
 
@@ -609,9 +673,10 @@ impl BinaryFuse16 {
 
         Self {
             params,
-            fingerprints: fingerprints.into_boxed_slice(),
+            fingerprints: fingerprints.into(),
             len: n,
             hash_builder: FastBuildHasher::new(),
+            hasher: 0,
         }
     }
 

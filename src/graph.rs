@@ -26,6 +26,7 @@
 //! | [`DynamicDag`] | Incremental dependency graphs, plugin call-graph verification, recipe cycle checks, build DAGs | One-shot static toposort on a frozen graph |
 //! | [`dijkstra_radix`] | Non-negative `u64` edge-weighted shortest paths (routing, cable loss, grid pathfinding) | Negative weights or floating-point weights |
 
+use crate::image::{ImageError, Load, Mappable, SharedSlice, Store};
 use crate::ops;
 
 const NONE: u32 = u32::MAX;
@@ -68,9 +69,36 @@ const BLOCK_CAP: usize = 64;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsrGraph {
-    offsets: Vec<u32>,
-    neighbors: Vec<u32>,
-    weights: Option<Vec<u64>>,
+    offsets: SharedSlice<u32>,
+    neighbors: SharedSlice<u32>,
+    weights: Option<SharedSlice<u64>>,
+}
+
+impl Mappable for CsrGraph {
+    const KIND: [u8; 4] = *b"CSRG";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        out.word(self.offsets.len() as u64);
+        out.word(self.neighbors.len() as u64);
+        out.word(self.weights.is_some() as u64);
+        out.slice(&self.offsets);
+        out.slice(&self.neighbors);
+        if let Some(w) = &self.weights {
+            out.slice(w);
+        }
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let (offsets, edges, weighted) = (from.size()?, from.size()?, from.word()?);
+        if offsets == 0 || weighted > 1 {
+            return Err(ImageError::BadHeader);
+        }
+        Ok(Self {
+            offsets: from.slice(offsets)?,
+            neighbors: from.slice(edges)?,
+            weights: (weighted == 1).then(|| from.slice(edges)).transpose()?,
+        })
+    }
 }
 
 impl CsrGraph {
@@ -139,8 +167,8 @@ impl CsrGraph {
             new_offsets[u + 1] = neighbors.len() as u32;
         }
         Self {
-            offsets: new_offsets,
-            neighbors,
+            offsets: new_offsets.into(),
+            neighbors: neighbors.into(),
             weights: None,
         }
     }
@@ -186,9 +214,9 @@ impl CsrGraph {
             offsets[u + 1] = neighbors.len() as u32;
         }
         Self {
-            offsets,
-            neighbors,
-            weights: Some(weights),
+            offsets: offsets.into(),
+            neighbors: neighbors.into(),
+            weights: Some(weights.into()),
         }
     }
 
@@ -838,8 +866,8 @@ impl PackedGraph {
             offsets[u + 1] = neighbors.len() as u32;
         }
         CsrGraph {
-            offsets,
-            neighbors,
+            offsets: offsets.into(),
+            neighbors: neighbors.into(),
             weights: None,
         }
     }
