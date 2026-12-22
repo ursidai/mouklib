@@ -5,6 +5,7 @@
 
 mod bitmap;
 mod index;
+mod merge;
 mod store;
 
 use std::hint::black_box;
@@ -80,11 +81,12 @@ fn main() {
     {
         return index::row_process(rest);
     }
-    let sections: [(&str, fn()); 4] = [
+    let sections: [(&str, fn()); 5] = [
         ("bitmap", bitmap::operations),
         ("postings", bitmap::postings),
         ("index", index::run),
         ("store", store::run),
+        ("merge", merge::run),
     ];
     for (name, run) in sections {
         if args.is_empty() || args.iter().any(|a| a == name) {

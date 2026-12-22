@@ -1,7 +1,7 @@
 //! [`ProllyTree`]: History-independent cryptographic **Prolly B+ Tree** (Merkle Search Tree /
 //! Prolly Tree hybrid) with built-in zero-dependency **BLAKE3-256** Merkle hashing,
-//! $O(1)$ copy-on-write branching, $O(|\Delta| \log N)$ subtree-skipping `diff` &
-//! `three_way_merge`, and cryptographic inclusion proofs.
+//! $O(1)$ copy-on-write branching, $O(|\Delta| \log N)$ subtree-skipping `diff`, a
+//! `three_way_merge` that takes over whole subtrees, and cryptographic inclusion proofs.
 //!
 //! # History Independence (Unicity)
 //! Unlike standard B-trees whose internal node layout depends on insertion order, every level
@@ -13,9 +13,11 @@
 //! # Where It Shines
 //! - **O(1) Copy-on-Write Worktrees & Snapshots:** [`ProllyTree::branch`] clones a single
 //!   `Arc` root pointer in nanoseconds; mutations path-copy only $O(\log_B N)$ nodes.
-//! - **O(|Δ| log N) Diff & 3-Way Merge across Million-Entry Trees:** [`ProllyTree::diff`] and
-//!   [`ProllyTree::three_way_merge`] compare 32-byte BLAKE3 subtree hashes before descending,
-//!   skipping arbitrarily large unchanged subtrees in $O(1)$.
+//! - **O(|Δ| log N) Diff across Million-Entry Trees:** [`ProllyTree::diff`] compares 32-byte BLAKE3
+//!   subtree hashes before descending, skipping arbitrarily large unchanged subtrees in $O(1)$.
+//! - **Merges That Cost Their Overlap:** [`ProllyTree::three_way_merge`] takes over subtrees that
+//!   only one side changed, so merging a million changes with ten touches about ten paths.
+//!   [`ProllyTree::three_way_merge_with`] resolves conflicts with a function.
 //! - **Minimal WAN Metadata Sync & POSIX Dentries / Extents:** Ideal for syncing file trees,
 //!   4 KiB–256 KiB extent maps, and snapshot deltas across edge/cloud replicas.
 //! - **Versions on Disk:** [`ProllyStore`] keeps named versions in one file. Each node is stored
@@ -50,6 +52,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::hash::hash_bytes_seeded;
 
+mod merge;
 mod store;
 pub use store::{Commit, ProllyStore, ProllyStored, Version};
 
@@ -1124,69 +1127,52 @@ impl<V: ProllyValue> ProllyTree<V> {
         out
     }
 
-    /// 3-way merge of `ours` and `theirs` against common ancestor `base`.
+    /// Merge the changes that `ours` and `theirs` made to their common ancestor `base`.
     ///
-    /// Uses $O(|\Delta| \log N)$ subtree-skipping diffs on both sides and applies non-conflicting
-    /// mutations onto an $O(1)$ CoW branch of `ours`.
+    /// Where both changed a key in different ways, the merged tree keeps the value of `ours`, and
+    /// the key is listed in [`MergeResult::conflicts`]. Use [`ProllyTree::three_way_merge_with`] to
+    /// decide otherwise.
+    ///
+    /// Subtrees that only one side changed are taken over whole, so the cost follows the overlap of
+    /// the changes: merging a million changed keys with ten takes about ten paths from the root to
+    /// a leaf. In trees from a [`ProllyStore`], only these nodes are read. The result is the
+    /// canonical tree for its contents, with the fanout of `ours`.
     pub fn three_way_merge(base: &Self, ours: &Self, theirs: &Self) -> MergeResult<V> {
-        if base.root_hash() == theirs.root_hash() {
-            return MergeResult {
-                tree: ours.branch(),
-                conflicts: Vec::new(),
-            };
-        }
-        if base.root_hash() == ours.root_hash() {
-            return MergeResult {
-                tree: theirs.branch(),
-                conflicts: Vec::new(),
-            };
-        }
-
-        let diff_ours = base.diff(ours);
-        let diff_theirs = base.diff(theirs);
-
-        let mut merged = ours.branch();
         let mut conflicts = Vec::new();
+        let tree = Self::three_way_merge_with(base, ours, theirs, |conflict| {
+            let keep = conflict.ours.clone();
+            conflicts.push(conflict);
+            keep
+        });
+        MergeResult { tree, conflicts }
+    }
 
-        // Merge sorted diff lists in linear time O(|Δ_ours| + |Δ_theirs|).
-        let (mut i, mut j) = (0usize, 0usize);
-        while j < diff_theirs.len() {
-            let td = &diff_theirs[j];
-            let tk = diff_key(td);
-            while i < diff_ours.len() && diff_key(&diff_ours[i]) < tk {
-                i += 1;
-            }
-            if i < diff_ours.len() && diff_key(&diff_ours[i]) == tk {
-                let od = &diff_ours[i];
-                // Both sides touched `tk` — check if they made the identical change.
-                if od != td {
-                    conflicts.push(MergeConflict {
-                        key: tk.to_vec(),
-                        base: base.get(tk).cloned(),
-                        ours: ours.get(tk).cloned(),
-                        theirs: theirs.get(tk).cloned(),
-                    });
-                }
-                i += 1;
-                j += 1;
-            } else {
-                // Only `theirs` changed `tk` — apply cleanly onto `merged`.
-                match td {
-                    ProllyDiff::Added { key, new } | ProllyDiff::Modified { key, new, .. } => {
-                        merged.insert(key, new.clone());
-                    }
-                    ProllyDiff::Removed { key, .. } => {
-                        merged.remove(key);
-                    }
-                }
-                j += 1;
-            }
-        }
-
-        MergeResult {
-            tree: merged,
-            conflicts,
-        }
+    /// [`ProllyTree::three_way_merge`] with a rule for conflicts: `resolve` returns the value to
+    /// store under [`MergeConflict::key`], or `None` to leave the key out. It is called in ascending
+    /// key order, for keys that both sides changed to something different.
+    ///
+    /// ```
+    /// use mouklib::prolly::ProllyTree;
+    ///
+    /// let base: ProllyTree<u64> = ProllyTree::from_sorted([("a", 10), ("b", 20)], 4);
+    /// let (mut ours, mut theirs) = (base.branch(), base.branch());
+    /// ours.insert(b"a", 13);
+    /// theirs.insert(b"a", 15);
+    /// theirs.remove(b"b");
+    ///
+    /// // Counters: add up what both sides added.
+    /// let merged = ProllyTree::three_way_merge_with(&base, &ours, &theirs, |c| {
+    ///     Some(c.ours? + c.theirs? - c.base.unwrap_or(0))
+    /// });
+    /// assert_eq!(merged.iter(), [(&b"a"[..], &18)]);
+    /// ```
+    pub fn three_way_merge_with(
+        base: &Self,
+        ours: &Self,
+        theirs: &Self,
+        resolve: impl FnMut(MergeConflict<V>) -> Option<V>,
+    ) -> Self {
+        merge::merge(base, ours, theirs, resolve)
     }
 
     /// Generate a cryptographic BLAKE3-256 Merkle inclusion proof for `key`.
@@ -1696,15 +1682,6 @@ fn emit_all_added<V: Clone>(node: &ProllyNode<V>, out: &mut Vec<ProllyDiff<V>>) 
                 emit_all_added(&c.child, out);
             }
         }
-    }
-}
-
-#[inline]
-fn diff_key<V>(d: &ProllyDiff<V>) -> &[u8] {
-    match d {
-        ProllyDiff::Added { key, .. }
-        | ProllyDiff::Removed { key, .. }
-        | ProllyDiff::Modified { key, .. } => key,
     }
 }
 

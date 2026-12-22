@@ -2040,6 +2040,93 @@ fn prolly_tree_blake3_vectors_history_independence_diff_merge_and_proofs() {
     ref_base.clear();
 }
 
+/// The merged tree is the canonical tree of the merged contents, whatever both sides did.
+#[test]
+fn prolly_merge_matches_a_model() {
+    use mouklib::prolly::{MergeConflict, ProllyTree};
+    type Model = BTreeMap<Vec<u8>, u64>;
+    let mut rng = Rng::new(0x3A);
+    let tree = |m: &Model, bits| ProllyTree::from_sorted(m.iter().map(|(k, &v)| (k, v)), bits);
+    for round in 0..3_000u64 {
+        let n = [0, 1, 6, 60, 700][rng.next_usize(5)];
+        let bits = 2 + rng.next_usize(3) as u32;
+        let space = 1 + 2 * n + rng.next_usize(20);
+        let key = |i: usize| (i as u32).to_be_bytes().to_vec();
+        let base: Model = (0..n).map(|_| (key(rng.next_usize(space)), rng.next_u64() % 4)).collect();
+        let mut edit = |scattered: usize| {
+            let mut m = base.clone();
+            for _ in 0..scattered {
+                let k = key(rng.next_usize(space + 5));
+                if rng.next_usize(2) == 0 {
+                    m.remove(&k);
+                } else {
+                    m.insert(k, rng.next_u64() % 4);
+                }
+            }
+            // A whole range replaced, dropped, or appended.
+            let (at, len) = (rng.next_usize(space + 5), rng.next_usize(space + 5));
+            match rng.next_usize(6) {
+                0 => m.retain(|k, _| *k < key(at) || *k >= key(at + len)),
+                1 => m.extend((at..at + len).map(|i| (key(i), 9))),
+                2 => m.extend((0..len).map(|i| (key(space + 10 + i), 7))),
+                _ => {}
+            }
+            m
+        };
+        let sizes = [0, 1, 3, 40];
+        let (few, many) = (sizes[round as usize % 4], sizes[round as usize / 4 % 4]);
+        let (ours, theirs) = (edit(few), edit(many));
+
+        let mut merged = Model::new();
+        let mut conflicts = Vec::new();
+        let keys: std::collections::BTreeSet<_> =
+            base.keys().chain(ours.keys()).chain(theirs.keys()).collect();
+        for k in keys {
+            let [b, o, t] = [&base, &ours, &theirs].map(|m| m.get(k).copied());
+            let v = if o == t || b == t {
+                o
+            } else if b == o {
+                t
+            } else {
+                conflicts.push(MergeConflict { key: k.clone(), base: b, ours: o, theirs: t });
+                o
+            };
+            if let Some(v) = v {
+                merged.insert(k.clone(), v);
+            }
+        }
+
+        // Another fanout on one side only prevents the sharing of nodes.
+        let other = if round % 5 == 0 { bits + 1 } else { bits };
+        let (tb, to, tt) = (tree(&base, bits), tree(&ours, bits), tree(&theirs, other));
+        let result = ProllyTree::three_way_merge(&tb, &to, &tt);
+        assert_eq!(result.conflicts, conflicts, "round {round}");
+        assert_eq!(result.tree.root_hash(), tree(&merged, bits).root_hash(), "round {round}");
+        assert_eq!((result.tree.len(), result.tree.height()), (merged.len(), tree(&merged, bits).height()));
+        let entries: Vec<_> = merged.iter().map(|(k, v)| (&k[..], v)).collect();
+        assert_eq!(result.tree.iter(), entries);
+
+        // Resolving every conflict in favour of theirs, or by dropping the key.
+        let theirs_win = ProllyTree::three_way_merge_with(&tb, &to, &tt, |c| c.theirs);
+        let mut seen = 0;
+        let dropped = ProllyTree::three_way_merge_with(&tb, &to, &tt, |_| {
+            seen += 1;
+            None
+        });
+        assert_eq!(seen, conflicts.len());
+        let (mut a, mut b) = (merged.clone(), merged);
+        for c in conflicts {
+            b.remove(&c.key);
+            match c.theirs {
+                Some(v) => drop(a.insert(c.key, v)),
+                None => drop(a.remove(&c.key)),
+            }
+        }
+        assert_eq!(theirs_win.root_hash(), tree(&a, bits).root_hash());
+        assert_eq!(dropped.root_hash(), tree(&b, bits).root_hash());
+    }
+}
+
 /// Keys of every length around the longest one that a node stores in place, 22 bytes.
 #[test]
 fn prolly_tree_keys_of_all_lengths() {

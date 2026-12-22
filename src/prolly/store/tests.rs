@@ -229,6 +229,34 @@ fn only_touched_nodes_are_read() {
     assert_eq!(merged.tree.root_hash(), b.root_hash());
 }
 
+/// However much one side changed, a merge reads and writes only around what the other changed.
+#[test]
+fn merges_touch_only_overlapping_changes() {
+    let dir = Dir::new("merge");
+    let mut s = ProllyStore::open(dir.file()).unwrap();
+    let base = tree_of(50_000, 4);
+    let (mut ours, mut theirs) = (base.branch(), base.branch());
+    for i in (0..50_000).step_by(7) {
+        ours.insert(&key(i), b"ours".to_vec());
+    }
+    theirs.insert(&key(20_002), b"theirs".to_vec());
+    theirs.remove(&key(40_003));
+    for (name, tree) in [("base", &base), ("ours", &ours), ("theirs", &theirs)] {
+        s.commit(name, tree).unwrap();
+    }
+    let [b, o, t] = ["base", "ours", "theirs"].map(|n| s.checkout(n).unwrap().unwrap());
+    let merged = ProllyTree::three_way_merge(&b, &o, &t);
+    let read = [&b, &o, &t].map(loaded);
+    assert!(read.iter().sum::<usize>() < 60, "{read:?}");
+    let commit = s.commit("merged", &merged.tree).unwrap();
+    assert!(commit.nodes < 20, "{commit:?}");
+
+    ours.insert(&key(20_002), b"theirs".to_vec());
+    ours.remove(&key(40_003));
+    assert_eq!(merged.conflicts, []);
+    same(&merged.tree, &ours);
+}
+
 #[test]
 fn trees_outlive_compaction_and_the_store() {
     let dir = Dir::new("outlive");

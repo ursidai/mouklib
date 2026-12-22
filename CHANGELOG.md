@@ -10,11 +10,13 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `image::{Bundle, BundleWriter}`: many structures in one file, found by key.
 - `strata::StrataBitmap`: immutable compressed `u32` set that stores Elias-Fano suffixes transposed, so that SIMD intersects 64 buckets at a time on the compressed form. AVX-512 VBMI2, AVX2, and portable kernels; faster than CRoaring on real queries with either of the first two. `Layout::Sliced` is for clustered values.
 - `prolly::{ProllyStore, ProllyStored, Commit, Version}`: named `ProllyTree` versions in one crash-safe file. Nodes are stored once by hash, commits append only changed nodes, and checked-out trees read nodes when they are first used.
+- `prolly::ProllyTree::three_way_merge_with`: a three-way merge that resolves conflicts with a function.
 - `benches/storage`: comparison with CRoaring, `roaring`, `sux`, `prolly-map`, and `redb`. Results are in the README.
 - `benches/postings`: `StrataBitmap` against sliced indexes, compressed tries, partitioned Elias-Fano, and Roaring on MS MARCO posting lists and queries.
 
 ### Changed
 
+- `ProllyTree::three_way_merge` walks all three trees at once and takes over subtrees that only one side changed, instead of applying their changes one by one: 6× to 390× faster on 1M entries. The result is the same.
 - `ProllyTree` stores keys of up to 22 bytes in place and prefetches nodes: `get` is 2× faster on 1M entries and about 10% faster on 50k, `insert` about 12% faster. A full `iter` takes about 0.6 ns more per entry.
 
 ### Fixed

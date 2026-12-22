@@ -32,7 +32,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 | `mouklib::strata` | `StrataBitmap` | **Transposed Elias-Fano Bitmap**: immutable compressed `u32` set, intersected 64 buckets per instruction without decompressing. **9%–59% smaller than Roaring** on random sets below one value in 16, **41%–58%** on clustered ones |
 | `mouklib::image` | `Mappable`, `Image`, `Bundle`, `SharedSlice`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, `StrataBitmap`, `PgmIndex`, `BinaryFuse8`, `BinaryFuse16`, `GrafiteFilter`, `CsrGraph`, `AliasTable`, plain arrays, and your own `Mappable` types are queried in place from a memory-mapped file, one or many per file. Opening takes about 0.1 ms at any size and allocates nothing |
-| `mouklib::prolly` | `ProllyTree`, `ProllyStore`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()` & `three_way_merge()`, Merkle inclusion proofs. `ProllyStore` keeps versions in one crash-safe file and writes only changed nodes |
+| `mouklib::prolly` | `ProllyTree`, `ProllyStore`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()`, `three_way_merge()` that takes over whole subtrees, Merkle inclusion proofs. `ProllyStore` keeps versions in one crash-safe file and writes only changed nodes |
 | `mouklib::cow_btree` | `CowBTreeMap` | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`, right-biased splits, vectorized intra-node scan): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes (**394× faster than `Arc<BTreeMap>`**), **1.23× faster lookups & 1.49× faster sorted batch writes than `imbl::OrdMap`**, **2.03× faster lookups than `std::BTreeMap`** |
 
 ### Dynamic Graphs, Dynamic Trees & Graph Kernels
@@ -317,6 +317,18 @@ These keys are evenly spread, which suits `PgmIndex`: its 20M keys need 0.2 MB o
 | `prolly-map` on `redb` | 28.9 MB | 17.3 ms | 2,010 KB | 109.9 MB | 1.09 ms | 1.20 µs | 271 ms |
 | `prolly-map` on its `FileNodeStore` | 68.4 MB | 61.8 ms | 712 KB | 146.5 MB | 0.25 ms | 1.15 µs | 303 ms |
 | `redb`, newest version only | 16.3 MB | 2.6 ms | 623 KB | 0.7 MB | 0.24 ms | 0.59 µs | — |
+
+**Three-way merges:** two branches of a tree of 1M entries, in memory, without conflicts. "Keys" means that half of the changes add or remove a key. `prolly-map`'s `merge` varies widely with where the changes fall; the last column applies the diff of one branch to the other as a batch, which is often faster but does not detect conflicts.
+
+| Changes | Ours | Theirs | `ProllyTree::three_way_merge` | `prolly-map`, `merge` | `prolly-map`, `diff` + `batch` |
+|---|---:|---:|---:|---:|---:|
+| Values | 10 | 10 | **0.011 ms** | 1.5 ms | 0.8 ms |
+| Values | 1,000 | 1,000 | **3.3 ms** | 2,839 ms | 61.5 ms |
+| Values | 100,000 | 10 | **0.19 ms** | 38.8 ms | 1.9 ms |
+| Values | 100,000 | 100,000 | **111 ms** | 1,139 ms | 435 ms |
+| Keys | 10 | 10 | **0.026 ms** | 0.1 ms | 6.9 ms |
+| Keys | 100 | 100 | **0.21 ms** | 1,764 ms | 19.4 ms |
+| Keys | 100,000 | 10 | **0.33 ms** | 250 ms | 7.3 ms |
 
 ---
 
