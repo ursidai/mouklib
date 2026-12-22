@@ -45,7 +45,10 @@
 //!   that never larger.
 //! - **Memory-mapped indexes:** the in-memory form *is* the file form. See [`crate::image`].
 //!
-//! Speed depends on density. Sparse, dense, and clustered sets intersect faster than in Roaring,
+//! Speed depends on the CPU and on density. The figures below need **AVX-512 VBMI2**: with only
+//! AVX2, real queries run 2 times slower and CRoaring is faster.
+//!
+//! Sparse, dense, and clustered sets intersect faster than in Roaring,
 //! up to 6 times when counting and more when listing. The weak spot is the band from about 30 to
 //! 250 values per 65,536: there CRoaring counts up to twice as fast, and around 30 the `roaring`
 //! crate is ahead too. The repository README has the measurements.

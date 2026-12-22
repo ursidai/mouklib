@@ -252,6 +252,25 @@ These numbers come from a **different machine** than the ones above: a 4-core cl
 
 CRoaring is the better choice when you mostly *count* matches between sets of 30 to 250 values per 65,536.
 
+**Real queries on real posting lists.** The 8.8M [MS MARCO](https://huggingface.co/datasets/BeIR/msmarco) passages, 2,500 of its Bing queries (2 to 16 terms, stop words kept), and the 281M postings of the 11,468 lists they are sampled from. Each query lists the passages that contain all of its terms. The competitors are the closest published designs, in their authors' code. *Clustered* renumbers the passages by recursive graph bisection, so that similar ones are neighbours.
+
+| | Bits per posting: natural / clustered | Mean query: natural | Mean query: clustered |
+|---|---:|---:|---:|
+| **`StrataBitmap`** | 8.05 / 7.19 | **66.7 µs** | 49.5 µs |
+| [Sliced](https://github.com/jermp/s_indexes) (Pibiri, 2019), with `StrataBitmap`'s query plan | 10.32 / 8.02 | 83.7 µs | **44.6 µs** |
+| Sliced, with its author's plan | 10.32 / 8.02 | 378 µs | 159 µs |
+| CRoaring | 11.95 / 10.93 | 110 µs | 73.8 µs |
+| `roaring` | 11.95 / 10.93 | 120 µs | 79.5 µs |
+| [Partitioned Elias-Fano](https://github.com/ot/partitioned_elias_fano) (Ottaviano & Venturini, 2014) | **6.99 / 5.75** | 182 µs | 101 µs |
+| [Tries](https://github.com/jpcastillog/compressed-binary-tries) (Arroyuelo & Castillo, 2022), 64-bit leaves | 25.45 / 17.76 | 499 µs | 174 µs |
+| Tries, plain | 10.64 / 8.64 | 640 µs | 255 µs |
+
+- **On clustered lists Sliced is about 10% faster** than `StrataBitmap` and takes 12% more space. That held in three of three runs.
+- **`StrataBitmap`'s speed needs AVX-512 VBMI2.** With every contestant built without AVX-512, on the same machine, its mean is 130 µs natural and 96 µs clustered. Sliced takes 72 and 40 µs, CRoaring 90 and 65 µs. The size advantage stays.
+- "Query plan" means intersecting the two shortest lists, then testing the matches against the rest. For CRoaring it makes little difference.
+
+Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and builds the index in about 12 minutes.
+
 **A search daemon's query:** 4,000 posting lists with 6.7M document ids in one mapped file. Each query opens two lists where they lie and lists their common ids.
 
 | Format | File | Median query | Mean query |
@@ -293,7 +312,7 @@ CRoaring is the better choice when you mostly *count* matches between sets of 30
 | Dynamic **tree/forest** needing **path queries** (resistance, bottleneck `min`), **rooted subtree queries**, LCA, or **nearest marked vertex** | `mouklib::ufo_tree::UfoForest` | $O(\log V)$ for all queries simultaneously, handles 10k-degree hubs without ternarization, supports batch `link`/`cut`. Use `DynamicGraph` if cycles exist. |
 | In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
 | Versions, snapshots, or branches that must **survive a restart** and share storage | `mouklib::prolly::ProllyStore` | A commit writes only changed nodes with one `fsync`; old versions open instantly and `diff` skips what they share. If you only need the newest version, `redb` commits and reads faster. |
-| Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and usually faster to intersect. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536. |
+| Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and, on CPUs with AVX-512 VBMI2, usually faster to intersect. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536 or for speed on other CPUs. |
 | Large static indexes in a daemon that must **start fast and stay small** | `mouklib::image::Image` + `EliasFano` / `STreeU32` / `STreeU64` / `StrataBitmap` | Queried in the mapped file; the kernel shares and evicts the pages. |
 | Incremental DAG cycle detection & live topological order (plugin call graphs, recipe/build DAGs) | `mouklib::graph::DynamicDag` | $O(1)$ forward edges + warm-start order hints (**130× faster than `petgraph`**). |
 | Mutable sorted-neighborhood graphs or static CSR analytics (Dijkstra, bridges, triangles) | `mouklib::graph::PackedGraph` / `CsrGraph` | Sortledton/CPMA-style 64-elem hub blocks (`PackedGraph`) freezing cleanly into `CsrGraph` for `dijkstra_radix`, iterative Tarjan `bridges`/`articulation_points`/`biconnected_components`, and `count_triangles`. |
@@ -380,6 +399,9 @@ cargo bench --bench sota
 # Bitmaps, mapped indexes, and stores against CRoaring, sux, prolly-map, and redb
 # (a package of its own: about 150 dependencies and a C compiler)
 (cd benches/storage && cargo run --release)
+
+# StrataBitmap against published designs on MS MARCO (12 GB of downloads and index files)
+(cd benches/postings && ./fetch.sh DIR && export POSTINGS_DIR=DIR && cargo run --release --bin index && cargo run --release -- natural)
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for deep algorithmic invariants, memory-ordering proofs, and SIMD micro-architecture notes.
