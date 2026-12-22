@@ -1,8 +1,10 @@
 //! The handful of 64-lane primitives [`StrataBitmap`](super::StrataBitmap) is built from, for
-//! AVX-512 VBMI2, AVX2 + BMI2, and portable scalar code.
+//! AVX-512 VBMI2, AVX2, and portable scalar code.
 //!
 //! Every method is `#[inline(always)]` so that it is compiled inside the `#[target_feature]`
-//! entry points in [`dispatch`] and picks up their instruction set.
+//! entry points in [`dispatch`] and picks up their instruction set. The code between the two must
+//! follow: never call a kernel method from a closure. Closures do not inherit the features, and
+//! unless LLVM happens to inline one early, every intrinsic in it becomes a function call.
 
 /// 64 bytes, aligned.
 #[derive(Clone, Copy)]
@@ -15,6 +17,9 @@ pub(super) struct B64(pub [u8; 64]);
 pub(super) trait Kernel: Copy {
     /// A 512-bit vector.
     type V: Copy;
+    /// Whether expanding and permuting 64 bytes takes an instruction each. If not, looking a short
+    /// list up with a [`Sieve`](super::Sieve) beats comparing whole strata.
+    const PERMUTES: bool = false;
     unsafe fn zero() -> Self::V;
     unsafe fn load(p: *const u8) -> Self::V;
     unsafe fn store(v: Self::V) -> B64;
@@ -42,21 +47,29 @@ pub(super) trait Kernel: Copy {
     unsafe fn hits8(a: Self::V, bs: *const Self::V, n: usize) -> u64;
     /// Byte lanes equal in both `a` and `c` to those of any one of `(bs, ds)[..n]`, `n` even.
     unsafe fn hits10(a: Self::V, c: Self::V, bs: *const Self::V, ds: *const Self::V, n: usize) -> u64;
-    /// Mask of equal byte lanes.
-    unsafe fn eq8(a: Self::V, b: Self::V) -> u64;
     /// 64 packed 2-bit fields starting with field `first`, one per byte. Reads 64 bytes at
     /// `p + first / 4`.
     unsafe fn crumbs(p: *const u8, first: usize) -> Self::V;
     /// Consecutive bytes of `v` fill the lanes in `m`; other lanes keep `keep`.
     unsafe fn expand(keep: Self::V, m: u64, v: Self::V) -> Self::V;
-    /// Byte `i` of the result is byte `16 * w + i / 4` of `v`, `w < 4`.
-    unsafe fn quad(v: Self::V, w: usize) -> Self::V;
-    /// `x` in every byte.
-    unsafe fn splat(x: u8) -> Self::V;
-    /// Byte `i` of the result is byte `at[i] < 64` of `v`.
-    unsafe fn pick(v: Self::V, at: Self::V) -> Self::V;
-    /// Byte `i` of the result is `(p[i] >> SHIFT) as u8 & mask`, for 64 `u16`s at `p`.
-    unsafe fn field<const SHIFT: u32>(p: *const u16, mask: u8) -> Self::V;
+    /// [`expand8`](Self::expand8) of the suffixes at `p`, together with [`expand`](Self::expand)
+    /// of their [`crumbs`](Self::crumbs).
+    #[inline(always)]
+    unsafe fn expand10(
+        keep: [Self::V; 2],
+        m: u64,
+        p: *const u8,
+        crumbs: *const u8,
+        first: usize,
+    ) -> [Self::V; 2] {
+        // SAFETY: the same contract.
+        unsafe {
+            [
+                Self::expand8(keep[0], m, p),
+                Self::expand(keep[1], m, Self::crumbs(crumbs, first)),
+            ]
+        }
+    }
     /// `u16` lanes of `a` equal to the same lane of any of `bs[..n]`, `n` even.
     unsafe fn hits16(a: Self::V, bs: *const Self::V, n: usize) -> u32;
     /// Decode a block: bytes in `m & !x` hold one bit, given by 3-bit indexes at `singles`;
@@ -65,9 +78,48 @@ pub(super) trait Kernel: Copy {
     /// The `r`-th lane set in `m` names the byte `(lane, p[r])`; bit `r` of the result is bit
     /// `lane * 256 + p[r]` of the 2 KiB bitmap at `bits`.
     unsafe fn probe(bits: *const u64, m: u64, p: *const u8) -> u64;
+    /// Hint that the cache line of `p`, which may be any address, is needed soon.
+    #[inline(always)]
+    unsafe fn prefetch(p: *const u8) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a prefetch never faults, and SSE is part of x86-64.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p.cast());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = p;
+    }
     /// Append `base + i` for every set bit `i` of `w` at `out` (80 writable slots). Returns the
     /// number of values.
     unsafe fn emit(out: *mut u32, base: u32, w: u64) -> usize;
+
+    // The rest is called only if `PERMUTES`.
+
+    /// Mask of equal byte lanes.
+    #[inline(always)]
+    unsafe fn eq8(_a: Self::V, _b: Self::V) -> u64 {
+        unreachable!()
+    }
+    /// Byte `i` of the result is byte `16 * w + i / 4` of `v`, `w < 4`.
+    #[inline(always)]
+    unsafe fn quad(_v: Self::V, _w: usize) -> Self::V {
+        unreachable!()
+    }
+    /// `x` in every byte.
+    #[inline(always)]
+    unsafe fn splat(_x: u8) -> Self::V {
+        unreachable!()
+    }
+    /// Byte `i` of the result is byte `at[i] < 64` of `v`.
+    #[inline(always)]
+    unsafe fn pick(_v: Self::V, _at: Self::V) -> Self::V {
+        unreachable!()
+    }
+    /// Byte `i` of the result is `(p[i] >> SHIFT) as u8 & mask`, for 64 `u16`s at `p`.
+    #[inline(always)]
+    unsafe fn field<const SHIFT: u32>(_p: *const u16, _mask: u8) -> Self::V {
+        unreachable!()
+    }
 }
 
 /// Work that is generic over the kernel.
@@ -326,10 +378,6 @@ impl Kernel for Scalar {
         collect_mask(&acc)
     }
     #[inline(always)]
-    unsafe fn eq8(a: B64, b: B64) -> u64 {
-        collect_mask(&core::array::from_fn(|i| (a.0[i] == b.0[i]) as u8))
-    }
-    #[inline(always)]
     unsafe fn crumbs(p: *const u8, first: usize) -> B64 {
         B64(core::array::from_fn(|i| {
             let i = first % 4 + i;
@@ -339,22 +387,6 @@ impl Kernel for Scalar {
     #[inline(always)]
     unsafe fn expand(keep: B64, m: u64, v: B64) -> B64 {
         unsafe { Self::expand8(keep, m, v.0.as_ptr()) }
-    }
-    #[inline(always)]
-    unsafe fn quad(v: B64, w: usize) -> B64 {
-        B64(core::array::from_fn(|i| v.0[(16 * w + i / 4) & 63]))
-    }
-    #[inline(always)]
-    unsafe fn splat(x: u8) -> B64 {
-        B64([x; 64])
-    }
-    #[inline(always)]
-    unsafe fn pick(v: B64, at: B64) -> B64 {
-        B64(core::array::from_fn(|i| v.0[at.0[i] as usize & 63]))
-    }
-    #[inline(always)]
-    unsafe fn field<const SHIFT: u32>(p: *const u16, mask: u8) -> B64 {
-        B64(core::array::from_fn(|i| unsafe { (*p.add(i) >> SHIFT) as u8 & mask }))
     }
     #[inline(always)]
     unsafe fn hits16(a: B64, bs: *const B64, n: usize) -> u32 {
@@ -519,6 +551,7 @@ mod x86 {
     // SAFETY (all methods): run only inside `run_avx512`; pointers follow the trait contract.
     impl Kernel for Avx512 {
         type V = __m512i;
+        const PERMUTES: bool = true;
         #[inline(always)]
         unsafe fn zero() -> __m512i {
             unsafe { _mm512_setzero_si512() }
@@ -730,236 +763,406 @@ mod x86 {
         }
     }
 
-    /// AVX2 + BMI2: `pdep` stands in for `vpexpandb`, eight lanes at a time.
+    /// Where each lane of a group of eight finds its byte: the rank of the lane in the mask, or
+    /// `0x80`, which `vpshufb` turns into zero, if it has none.
+    static RANKS: [u64; 256] = {
+        let mut t = [0; 256];
+        let mut m = 0;
+        while m < 256 {
+            let (mut i, mut r) = (0, 0);
+            while i < 8 {
+                let set = m >> i & 1 != 0;
+                t[m] |= (if set { r } else { 0x80 }) << (8 * i);
+                r += set as u64;
+                i += 1;
+            }
+            m += 1;
+        }
+        t
+    };
+    /// Added to the ranks of the upper eight lanes when the lower eight hold `n` bytes.
+    static UPPER: [[u64; 2]; 9] = {
+        let mut t = [[0; 2]; 9];
+        let mut n = 0;
+        while n < 9 {
+            t[n][1] = n as u64 * LSB;
+            n += 1;
+        }
+        t
+    };
+    /// Per field width `b`: for each of 16 consecutive fields, the two bytes that contain it and
+    /// the power of two that moves it to bit 8 of that pair.
+    static FIELDS: [([u8; 32], [u16; 16]); 7] = {
+        let mut t = [([0; 32], [0; 16]); 7];
+        let mut b = 0;
+        while b < 7 {
+            let mut i = 0;
+            while i < 16 {
+                let at = i * b;
+                t[b].0[2 * i] = (at / 8) as u8;
+                t[b].0[2 * i + 1] = (at / 8 + 1) as u8;
+                t[b].1[i] = 1 << (8 - at % 8);
+                i += 1;
+            }
+            b += 1;
+        }
+        t
+    };
+
+    /// AVX2. Two things stand in for `vpexpandb`: a table of ranks for `vpshufb`, 16 lanes at a
+    /// time, or, for sparse sides, no expansion at all ([`Kernel::PERMUTES`]). Expansion avoids
+    /// `pdep`, which AMD's cores before Zen 3 emulate in microcode.
     #[derive(Clone, Copy)]
     pub(super) struct Avx2;
 
     #[inline(always)]
-    unsafe fn halves(v: &B64) -> [__m256i; 2] {
+    unsafe fn load128(p: *const u8) -> __m128i {
+        unsafe { _mm_loadu_si128(p.cast()) }
+    }
+
+    #[inline(always)]
+    unsafe fn join(lo: __m128i, hi: __m128i) -> __m256i {
+        unsafe { _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi) }
+    }
+
+    /// Both 256-bit halves of a 64-lane mask.
+    #[inline(always)]
+    unsafe fn movemask(v: [__m256i; 2]) -> u64 {
         unsafe {
-            let p = v.0.as_ptr().cast::<__m256i>();
-            [_mm256_load_si256(p), _mm256_load_si256(p.add(1))]
+            let (l, h) = (
+                _mm256_movemask_epi8(v[0]) as u32,
+                _mm256_movemask_epi8(v[1]) as u32,
+            );
+            (h as u64) << 32 | l as u64
+        }
+    }
+
+    /// `vpshufb` control that expands consecutive bytes to the lanes in `m`.
+    #[inline(always)]
+    unsafe fn ranks16(m: usize) -> __m128i {
+        unsafe {
+            let (lo, hi) = (m & 0xFF, m >> 8 & 0xFF);
+            let r = _mm_set_epi64x(RANKS[hi] as i64, RANKS[lo] as i64);
+            _mm_add_epi8(
+                r,
+                load128(
+                    UPPER
+                        .get_unchecked(lo.count_ones() as usize)
+                        .as_ptr()
+                        .cast(),
+                ),
+            )
+        }
+    }
+
+    /// For lanes `32 * h..32 * h + 32`: the `vpshufb` control, and how many bytes precede those
+    /// of either 16 lanes.
+    #[inline(always)]
+    unsafe fn ranks32(m: u64, h: u32) -> (__m256i, [usize; 2]) {
+        let part = m >> (32 * h);
+        let first = if h == 0 {
+            0
+        } else {
+            (m as u32).count_ones() as usize
+        };
+        let second = first + (part as u16).count_ones() as usize;
+        unsafe {
+            let at = join(
+                ranks16(part as usize & 0xFFFF),
+                ranks16(part as usize >> 16 & 0xFFFF),
+            );
+            (at, [first, second])
+        }
+    }
+
+    /// Shuffle `v` by `at`; lanes that `at` leaves out keep `keep`.
+    #[inline(always)]
+    unsafe fn place(keep: __m256i, v: __m256i, at: __m256i) -> __m256i {
+        unsafe {
+            let absent = _mm256_cmpgt_epi8(_mm256_setzero_si256(), at);
+            _mm256_or_si256(_mm256_shuffle_epi8(v, at), _mm256_and_si256(keep, absent))
+        }
+    }
+
+    /// 32 packed 2-bit fields, one per byte.
+    #[inline(always)]
+    unsafe fn spread_crumbs(x: u64) -> __m256i {
+        unsafe {
+            let x = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(x as i64));
+            let x = _mm256_or_si256(x, _mm256_slli_epi32::<6>(x));
+            let x = _mm256_or_si256(x, _mm256_slli_epi32::<12>(x));
+            _mm256_and_si256(x, _mm256_set1_epi8(3))
+        }
+    }
+
+    /// Add one to the byte lanes in `m`.
+    #[inline(always)]
+    unsafe fn increment32(v: __m256i, m: u32) -> __m256i {
+        unsafe {
+            // Byte `i` takes the mask byte that holds its bit.
+            let spread = _mm256_shuffle_epi8(
+                _mm256_set1_epi32(m as i32),
+                _mm256_set_epi64x(3 * LSB as i64, 2 * LSB as i64, LSB as i64, 0),
+            );
+            let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+            _mm256_sub_epi8(v, _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit))
+        }
+    }
+
+    /// 32 `b`-bit fields, starting with field `32 * h`.
+    #[inline(always)]
+    unsafe fn unpack32(p: *const u8, b: usize, h: usize) -> __m256i {
+        unsafe {
+            let (bytes, shift) = FIELDS.get_unchecked(b);
+            let bytes = _mm256_loadu_si256(bytes.as_ptr().cast());
+            let shift = _mm256_loadu_si256(shift.as_ptr().cast());
+            let mut v = [_mm256_setzero_si256(); 2];
+            for (i, v) in v.iter_mut().enumerate() {
+                let fields = _mm256_broadcastsi128_si256(load128(p.add(2 * b * (2 * h + i))));
+                let fields = _mm256_mullo_epi16(_mm256_shuffle_epi8(fields, bytes), shift);
+                *v = _mm256_srli_epi16::<8>(fields);
+            }
+            let v = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packus_epi16(v[0], v[1]));
+            _mm256_and_si256(v, _mm256_set1_epi8(((1u32 << b) - 1) as i8))
+        }
+    }
+
+    /// The 16-bit version of [`ranks16`] and [`place`], for the 16 lanes in `m`.
+    #[inline(always)]
+    unsafe fn expand16x16(keep: __m256i, m: usize, p: *const u8) -> __m256i {
+        unsafe {
+            let (lo, hi) = (m & 0xFF, m >> 8 & 0xFF);
+            // Rank `r` becomes the bytes `2 r` and `2 r + 1`; saturation keeps `0x80`.
+            let r = _mm256_cvtepu8_epi16(_mm_set_epi64x(RANKS[hi] as i64, RANKS[lo] as i64));
+            let r = _mm256_or_si256(r, _mm256_slli_epi16::<8>(r));
+            let at = _mm256_add_epi8(_mm256_adds_epi8(r, r), _mm256_set1_epi16(0x0100));
+            let v = join(load128(p), load128(p.add(2 * lo.count_ones() as usize)));
+            place(keep, v, at)
         }
     }
 
     #[inline(always)]
-    fn words(v: &mut B64) -> &mut [[u8; 8]] {
-        v.0.as_chunks_mut::<8>().0
+    unsafe fn expand10x32(
+        keep: [__m256i; 2],
+        (m, h): (u64, u32),
+        p: *const u8,
+        crumbs: *const u8,
+        first: usize,
+    ) -> [__m256i; 2] {
+        unsafe {
+            let (at, [a, b]) = ranks32(m, h);
+            let low = join(load128(p.add(a)), load128(p.add(b)));
+            // 16 crumbs each, aligned to start at bit 0.
+            let (a, b) = (first + a, first + b);
+            let lo = read_u64(crumbs.add(a / 4)) >> (2 * (a % 4)) & 0xFFFF_FFFF;
+            let hi = read_u64(crumbs.add(b / 4)) >> (2 * (b % 4)) << 32;
+            [
+                place(keep[0], low, at),
+                place(keep[1], spread_crumbs(lo | hi), at),
+            ]
+        }
     }
 
     // SAFETY (all methods): run only inside `run_avx2`; pointers follow the trait contract.
     impl Kernel for Avx2 {
-        type V = B64;
+        type V = [__m256i; 2];
         #[inline(always)]
-        unsafe fn zero() -> B64 {
-            B64([0; 64])
+        unsafe fn zero() -> Self::V {
+            unsafe { [_mm256_setzero_si256(); 2] }
         }
         #[inline(always)]
-        unsafe fn load(p: *const u8) -> B64 {
-            unsafe { p.cast::<B64>().read_unaligned() }
-        }
-        #[inline(always)]
-        unsafe fn store(v: B64) -> B64 {
-            v
-        }
-        #[inline(always)]
-        unsafe fn write(v: B64, p: *mut u8) {
-            unsafe { p.cast::<B64>().write_unaligned(v) }
-        }
-        #[inline(always)]
-        unsafe fn increment(mut v: B64, mut m: u64) -> B64 {
-            while m != 0 {
-                v.0[m.trailing_zeros() as usize] += 1;
-                m &= m - 1;
+        unsafe fn load(p: *const u8) -> Self::V {
+            unsafe {
+                [
+                    _mm256_loadu_si256(p.cast()),
+                    _mm256_loadu_si256(p.add(32).cast()),
+                ]
             }
-            v
         }
         #[inline(always)]
-        unsafe fn and(a: B64, b: B64) -> B64 {
-            B64(core::array::from_fn(|i| a.0[i] & b.0[i]))
+        unsafe fn store(v: Self::V) -> B64 {
+            let mut out = B64([0; 64]);
+            unsafe { Self::write(v, out.0.as_mut_ptr()) };
+            out
         }
         #[inline(always)]
-        unsafe fn popcount(v: B64) -> u32 {
-            v.0.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c).count_ones()).sum()
+        unsafe fn write(v: Self::V, p: *mut u8) {
+            unsafe {
+                _mm256_storeu_si256(p.cast(), v[0]);
+                _mm256_storeu_si256(p.add(32).cast(), v[1]);
+            }
+        }
+        #[inline(always)]
+        unsafe fn increment(v: Self::V, m: u64) -> Self::V {
+            unsafe {
+                [
+                    increment32(v[0], m as u32),
+                    increment32(v[1], (m >> 32) as u32),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn and(a: Self::V, b: Self::V) -> Self::V {
+            unsafe { [_mm256_and_si256(a[0], b[0]), _mm256_and_si256(a[1], b[1])] }
+        }
+        #[inline(always)]
+        unsafe fn popcount(v: Self::V) -> u32 {
+            unsafe {
+                Self::store(v)
+                    .0
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c).count_ones())
+                    .sum()
+            }
         }
         #[inline(always)]
         unsafe fn pdep(x: u64, mask: u64) -> u64 {
             unsafe { _pdep_u64(x, mask) }
         }
         #[inline(always)]
-        unsafe fn unpack(p: *const u8, b: u32) -> B64 {
-            let mut out = B64([0; 64]);
-            let fields = LSB * ((1u64 << b) - 1);
-            for (g, o) in words(&mut out).iter_mut().enumerate() {
-                *o = unsafe { _pdep_u64(read_u64(p.add(g * b as usize)), fields) }.to_le_bytes();
-            }
-            out
+        unsafe fn unpack(p: *const u8, b: u32) -> Self::V {
+            unsafe { [unpack32(p, b as usize, 0), unpack32(p, b as usize, 1)] }
         }
         #[inline(always)]
-        unsafe fn expand_inc(m: u64, v: B64) -> B64 {
+        unsafe fn expand_inc(m: u64, v: Self::V) -> Self::V {
             unsafe {
                 let one = _mm256_set1_epi8(1);
-                let [lo, hi] = halves(&v);
-                let mut inc = B64([0; 64]);
-                let q = inc.0.as_mut_ptr().cast::<__m256i>();
-                _mm256_store_si256(q, _mm256_add_epi8(lo, one));
-                _mm256_store_si256(q.add(1), _mm256_add_epi8(hi, one));
-                Self::expand8(B64([0; 64]), m, inc.0.as_ptr())
+                let v = [_mm256_add_epi8(v[0], one), _mm256_add_epi8(v[1], one)];
+                Self::expand(Self::zero(), m, v)
             }
         }
         #[inline(always)]
-        unsafe fn gt8(v: B64, x: u8) -> u64 {
+        unsafe fn gt8(v: Self::V, x: u8) -> u64 {
             unsafe {
                 // Lanes hold counts of at most 64, so signed comparison is exact.
                 let x = _mm256_set1_epi8(x as i8);
-                let [lo, hi] = halves(&v);
-                let l = _mm256_movemask_epi8(_mm256_cmpgt_epi8(lo, x)) as u32;
-                let h = _mm256_movemask_epi8(_mm256_cmpgt_epi8(hi, x)) as u32;
-                (h as u64) << 32 | l as u64
+                movemask([_mm256_cmpgt_epi8(v[0], x), _mm256_cmpgt_epi8(v[1], x)])
             }
         }
         #[inline(always)]
-        unsafe fn sum8(v: B64) -> usize {
+        unsafe fn sum8(v: Self::V) -> usize {
             unsafe {
-                let [lo, hi] = halves(&v);
                 let z = _mm256_setzero_si256();
-                let s = _mm256_add_epi64(_mm256_sad_epu8(lo, z), _mm256_sad_epu8(hi, z));
+                let s = _mm256_add_epi64(_mm256_sad_epu8(v[0], z), _mm256_sad_epu8(v[1], z));
                 let s = _mm_add_epi64(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
                 (_mm_cvtsi128_si64(s) + _mm_extract_epi64::<1>(s)) as usize
             }
         }
         #[inline(always)]
-        unsafe fn expand8(keep: B64, m: u64, mut p: *const u8) -> B64 {
-            let mut out = keep;
-            for (g, o) in words(&mut out).iter_mut().enumerate() {
-                let m8 = (m >> (8 * g)) & 0xFF;
-                unsafe {
-                    let lanes = _pdep_u64(m8, LSB).wrapping_mul(0xFF);
-                    let old = u64::from_le_bytes(*o) & !lanes;
-                    *o = (old | _pdep_u64(read_u64(p), lanes)).to_le_bytes();
-                    p = p.add(m8.count_ones() as usize);
-                }
-            }
-            out
-        }
-        #[inline(always)]
-        unsafe fn expand16(keep: B64, m: u32, mut p: *const u8) -> B64 {
-            let mut out = keep;
-            for (g, o) in words(&mut out).iter_mut().enumerate() {
-                let m4 = ((m >> (4 * g)) & 0xF) as u64;
-                unsafe {
-                    let lanes = _pdep_u64(m4, 0x0001_0001_0001_0001).wrapping_mul(0xFFFF);
-                    let old = u64::from_le_bytes(*o) & !lanes;
-                    *o = (old | _pdep_u64(read_u64(p), lanes)).to_le_bytes();
-                    p = p.add(2 * m4.count_ones() as usize);
-                }
-            }
-            out
-        }
-        #[inline(always)]
-        unsafe fn hits8(a: B64, bs: *const B64, n: usize) -> u64 {
+        unsafe fn expand8(keep: Self::V, m: u64, p: *const u8) -> Self::V {
             unsafe {
-                let [a0, a1] = halves(&a);
-                let (mut l, mut h) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let (at, [a, b]) = ranks32(m, 0);
+                let lo = place(keep[0], join(load128(p.add(a)), load128(p.add(b))), at);
+                let (at, [a, b]) = ranks32(m, 1);
+                [
+                    lo,
+                    place(keep[1], join(load128(p.add(a)), load128(p.add(b))), at),
+                ]
+            }
+        }
+        #[inline(always)]
+        unsafe fn expand10(
+            keep: [Self::V; 2],
+            m: u64,
+            p: *const u8,
+            crumbs: *const u8,
+            first: usize,
+        ) -> [Self::V; 2] {
+            unsafe {
+                let lo = expand10x32([keep[0][0], keep[1][0]], (m, 0), p, crumbs, first);
+                let hi = expand10x32([keep[0][1], keep[1][1]], (m, 1), p, crumbs, first);
+                [[lo[0], hi[0]], [lo[1], hi[1]]]
+            }
+        }
+        #[inline(always)]
+        unsafe fn expand16(keep: Self::V, m: u32, p: *const u8) -> Self::V {
+            unsafe {
+                let (lo, hi) = (m as usize & 0xFFFF, m as usize >> 16);
+                let q = p.add(2 * lo.count_ones() as usize);
+                [expand16x16(keep[0], lo, p), expand16x16(keep[1], hi, q)]
+            }
+        }
+        #[inline(always)]
+        unsafe fn hits8(a: Self::V, bs: *const Self::V, n: usize) -> u64 {
+            unsafe {
+                let mut acc = Self::zero();
                 for j in 0..n {
-                    let [b0, b1] = halves(&*bs.add(j));
-                    l = _mm256_or_si256(l, _mm256_cmpeq_epi8(a0, b0));
-                    h = _mm256_or_si256(h, _mm256_cmpeq_epi8(a1, b1));
+                    let b = *bs.add(j);
+                    for h in 0..2 {
+                        acc[h] = _mm256_or_si256(acc[h], _mm256_cmpeq_epi8(a[h], b[h]));
+                    }
                 }
-                let (l, h) = (_mm256_movemask_epi8(l) as u32, _mm256_movemask_epi8(h) as u32);
-                (h as u64) << 32 | l as u64
+                movemask(acc)
             }
         }
         #[inline(always)]
-        unsafe fn hits10(a: B64, c: B64, bs: *const B64, ds: *const B64, n: usize) -> u64 {
+        unsafe fn hits10(
+            a: Self::V,
+            c: Self::V,
+            bs: *const Self::V,
+            ds: *const Self::V,
+            n: usize,
+        ) -> u64 {
             unsafe {
-                let ([a0, a1], [c0, c1]) = (halves(&a), halves(&c));
-                let (mut l, mut h) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let mut acc = Self::zero();
                 for j in 0..n {
-                    let ([b0, b1], [d0, d1]) = (halves(&*bs.add(j)), halves(&*ds.add(j)));
-                    let eq = |a, b, c, d| {
-                        _mm256_and_si256(_mm256_cmpeq_epi8(a, b), _mm256_cmpeq_epi8(c, d))
-                    };
-                    l = _mm256_or_si256(l, eq(a0, b0, c0, d0));
-                    h = _mm256_or_si256(h, eq(a1, b1, c1, d1));
+                    let (b, d) = (*bs.add(j), *ds.add(j));
+                    for h in 0..2 {
+                        let eq = _mm256_and_si256(
+                            _mm256_cmpeq_epi8(a[h], b[h]),
+                            _mm256_cmpeq_epi8(c[h], d[h]),
+                        );
+                        acc[h] = _mm256_or_si256(acc[h], eq);
+                    }
                 }
-                let (l, h) = (_mm256_movemask_epi8(l) as u32, _mm256_movemask_epi8(h) as u32);
-                (h as u64) << 32 | l as u64
+                movemask(acc)
             }
         }
         #[inline(always)]
-        unsafe fn eq8(a: B64, b: B64) -> u64 {
-            unsafe { Self::hits8(a, &b, 1) }
-        }
-        #[inline(always)]
-        unsafe fn crumbs(p: *const u8, first: usize) -> B64 {
-            let mut out = B64([0; 64]);
-            for (g, o) in words(&mut out).iter_mut().enumerate() {
-                unsafe {
-                    let x = read_u64(p.add(first / 4 + 2 * g)) >> (2 * (first % 4));
-                    *o = _pdep_u64(x, LSB * 3).to_le_bytes();
-                }
-            }
-            out
-        }
-        #[inline(always)]
-        unsafe fn expand(keep: B64, m: u64, v: B64) -> B64 {
-            // `expand8` reads up to 8 bytes past the last one it uses.
-            let mut padded = [B64([0; 64]); 2];
-            padded[0] = v;
-            unsafe { Self::expand8(keep, m, padded.as_ptr().cast()) }
-        }
-        #[inline(always)]
-        unsafe fn quad(v: B64, w: usize) -> B64 {
-            let mut out = B64([0; 64]);
+        unsafe fn crumbs(p: *const u8, first: usize) -> Self::V {
             unsafe {
-                let part = _mm_load_si128(v.0.as_ptr().cast::<__m128i>().add(w & 3));
-                let v = _mm256_broadcastsi128_si256(part);
-                let q = out.0.as_mut_ptr().cast::<__m256i>();
-                let [lo, hi] = halves(&QUADS[0]);
-                _mm256_store_si256(q, _mm256_shuffle_epi8(v, lo));
-                _mm256_store_si256(q.add(1), _mm256_shuffle_epi8(v, hi));
+                let p = p.add(first / 4);
+                let shift = 2 * (first % 4);
+                // 32 fields take 8 bytes, but may start up to 6 bits into the first.
+                let lo = read_u64(p) >> shift | (*p.add(8) as u64) << 1 << (63 - shift);
+                let hi = read_u64(p.add(8)) >> shift | (*p.add(16) as u64) << 1 << (63 - shift);
+                [spread_crumbs(lo), spread_crumbs(hi)]
             }
-            out
         }
         #[inline(always)]
-        unsafe fn splat(x: u8) -> B64 {
-            B64([x; 64])
-        }
-        #[inline(always)]
-        unsafe fn pick(v: B64, at: B64) -> B64 {
-            B64(core::array::from_fn(|i| v.0[at.0[i] as usize & 63]))
-        }
-        #[inline(always)]
-        unsafe fn field<const SHIFT: u32>(p: *const u16, mask: u8) -> B64 {
-            B64(core::array::from_fn(|i| unsafe { (*p.add(i) >> SHIFT) as u8 & mask }))
-        }
-        #[inline(always)]
-        unsafe fn hits16(a: B64, bs: *const B64, n: usize) -> u32 {
+        unsafe fn expand(keep: Self::V, m: u64, v: Self::V) -> Self::V {
+            // `expand8` reads up to 16 bytes past the last one it uses.
             unsafe {
-                let [a0, a1] = halves(&a);
-                let (mut l, mut h) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+                let padded = [v, Self::zero()];
+                Self::expand8(keep, m, padded.as_ptr().cast())
+            }
+        }
+        #[inline(always)]
+        unsafe fn hits16(a: Self::V, bs: *const Self::V, n: usize) -> u32 {
+            unsafe {
+                let mut acc = Self::zero();
                 for j in 0..n {
-                    let [b0, b1] = halves(&*bs.add(j));
-                    l = _mm256_or_si256(l, _mm256_cmpeq_epi16(a0, b0));
-                    h = _mm256_or_si256(h, _mm256_cmpeq_epi16(a1, b1));
+                    let b = *bs.add(j);
+                    for h in 0..2 {
+                        acc[h] = _mm256_or_si256(acc[h], _mm256_cmpeq_epi16(a[h], b[h]));
+                    }
                 }
-                let packed = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packs_epi16(l, h));
-                _mm256_movemask_epi8(packed) as u32
+                let packed = _mm256_packs_epi16(acc[0], acc[1]);
+                _mm256_movemask_epi8(_mm256_permute4x64_epi64::<0b1101_1000>(packed)) as u32
             }
         }
         #[inline(always)]
-        unsafe fn block(m: u64, x: u64, singles: *const u8, literals: *const u8) -> B64 {
+        unsafe fn block(m: u64, x: u64, singles: *const u8, literals: *const u8) -> Self::V {
             unsafe {
                 let idx = Self::unpack(singles, 3);
-                let mut hot = B64([0; 64]);
                 let lut = _mm256_load_si256(ONE_HOT.0.as_ptr().cast());
-                let q = hot.0.as_mut_ptr().cast::<__m256i>();
-                let [lo, hi] = halves(&idx);
-                _mm256_store_si256(q, _mm256_shuffle_epi8(lut, lo));
-                _mm256_store_si256(q.add(1), _mm256_shuffle_epi8(lut, hi));
-                let ones = Self::expand8(B64([0; 64]), m & !x, hot.0.as_ptr());
-                Self::expand8(ones, x, literals)
+                let hot = [
+                    _mm256_shuffle_epi8(lut, idx[0]),
+                    _mm256_shuffle_epi8(lut, idx[1]),
+                ];
+                Self::expand8(Self::expand(Self::zero(), m & !x, hot), x, literals)
             }
         }
         #[inline(always)]

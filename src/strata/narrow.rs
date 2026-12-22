@@ -7,7 +7,7 @@
 use core::mem::MaybeUninit;
 
 use super::kernel::{B64, Kernel, read_u64};
-use super::{Container, Ctx, Found, LANES, Lanes, MAX_DEPTH, Sink};
+use super::{Container, Ctx, Found, LANES, Lanes, MAX_DEPTH, Sieve, Sink};
 
 /// Most values a node may hold. The encoder stops well before (see `build::MAX_NARROW`).
 const MAX_LEN: usize = 256;
@@ -55,6 +55,41 @@ impl<K: Kernel> Strata<K> {
     }
 }
 
+/// Strata of a narrow node in order.
+struct Walk<K: Kernel> {
+    counts: K::V,
+    low: *const u8,
+    crumbs: *const u8,
+    n: usize,
+    depth: usize,
+    j: usize,
+    next: usize,
+}
+
+impl<K: Kernel> Walk<K> {
+    /// Lanes of the next stratum and the index of its first suffix. Ends early, before a read out
+    /// of bounds, if the counts promise more suffixes than the node has.
+    #[inline(always)]
+    unsafe fn next(&mut self) -> Option<(u64, usize)> {
+        if self.j == self.depth || self.next > self.n {
+            return None;
+        }
+        // SAFETY: the caller runs with `K`'s features.
+        let m = unsafe { K::gt8(self.counts, self.j as u8) };
+        let first = self.next;
+        self.next += m.count_ones() as usize;
+        self.j += 1;
+        Some((m, first))
+    }
+
+    /// The stratum that [`next`](Self::next) returned, expanded over `keep`.
+    #[inline(always)]
+    unsafe fn expand(&self, keep: [K::V; 2], (m, first): (u64, usize)) -> [K::V; 2] {
+        // SAFETY: `first <= n`, and `open` validated 64-byte reads from there.
+        unsafe { K::expand10(keep, m, self.low.add(first), self.crumbs, first) }
+    }
+}
+
 impl Narrow<'_> {
     /// Counts and byte offset of the suffixes, or `None` if the node is damaged. After `Some`,
     /// `n` suffix bytes and their crumbs can be read with 64-byte loads.
@@ -87,24 +122,23 @@ impl Narrow<'_> {
         }
     }
 
-    /// Visit the strata as `(lanes, suffix bytes, crumbs)`, both packed. Returns whether the node
-    /// was sound.
+    /// Walk the strata, or `None` if the node is damaged.
     #[inline(always)]
-    unsafe fn for_strata<K: Kernel>(&self, mut f: impl FnMut(usize, u64, *const u8, K::V)) -> bool {
-        // SAFETY: `open` validated reads for up to `n` suffixes, and `r <= n` is checked.
+    unsafe fn walk<K: Kernel>(&self) -> Option<Walk<K>> {
+        // SAFETY: `open` validated reads for up to `n` suffixes.
         unsafe {
-            let Some((counts, start)) = self.open::<K>() else { return false };
-            let p = self.ctx.ptr().add(start);
-            let mut r = 0;
-            for j in 0..self.node.depth {
-                let m = K::gt8(counts, j as u8);
-                if r > self.node.n {
-                    return false;
-                }
-                f(j, m, p.add(r), K::crumbs(p.add(self.node.n), r));
-                r += m.count_ones() as usize;
-            }
-            true
+            let (counts, start) = self.open::<K>()?;
+            let low = self.ctx.ptr().add(start);
+            let (n, depth) = (self.node.n, self.node.depth);
+            Some(Walk {
+                counts,
+                low,
+                crumbs: low.add(n),
+                n,
+                depth,
+                j: 0,
+                next: 0,
+            })
         }
     }
 
@@ -114,12 +148,18 @@ impl Narrow<'_> {
         let (low, crumb) = (out.low(), out.crumb());
         // SAFETY: nodes have fewer than `MAX_DEPTH` strata.
         unsafe {
-            let absent = K::load(ABSENT_LEFT.0.as_ptr());
-            let ok = self.for_strata::<K>(|j, m, p, c| {
-                low.add(j).write(K::expand8(K::zero(), m, p));
-                crumb.add(j).write(K::expand(absent, m, c));
-            });
-            if ok { self.node.depth } else { 0 }
+            let absent = [K::zero(), K::load(ABSENT_LEFT.0.as_ptr())];
+            let Some(mut walk) = self.walk::<K>() else {
+                return 0;
+            };
+            let mut j = 0;
+            while let Some(stratum) = walk.next() {
+                let [l, c] = walk.expand(absent, stratum);
+                low.add(j).write(l);
+                crumb.add(j).write(c);
+                j += 1;
+            }
+            j
         }
     }
 
@@ -130,16 +170,20 @@ impl Narrow<'_> {
         let (low, crumb) = (out.low(), out.crumb());
         // SAFETY: nodes have fewer than `MAX_DEPTH` strata, which leaves room for one more.
         unsafe {
-            let (mut v, mut c) = (K::zero(), K::load(ABSENT_RIGHT.0.as_ptr()));
-            let ok = self.for_strata::<K>(|j, m, p, packed| {
-                v = K::expand8(v, m, p);
-                c = K::expand(c, m, packed);
-                low.add(j).write(v);
-                crumb.add(j).write(c);
-            });
-            low.add(self.node.depth).write(v);
-            crumb.add(self.node.depth).write(c);
-            if ok { self.node.depth.next_multiple_of(2) } else { 0 }
+            let mut v = [K::zero(), K::load(ABSENT_RIGHT.0.as_ptr())];
+            let Some(mut walk) = self.walk::<K>() else {
+                return 0;
+            };
+            let mut j = 0;
+            while let Some(stratum) = walk.next() {
+                v = walk.expand(v, stratum);
+                low.add(j).write(v[0]);
+                crumb.add(j).write(v[1]);
+                j += 1;
+            }
+            low.add(j).write(v[0]);
+            crumb.add(j).write(v[1]);
+            j.next_multiple_of(2)
         }
     }
 
@@ -148,31 +192,85 @@ impl Narrow<'_> {
     pub unsafe fn values<K: Kernel>(&self, out: &mut [u16; MAX_LEN]) -> usize {
         // SAFETY: the caller runs with `K`'s features; `out` is indexed with checks.
         unsafe {
-            let Some((counts, _)) = self.open::<K>() else { return 0 };
-            let mut slot = K::store(counts).0.map(|c| c as u16);
+            let Some(mut walk) = self.walk::<K>() else {
+                return 0;
+            };
+            let mut slot = [0u16; 64];
             let mut n = 0;
-            for s in &mut slot {
-                (*s, n) = (n, n + *s);
+            for (s, c) in slot.iter_mut().zip(K::store(walk.counts).0) {
+                *s = n;
+                n += c as u16;
             }
             if n as usize != self.node.n {
                 return 0;
             }
-            self.for_strata::<K>(|_, mut m, mut p, crumbs| {
-                let crumbs = K::store(crumbs).0;
+            while let Some((mut m, first)) = walk.next() {
+                let crumbs = K::store(K::crumbs(walk.crumbs, first)).0;
                 let mut r = 0;
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let v = (lane as u16) << 10 | (crumbs[r & 63] as u16) << 8 | *p as u16;
+                    let low = *walk.low.add(first + r) as u16;
+                    let v = (lane as u16) << 10 | (crumbs[r & 63] as u16) << 8 | low;
                     if let Some(o) = out.get_mut(slot[lane] as usize) {
                         *o = v;
                     }
                     slot[lane] += 1;
                     r += 1;
-                    p = p.add(1);
                 }
-            });
+            }
             n as usize
+        }
+    }
+
+    /// Put the values in an empty sieve, in no useful order.
+    #[inline(always)]
+    pub unsafe fn list<K: Kernel>(&self, sieve: &mut Sieve) {
+        // SAFETY: as in `values`; `push` checks its bounds.
+        unsafe {
+            let Some(mut walk) = self.walk::<K>() else {
+                return;
+            };
+            while let Some((mut m, first)) = walk.next() {
+                if first + m.count_ones() as usize > self.node.n {
+                    return;
+                }
+                let crumbs = K::store(K::crumbs(walk.crumbs, first)).0;
+                let mut r = 0;
+                while m != 0 {
+                    let low = *walk.low.add(first + r) as u32;
+                    sieve.push(m.trailing_zeros() << 10 | (crumbs[r & 63] as u32) << 8 | low);
+                    m &= m - 1;
+                    r += 1;
+                }
+            }
+        }
+    }
+
+    /// Move the values that are in this node to `found`.
+    #[inline(always)]
+    pub unsafe fn sift<K: Kernel>(&self, sieve: &mut Sieve) {
+        // SAFETY: the caller runs with `K`'s features.
+        unsafe {
+            let Some(mut walk) = self.walk::<K>() else {
+                return;
+            };
+            while sieve.len > 0
+                && let Some((m, first)) = walk.next()
+            {
+                let (low, crumbs) = (walk.low, walk.crumbs);
+                sieve.pass(|x| {
+                    let lane = x >> 10;
+                    let r = first + (m & ((1 << lane) - 1)).count_ones() as usize;
+                    // `r <= n + 63`, and `open` validated 64 bytes past both parts.
+                    let crumb = *crumbs.add(r / 4) >> (2 * (r % 4)) & 3;
+                    (
+                        x & 0x3FF,
+                        (crumb as u16) << 8 | *low.add(r) as u16,
+                        m >> lane & 1 != 0,
+                    )
+                });
+            }
         }
     }
 
@@ -215,13 +313,17 @@ pub(super) unsafe fn narrow_narrow<K: Kernel, S: Sink>(
         let mut right = Strata::<K>::new();
         let nb = b.right(&mut right);
         let (low, crumb) = (right.low(), right.crumb());
-        let absent = K::load(ABSENT_LEFT.0.as_ptr());
+        let absent = [K::zero(), K::load(ABSENT_LEFT.0.as_ptr())];
         let start = sink.out().map_or(0, |out| out.len());
-        a.for_strata::<K>(|_, m, p, c| {
-            let (l, c) = (K::expand8(K::zero(), m, p), K::expand(absent, m, c));
+        let Some(mut walk) = a.walk::<K>() else {
+            return;
+        };
+        while let Some(stratum) = walk.next() {
+            let [l, c] = walk.expand(absent, stratum);
             let mut hits = K::hits10(l, c, low, crumb, nb);
             let Some(out) = sink.out() else {
-                return sink.add(hits.count_ones() as usize);
+                sink.add(hits.count_ones() as usize);
+                continue;
             };
             if hits != 0 {
                 let (l, c) = (K::store(l).0, K::store(c).0);
@@ -231,7 +333,7 @@ pub(super) unsafe fn narrow_narrow<K: Kernel, S: Sink>(
                     out.push(base | (lane as u32) << 10 | (c[lane] as u32) << 8 | l[lane] as u32);
                 }
             }
-        });
+        }
         // At most `MAX_LEN` matches, and usually a handful.
         if let Some(out) = sink.out() {
             out[start..].sort_unstable();

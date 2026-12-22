@@ -22,6 +22,10 @@
 //! down. One monotone cursor finds it, and a deep bucket on one side costs nothing unless the
 //! *same* bucket is deep on the other.
 //!
+//! Comparing whole strata is wasteful when one side is sparse and the other deep. Then the sparse
+//! side is taken as a list and *sifted* through the other's strata: each value finds its suffix by
+//! counting the lanes below its own, and drops out once it cannot match any more.
+//!
 //! # Layout
 //! The universe is cut into $2^{24}$-value *spans* of 256 *chunks*. Each chunk uses whichever
 //! form is smallest:
@@ -45,8 +49,8 @@
 //!   that never larger.
 //! - **Memory-mapped indexes:** the in-memory form *is* the file form. See [`crate::image`].
 //!
-//! Speed depends on the CPU and on density. The figures below need **AVX-512 VBMI2**: with only
-//! AVX2, real queries run 2 times slower and CRoaring is faster.
+//! Speed depends on the CPU and on density. The figures below were measured with **AVX-512
+//! VBMI2**. With only AVX2, real queries take about 1.2 times as long, still less than in CRoaring.
 //!
 //! Sparse, dense, and clustered sets intersect faster than in Roaring,
 //! up to 6 times when counting and more when listing. The weak spot is the band from about 30 to
@@ -80,6 +84,7 @@ mod tests;
 
 use core::fmt;
 use core::mem::MaybeUninit;
+use core::ops::Range;
 use std::io::{self, Write};
 
 use crate::image::{self, Image, ImageError, ImageKind, Sections, SharedSlice, bytes_of};
@@ -221,7 +226,11 @@ impl StrataBitmap {
             #[inline(always)]
             unsafe fn run<K: Kernel>(self) -> bool {
                 // SAFETY: `dispatch` checked the features `K` needs.
-                unsafe { Probe::<K>::new(self.0).test(self.1) }
+                unsafe {
+                    let mut probe = Probe::<K>::new(self.0);
+                    probe.load(self.1 >> 16);
+                    probe.test(self.1)
+                }
             }
         }
         if value < self.min || value > self.max {
@@ -277,12 +286,23 @@ impl StrataBitmap {
             unsafe fn run<K: Kernel>(self) {
                 let mut probe = Probe::<K>::new(self.0);
                 let v = &mut self.1[..];
-                let mut kept = 0;
-                for i in 0..v.len() {
-                    let x = v[i];
-                    v[kept] = x;
+                let (mut start, mut kept) = (0, 0);
+                while start < v.len() {
+                    // One chunk's values, or as many as fit in a sieve.
+                    let (key, most) = (v[start] >> 16, v.len().min(start + SIFT_MAX));
+                    let mut end = start + 1;
+                    while end < most && v[end] >> 16 == key {
+                        end += 1;
+                    }
                     // SAFETY: `dispatch` checked the features `K` needs.
-                    kept += unsafe { probe.test(x) } as usize;
+                    unsafe {
+                        probe.load(key);
+                        if let Some(&next) = v.get(end) {
+                            probe.prefetch(next >> 16);
+                        }
+                        kept = probe.retain(v, start..end, kept);
+                    }
+                    start = end;
                 }
                 self.1.truncate(kept);
             }
@@ -434,9 +454,11 @@ impl StrataBitmap {
                     // SAFETY: `dispatch` checked the features `K` needs.
                     let light = unsafe { s.light.open::<K>(s.ctx) };
                     for w in 0..4 {
-                        // SAFETY: as above.
-                        let mut m = s.heavy[w]
-                            | light.as_ref().map_or(0, |g| unsafe { K::gt8(g.counts[w], 0) });
+                        let mut m = s.heavy[w];
+                        if let Some(g) = &light {
+                            // SAFETY: as above.
+                            m |= unsafe { K::gt8(g.counts[w], 0) };
+                        }
                         while m != 0 {
                             let c = (w as u32) << 6 | m.trailing_zeros();
                             out.push((s.key as u16) << 8 | c as u16);
@@ -1022,9 +1044,9 @@ impl Blocks<'_> {
         }
     }
 
-    /// Visit the stored blocks selected by `wanted` as `(block number, bits)`.
+    /// Decode the stored blocks selected by `wanted`.
     #[inline(always)]
-    unsafe fn for_each<K: Kernel>(&self, wanted: [u64; 2], mut f: impl FnMut(usize, K::V)) {
+    unsafe fn write<K: Kernel>(&self, wanted: [u64; 2], out: &mut Bitmap) {
         let (mut r, mut pos) = (0, self.payload);
         for h in 0..2 {
             let mut m = self.present[h];
@@ -1034,7 +1056,8 @@ impl Blocks<'_> {
                     let Some(b) = self.parts::<K>(r, pos) else { return };
                     let i = m.trailing_zeros() as usize;
                     if wanted[h] >> i & 1 != 0 {
-                        f(h << 6 | i, self.decode::<K>(b));
+                        let block = out[(h << 6 | i) * 8..][..8].as_mut_ptr();
+                        K::write(self.decode::<K>(b), block.cast());
                     }
                     pos = b.end;
                 }
@@ -1096,9 +1119,7 @@ impl<'a> Container<'a> {
                         fill(bits, s, e);
                     }
                 }
-                Container::Blocks(blocks) => blocks.for_each::<K>(wanted, |b, v| {
-                    K::write(v, bits[b * 8..][..8].as_mut_ptr().cast());
-                }),
+                Container::Blocks(blocks) => blocks.write::<K>(wanted, bits),
                 Container::Narrow(node) => {
                     let mut vals = [0; 256];
                     let n = node.values::<K>(&mut vals);
@@ -1191,34 +1212,269 @@ impl<'a, K: Kernel> Probe<'a, K> {
         Self { set, span: None, key: u32::MAX, chunk: ChunkProbe::Empty }
     }
 
+    /// Open the chunk of the values with this `value >> 16`.
     #[inline(always)]
-    unsafe fn test(&mut self, x: u32) -> bool {
-        let lane = (x >> 16 & 0xFF) as usize;
+    unsafe fn load(&mut self, key: u32) {
+        if self.key == key {
+            return;
+        }
+        if self.key >> 8 != key >> 8 {
+            self.span = self.set.find_span((key >> 8) as u8).and_then(|i| {
+                let s = self.set.span(i)?;
+                Some((s, None))
+            });
+        }
+        self.key = key;
+        let lane = key as usize & 0xFF;
         // SAFETY: the caller runs with `K`'s features.
         unsafe {
-            if self.key != x >> 16 {
-                if self.key >> 8 != x >> 24 {
-                    self.span = self.set.find_span((x >> 24) as u8).and_then(|i| {
-                        let s = self.set.span(i)?;
-                        Some((s, None))
-                    });
-                }
-                self.key = x >> 16;
-                self.chunk = match &mut self.span {
-                    None => ChunkProbe::Empty,
-                    Some((s, _)) if has(&s.heavy, lane) => ChunkProbe::new(s.container(lane)),
-                    Some((s, light)) => {
-                        if light.is_none() {
-                            *light = s.light.open::<K>(s.ctx);
-                        }
-                        ChunkProbe::Light
+            self.chunk = match &mut self.span {
+                None => ChunkProbe::Empty,
+                Some((s, _)) if has(&s.heavy, lane) => ChunkProbe::new(s.container(lane)),
+                Some((s, light)) => {
+                    if light.is_none() {
+                        *light = s.light.open::<K>(s.ctx);
                     }
-                };
+                    ChunkProbe::Light
+                }
+            };
+        }
+    }
+
+    /// Fetch the start of the container of a chunk in the open span, which will be loaded next.
+    #[inline(always)]
+    unsafe fn prefetch(&self, key: u32) {
+        let lane = key as usize & 0xFF;
+        if let Some((s, _)) = &self.span
+            && key >> 8 == s.key as u32
+            && has(&s.heavy, lane)
+            && let Some(d) = s.dir.get(rank(&s.heavy, lane))
+        {
+            let at = s.at + (d & 0xFFFF_FFFF) as usize;
+            // SAFETY: a prefetch may take any address.
+            unsafe {
+                let p = s.ctx.ptr().wrapping_add(at * 8);
+                K::prefetch(p);
+                K::prefetch(p.wrapping_add(64));
             }
+        }
+    }
+
+    /// Whether the open chunk has the value `x`.
+    #[inline(always)]
+    unsafe fn test(&self, x: u32) -> bool {
+        // SAFETY: the caller runs with `K`'s features.
+        unsafe {
             match (&self.chunk, &self.span) {
-                (ChunkProbe::Light, Some((s, Some(g)))) => g.has::<2>(s.ctx, lane, x as u16),
+                (ChunkProbe::Light, Some((s, Some(g)))) => {
+                    g.has::<2>(s.ctx, (x >> 16 & 0xFF) as usize, x as u16)
+                }
                 (c, _) => c.test(x as u16),
             }
+        }
+    }
+
+    /// Move those of `v[range]` that are in the open chunk, where they all belong, to `v[kept..]`.
+    /// Returns the new `kept`.
+    #[inline(always)]
+    unsafe fn retain(&self, v: &mut [u32], range: Range<usize>, mut kept: usize) -> usize {
+        // SAFETY: the caller runs with `K`'s features.
+        unsafe {
+            if Sieve::fits(range.len(), &self.chunk) {
+                let base = self.key << 16;
+                let mut sieve = Sieve::new();
+                // Entries sort by position, which restores the order of the input.
+                for (i, &x) in v[range].iter().enumerate() {
+                    sieve.push((i as u32) << 16 | x & 0xFFFF);
+                }
+                sieve.sift(&self.chunk);
+                for &x in sieve.finish() {
+                    v[kept] = base | x & 0xFFFF;
+                    kept += 1;
+                }
+                return kept;
+            }
+            for i in range {
+                let x = v[i];
+                v[kept] = x;
+                kept += self.test(x) as usize;
+            }
+            kept
+        }
+    }
+}
+
+// ============================================================================
+// Sifting
+// ============================================================================
+
+/// Longest list that is sifted at once.
+const SIFT_MAX: usize = 256;
+/// Where whole strata are cheap to compare, a list is still better once this many pairs of strata
+/// would have to be.
+const SIFT_DEEP: usize = 240;
+/// Shorter lists are tested value by value.
+const SIFT_MIN: usize = 4;
+
+/// Up to [`SIFT_MAX`] values of one chunk, to be looked up together.
+///
+/// An entry is a 16-bit value under 16 bits of the caller's choice. Looking the list up in a
+/// strata node goes stratum by stratum: rank each value's bucket in the stratum's bucket mask,
+/// compare the suffix there, and keep only the values that are smaller than what they are looking
+/// for *and* whose bucket goes on. Buckets are short and most of a node's strata serve a few long
+/// ones, so the list empties long before the strata run out. That makes the cost follow the list,
+/// where expanding the node makes it follow the node's depth.
+struct Sieve {
+    list: [MaybeUninit<u32>; SIFT_MAX],
+    len: usize,
+    found: [MaybeUninit<u32>; SIFT_MAX],
+    hits: usize,
+}
+
+impl Sieve {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            list: [const { MaybeUninit::uninit() }; SIFT_MAX],
+            len: 0,
+            found: [const { MaybeUninit::uninit() }; SIFT_MAX],
+            hits: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, entry: u32) {
+        self.list[self.len].write(entry);
+        self.len += 1;
+    }
+
+    /// Move the values that are in `chunk`, one of the forms that [`fits`](Self::fits), to `found`.
+    #[inline(always)]
+    unsafe fn sift<K: Kernel>(&mut self, chunk: &ChunkProbe<'_, K>) {
+        // SAFETY: the caller runs with `K`'s features.
+        unsafe {
+            match chunk {
+                ChunkProbe::Lanes(ctx, g) => self.lanes(*ctx, g),
+                ChunkProbe::Narrow(node) => node.sift::<K>(self),
+                ChunkProbe::Blocks(blocks) => self.blocks::<K>(blocks),
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether looking `n` values up together beats testing them one by one.
+    #[inline(always)]
+    fn fits<K: Kernel>(n: usize, chunk: &ChunkProbe<'_, K>) -> bool {
+        n >= SIFT_MIN
+            && matches!(chunk, ChunkProbe::Lanes(..) | ChunkProbe::Narrow(_) | ChunkProbe::Blocks(_))
+    }
+
+    /// Look the whole list up in one stratum. `find` maps a value to the suffix it is after,
+    /// the suffix stored where that one would be, and whether its bucket has one at all.
+    #[inline(always)]
+    fn pass(&mut self, find: impl Fn(u16) -> (u16, u16, bool)) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            // SAFETY: the first `len <= SIFT_MAX` entries were written, `kept <= i`, and every
+            // entry is found at most once.
+            unsafe {
+                let entry = self.list.get_unchecked(i).assume_init();
+                let (want, have, there) = find(entry as u16);
+                self.found.get_unchecked_mut(self.hits).write(entry);
+                self.hits += (there & (have == want)) as usize;
+                self.list.get_unchecked_mut(kept).write(entry);
+                kept += (there & (have < want)) as usize;
+            }
+        }
+        self.len = kept;
+    }
+
+    /// Move the values that are in a 256-lane node to `found`.
+    #[inline(always)]
+    unsafe fn lanes<K: Kernel>(&mut self, ctx: Ctx<'_>, g: &Groups<K>) {
+        let mut at = g.payload;
+        for j in 0..g.depth {
+            if self.len == 0 {
+                return;
+            }
+            let mut masks = [0; 4];
+            for (m, c) in masks.iter_mut().zip(g.counts) {
+                // SAFETY: the caller runs with `K`'s features.
+                *m = unsafe { K::gt8(c, j as u8) };
+            }
+            self.pass(|x| {
+                let (w, lane) = ((x >> 14) as usize, x >> 8 & 63);
+                let r = (masks[w] & ((1 << lane) - 1)).count_ones() as usize;
+                // SAFETY: `open` checked that every counted suffix lies at least 64 bytes before
+                // the end of the image, and `r < 64`.
+                let have = unsafe { *ctx.ptr().add(at[w] + r) };
+                (x & 0xFF, have as u16, masks[w] >> lane & 1 != 0)
+            });
+            for (p, m) in at.iter_mut().zip(masks) {
+                *p += m.count_ones() as usize;
+            }
+        }
+    }
+
+    /// Move the values that are in a block container to `found`: first keep those whose byte is
+    /// occupied, which reads no payload, then test the rest.
+    #[inline(always)]
+    unsafe fn blocks<K: Kernel>(&mut self, blocks: &Blocks<'_>) {
+        if blocks.masks.is_empty() {
+            return;
+        }
+        let mut before = [0; 2];
+        before[1] = blocks.present[0].count_ones() as usize;
+        let mut kept = 0;
+        for i in 0..self.len {
+            // SAFETY: the first `len` entries were written and `kept <= i`. Stored blocks are
+            // never more than the bits in `present`, so `r <= masks.len()`, which `min` guards.
+            unsafe {
+                let entry = self.list.get_unchecked(i).assume_init();
+                let x = entry as u16;
+                let (h, b, byte) = ((x >> 15) as usize, x >> 9 & 63, x >> 3 & 63);
+                let r = before[h] + (blocks.present[h] & ((1 << b) - 1)).count_ones() as usize;
+                let stored = blocks.present[h] >> b & 1;
+                let mask = *blocks.masks.get_unchecked(r.min(blocks.masks.len() - 1));
+                self.list.get_unchecked_mut(kept).write(entry);
+                kept += (stored & mask >> byte) as usize;
+            }
+        }
+        for i in 0..kept {
+            // SAFETY: as above; the caller runs with `K`'s features.
+            unsafe {
+                let entry = self.list.get_unchecked(i).assume_init();
+                self.found.get_unchecked_mut(self.hits).write(entry);
+                self.hits += blocks.test::<K>(entry as u16) as usize;
+            }
+        }
+        self.len = 0;
+    }
+
+    /// The matches in ascending order of their entries. The list is empty afterwards.
+    #[inline(always)]
+    fn finish(&mut self) -> &[u32] {
+        let found = &mut self.found[..self.hits];
+        // SAFETY: `pass` and `blocks` wrote the first `hits` entries, and `MaybeUninit<u32>` has
+        // the layout of `u32`.
+        let found = unsafe { core::slice::from_raw_parts_mut(found.as_mut_ptr().cast::<u32>(), found.len()) };
+        self.hits = 0;
+        self.len = 0;
+        if found.len() > 1 {
+            found.sort_unstable();
+        }
+        found
+    }
+
+    /// Report the matches of entries that are plain values.
+    #[inline(always)]
+    fn report<S: Sink>(&mut self, base: u32, sink: &mut S) {
+        if S::COUNTS {
+            sink.add(self.hits);
+        } else if self.hits > 0
+            && let Some(out) = sink.out()
+        {
+            out.extend(self.finish().iter().map(|&x| base | x & 0xFFFF));
         }
     }
 }
@@ -1290,14 +1546,21 @@ unsafe fn intersect_spans<K: Kernel, S: Sink>(a: &Span<'_>, b: &Span<'_>, sink: 
         }
         let mid = sink.out().map_or(0, |v| v.len());
         for w in 0..4 {
-            let occupied = |g: &Option<Groups<K>>| match g {
-                Some(g) => K::gt8(g.counts[w], 0),
-                None => 0,
-            };
             // Chunks that are light on one side and heavy on the other.
-            let (oa, ob) = (occupied(&la) & b.heavy[w], occupied(&lb) & a.heavy[w]);
-            let index_a = if oa != 0 { la.as_ref().map(|g| g.index16(w)) } else { None };
-            let index_b = if ob != 0 { lb.as_ref().map(|g| g.index16(w)) } else { None };
+            let (mut oa, mut ob) = (0, 0);
+            let (mut index_a, mut index_b) = (None, None);
+            if let Some(g) = &la {
+                oa = K::gt8(g.counts[w], 0) & b.heavy[w];
+                if oa != 0 {
+                    index_a = Some(g.index16(w));
+                }
+            }
+            if let Some(g) = &lb {
+                ob = K::gt8(g.counts[w], 0) & a.heavy[w];
+                if ob != 0 {
+                    index_b = Some(g.index16(w));
+                }
+            }
             let mut m = a.heavy[w] & b.heavy[w] | oa | ob;
             while m != 0 {
                 let bit = m.trailing_zeros() as usize;
@@ -1355,7 +1618,7 @@ unsafe fn probe_few<K: Kernel, S: Sink>(
     // SAFETY: the caller runs with `K`'s features.
     unsafe {
         let mut hits = match other {
-            Container::Lanes(ctx, l) => {
+            Container::Lanes(ctx, l) if K::PERMUTES => {
                 // Read one stratum for every value at once. Reading them all is cheaper than
                 // mispredicting where to stop.
                 let Some(g) = l.open::<K>(ctx) else { return };
@@ -1380,9 +1643,17 @@ unsafe fn probe_few<K: Kernel, S: Sink>(
                 }
                 hits
             }
-            Container::Narrow(node) => narrow::few_narrow::<K>(vals, &node) & all,
+            Container::Narrow(node) if K::PERMUTES => narrow::few_narrow::<K>(vals, &node) & all,
             other => {
                 let probe = ChunkProbe::<K>::new(Some(other));
+                if Sieve::fits(n, &probe) {
+                    let mut sieve = Sieve::new();
+                    for &x in &vals[..n] {
+                        sieve.push(x as u32);
+                    }
+                    sieve.sift(&probe);
+                    return sieve.report(base, sink);
+                }
                 let mut hits = 0;
                 for (i, &v) in vals[..n].iter().enumerate() {
                     hits |= (probe.test(v) as u64) << i;
@@ -1412,6 +1683,22 @@ unsafe fn intersect_chunks<K: Kernel, S: Sink>(
     // SAFETY: the caller runs with `K`'s features.
     unsafe {
         match (a, b) {
+            (Container::Narrow(x), Container::Lanes(c, y))
+            | (Container::Lanes(c, y), Container::Narrow(x))
+                if !K::PERMUTES || x.node.depth * y.depth >= SIFT_DEEP =>
+            {
+                let Some(g) = y.open::<K>(*c) else { return };
+                let mut sieve = Sieve::new();
+                x.list::<K>(&mut sieve);
+                sieve.lanes(*c, &g);
+                sieve.report(base, sink);
+            }
+            (Container::Narrow(x), Container::Blocks(y)) | (Container::Blocks(y), Container::Narrow(x)) => {
+                let mut sieve = Sieve::new();
+                x.list::<K>(&mut sieve);
+                sieve.blocks::<K>(y);
+                sieve.report(base, sink);
+            }
             (Container::Lanes(ca, x), Container::Lanes(cb, y)) => {
                 lanes8::<K, S>(*ca, x, *cb, y, base, sink);
             }
@@ -1429,7 +1716,10 @@ unsafe fn intersect_chunks<K: Kernel, S: Sink>(
             (Container::Runs(x, n), Container::Runs(y, m)) => runs::<S>((x, *n), (y, *m), base, sink),
             (Container::Lanes(ctx, l), other) | (other, Container::Lanes(ctx, l)) => {
                 let Some(g) = l.open::<K>(*ctx) else { return };
-                let lanes: [u64; 4] = core::array::from_fn(|w| K::gt8(g.counts[w], 0));
+                let mut lanes = [0; 4];
+                for (l, c) in lanes.iter_mut().zip(g.counts) {
+                    *l = K::gt8(c, 0);
+                }
                 // Decode only the blocks that these lanes can hit.
                 let wanted = [
                     pair_mask(lanes[0]) | pair_mask(lanes[1]) << 32,
@@ -1694,6 +1984,17 @@ unsafe fn lanes8<K: Kernel, S: Sink>(
     }
 }
 
+/// Expand 16-bit suffixes to 64 lanes. Those of the low 32 lanes precede those of the high 32.
+#[inline(always)]
+unsafe fn expand16x64<K: Kernel>(keep: [K::V; 2], m: u64, p: *const u8) -> [K::V; 2] {
+    let low = m as u32;
+    // SAFETY: the caller runs with `K`'s features, and `p` starts a validated stratum.
+    unsafe {
+        let high = p.add(2 * low.count_ones() as usize);
+        [K::expand16(keep[0], low, p), K::expand16(keep[1], (m >> 32) as u32, high)]
+    }
+}
+
 /// Two spans' 16-bit strata: 32 chunks per comparison.
 #[inline(always)]
 unsafe fn lanes16<K: Kernel, S: Sink>(
@@ -1713,19 +2014,11 @@ unsafe fn lanes16<K: Kernel, S: Sink>(
             if K::gt8(a.counts[w], 0) & occupied == 0 {
                 continue;
             }
-            // Within a stratum, suffixes of the low 32 lanes precede those of the high 32.
-            let expand = |keep: [K::V; 2], m: u64, p: *const u8| {
-                let low = m as u32;
-                [
-                    K::expand16(keep[0], low, p),
-                    K::expand16(keep[1], (m >> 32) as u32, p.add(2 * low.count_ones() as usize)),
-                ]
-            };
             let mut p = cb.ptr().add(b.payload[w]);
             let mut v = [K::zero(); 2];
             for j in 0..b.depth {
                 let m = K::gt8(b.counts[w], j as u8);
-                v = expand(v, m, p);
+                v = expand16x64::<K>(v, m, p);
                 strata.add(j).write(v[0]);
                 strata.add(MAX_DEPTH + j).write(v[1]);
                 p = p.add(2 * m.count_ones() as usize);
@@ -1746,7 +2039,7 @@ unsafe fn lanes16<K: Kernel, S: Sink>(
                         depth -= 1;
                     }
                 }
-                let v = expand([K::zero(); 2], m, p);
+                let v = expand16x64::<K>([K::zero(); 2], m, p);
                 p = p.add(2 * m.count_ones() as usize);
                 let n = depth.next_multiple_of(2);
                 let low = K::hits16(v[0], strata, n) as u64;

@@ -55,6 +55,17 @@ fn shapes() -> Vec<(&'static str, Vec<u32>)> {
         mixed.extend((0..n).map(|_| c << 16 | r.below(1 << 16) as u32));
     }
     v.push(("mixed", mixed));
+    // Chunks whose values crowd into a few buckets: strata that are deep but nearly empty.
+    for (name, seed) in [("skewed", 11), ("skewed too", 12)] {
+        let (mut r, mut skewed) = (Rng(seed), Vec::new());
+        for c in 0..40u32 {
+            for _ in 0..3 + r.below(24) {
+                let (area, n) = (r.below(256) as u32, r.below(28));
+                skewed.extend((0..n).map(|_| c << 16 | area << 8 | r.below(256) as u32));
+            }
+        }
+        v.push((name, skewed));
+    }
     for (_, s) in &mut v {
         s.sort_unstable();
         s.dedup();
@@ -118,16 +129,57 @@ fn set_algebra_matches_btreeset() {
     }
 }
 
+/// The k-way filter works on batches of one chunk's values, whatever their order.
+#[test]
+fn retain_keeps_order_and_duplicates() {
+    let mut r = Rng(5);
+    for (name, v) in shapes() {
+        let s = StrataBitmap::from_sorted(&v);
+        let mut input = Vec::new();
+        for _ in 0..30 {
+            let chunk = if v.is_empty() {
+                0
+            } else {
+                v[r.below(v.len() as u64) as usize] & !0xFFFF
+            };
+            let here =
+                &v[v.partition_point(|&x| x < chunk)..v.partition_point(|&x| x <= chunk | 0xFFFF)];
+            for _ in 0..r.below(700) {
+                input.push(match r.below(2) {
+                    0 if !here.is_empty() => here[r.below(here.len() as u64) as usize],
+                    _ => chunk | r.below(1 << 16) as u32,
+                });
+            }
+        }
+        let want: Vec<u32> = input
+            .iter()
+            .copied()
+            .filter(|x| v.binary_search(x).is_ok())
+            .collect();
+        for backend in Backend::all() {
+            let mut got = input.clone();
+            on(&s, backend).retain_common(&mut got);
+            assert_eq!(got, want, "{name} {backend:?}");
+        }
+    }
+}
+
 #[test]
 fn every_container_kind_is_exercised() {
     let mut kinds = BTreeSet::new();
     let (mut light, mut masked) = (false, BTreeSet::new());
+    // Deepest narrow and 256-lane node of each chunk number.
+    let mut depths = [[0; 2]; 256];
     for (_, v) in shapes() {
         let s = StrataBitmap::from_sorted(&v);
         for i in 0..s.spans {
             let span = s.span(i).unwrap();
             light |= span.light.n > 0;
-            for d in span.dir {
+            let heavy = (0..256).filter(|&c| has(&span.heavy, c));
+            for (c, d) in heavy.zip(span.dir) {
+                if let Some(k) = [KIND_NARROW, KIND_LANES].iter().position(|&k| k == d >> 60) {
+                    depths[c][k] = depths[c][k].max(d >> 52 & 0x3F);
+                }
                 kinds.insert(d >> 60);
                 if d >> 60 == KIND_LANES {
                     masked.insert(d >> 51 & 1);
@@ -136,7 +188,11 @@ fn every_container_kind_is_exercised() {
         }
     }
     assert!(light);
-    assert_eq!(kinds, BTreeSet::from([KIND_LANES, KIND_BLOCKS, KIND_RAW, KIND_RUNS, KIND_NARROW]));
+    assert!(depths.iter().any(|d| d[0] * d[1] >= SIFT_DEEP as u64));
+    assert_eq!(
+        kinds,
+        BTreeSet::from([KIND_LANES, KIND_BLOCKS, KIND_RAW, KIND_RUNS, KIND_NARROW])
+    );
     assert_eq!(masked.len(), 2);
 }
 

@@ -233,22 +233,22 @@ These numbers come from a **different machine** than the ones above: a 4-core cl
 
 | Sizes | Count: `StrataBitmap` | vs `roaring` | vs CRoaring | List: `StrataBitmap` | vs `roaring` | vs CRoaring | Bits per value: `StrataBitmap` / `EliasFano` / Roaring |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 1k × 1k | 0.51 µs | 6.5× | 6.7× | 0.51 µs | 13× | 23× | 18.0 / 16.9 / 31.8 |
-| 4k × 4k | 2.61 µs | 2.8× | 2.4× | 2.61 µs | 4.0× | 5.9× | 16.6 / 14.8 / 20.0 |
-| 8k × 8k | 13.6 µs | **0.71×** | **0.52×** | 14.5 µs | **0.88×** | 1.1× | 16.4 / 13.5 / 18.0 |
-| 16k × 16k | 13.9 µs | 1.1× | **0.65×** | 14.6 µs | 1.3× | 1.4× | 14.3 / 12.5 / 17.0 |
-| 32k × 32k | 22.4 µs | 1.5× | **0.59×** | 29.1 µs | 1.6× | 1.1× | 12.3 / 11.5 / 16.5 |
-| 65k × 65k | 40.0 µs | 1.8× | **0.93×** | 47.9 µs | 1.8× | 1.1× | 11.1 / 10.5 / 16.3 |
-| 130k × 130k | 61.5 µs | 2.4× | 1.4× | 78.2 µs | 2.3× | 1.6× | 9.8 / 9.5 / 16.1 |
-| 260k × 260k | 102 µs | 2.8× | 1.8× | 144 µs | 2.4× | 1.7× | 9.1 / 8.5 / 16.1 |
-| 1M × 1M | 312 µs | 3.4× | 2.2× | 902 µs | 1.7× | 0.97× | 6.6 / 6.5 / 16.0 |
-| 3.7M × 3.7M | 121 µs | 1.9× | 1.1× | 619 µs | 13× | 1.4× | 4.5 / 4.7 / 4.5 |
-| 1k × 130k | 16.9 µs | 0.94× | 0.92× | 17.5 µs | 1.1× | 1.1× | |
-| 1k × 1M | 16.3 µs | 1.4× | 2.9× | 15.8 µs | 1.8× | 1.9× | |
-| 20k × 1M | 344 µs | 1.1× | **0.61×** | 347 µs | 1.3× | **0.75×** | |
-| 130k × 1M | 305 µs | 1.8× | 0.95× | 372 µs | 1.7× | 1.0× | |
-| 130k × 130k, clustered | 65.5 µs | 2.9× | 2.2× | 84.3 µs | 2.6× | 1.9× | 5.2 / 9.5 / 8.8 |
-| 1M × 1M, clustered | 299 µs | 6.4× | 5.3× | 537 µs | 6.4× | 3.4× | 3.5 / 6.5 / 8.4 |
+| 1k × 1k | 0.49 µs | 5.9× | 6.5× | 0.50 µs | 11× | 18× | 18.0 / 16.9 / 31.8 |
+| 4k × 4k | 2.55 µs | 2.5× | 2.4× | 2.60 µs | 3.2× | 4.9× | 16.6 / 14.8 / 20.0 |
+| 8k × 8k | 13.6 µs | **0.62×** | **0.53×** | 14.1 µs | **0.76×** | 1.1× | 16.4 / 13.5 / 18.0 |
+| 16k × 16k | 15.3 µs | **0.85×** | **0.60×** | 16.2 µs | 1.1× | 1.3× | 14.3 / 12.5 / 17.0 |
+| 32k × 32k | 23.3 µs | 1.1× | **0.60×** | 26.9 µs | 1.5× | 1.6× | 12.3 / 11.5 / 16.5 |
+| 65k × 65k | 39.0 µs | 1.4× | **0.93×** | 50.4 µs | 1.5× | 1.7× | 11.1 / 10.5 / 16.3 |
+| 130k × 130k | 60.5 µs | 1.9× | 1.4× | 80.3 µs | 1.9× | 2.1× | 9.8 / 9.5 / 16.1 |
+| 260k × 260k | 99.6 µs | 2.4× | 1.7× | 135 µs | 2.1× | 2.5× | 9.1 / 8.5 / 16.1 |
+| 1M × 1M | 316 µs | 2.9× | 2.1× | 815 µs | 1.5× | 1.6× | 6.6 / 6.5 / 16.0 |
+| 3.7M × 3.7M | 138 µs | 1.9× | **0.88×** | 590 µs | 10× | 1.4× | 4.5 / 4.7 / 4.5 |
+| 1k × 130k | 17.9 µs | **0.77×** | **0.75×** | 18.5 µs | **0.89×** | **0.93×** | |
+| 1k × 1M | 16.4 µs | 1.3× | 2.8× | 17.0 µs | 1.4× | 1.6× | |
+| 20k × 1M | 209 µs | 1.7× | **0.94×** | 212 µs | 1.8× | 1.1× | |
+| 130k × 1M | 273 µs | 1.7× | **0.94×** | 329 µs | 1.7× | 1.0× | |
+| 130k × 130k, clustered | 50.1 µs | 3.4× | 2.3× | 82.5 µs | 2.3× | 1.6× | 5.2 / 9.5 / 8.8 |
+| 1M × 1M, clustered | 276 µs | 6.3× | 4.8× | 486 µs | 6.0× | 3.3× | 3.5 / 6.5 / 8.4 |
 
 CRoaring is the better choice when you mostly *count* matches between sets of 30 to 250 values per 65,536.
 
@@ -256,17 +256,25 @@ CRoaring is the better choice when you mostly *count* matches between sets of 30
 
 | | Bits per posting: natural / clustered | Mean query: natural | Mean query: clustered |
 |---|---:|---:|---:|
-| **`StrataBitmap`** | 8.05 / 7.19 | **66.7 µs** | 49.5 µs |
-| [Sliced](https://github.com/jermp/s_indexes) (Pibiri, 2019), with `StrataBitmap`'s query plan | 10.32 / 8.02 | 83.7 µs | **44.6 µs** |
-| Sliced, with its author's plan | 10.32 / 8.02 | 378 µs | 159 µs |
-| CRoaring | 11.95 / 10.93 | 110 µs | 73.8 µs |
-| `roaring` | 11.95 / 10.93 | 120 µs | 79.5 µs |
-| [Partitioned Elias-Fano](https://github.com/ot/partitioned_elias_fano) (Ottaviano & Venturini, 2014) | **6.99 / 5.75** | 182 µs | 101 µs |
-| [Tries](https://github.com/jpcastillog/compressed-binary-tries) (Arroyuelo & Castillo, 2022), 64-bit leaves | 25.45 / 17.76 | 499 µs | 174 µs |
-| Tries, plain | 10.64 / 8.64 | 640 µs | 255 µs |
+| **`StrataBitmap`** | 8.05 / 7.19 | **63.7 µs** | **41.5 µs** |
+| [Sliced](https://github.com/jermp/s_indexes) (Pibiri, 2019), with `StrataBitmap`'s query plan | 10.32 / 8.02 | 78.9 µs | 42.3 µs |
+| Sliced, with its author's plan | 10.32 / 8.02 | 368 µs | 158 µs |
+| CRoaring | 11.95 / 10.93 | 108 µs | 64.3 µs |
+| `roaring` | 11.95 / 10.93 | 105 µs | 69.6 µs |
+| [Partitioned Elias-Fano](https://github.com/ot/partitioned_elias_fano) (Ottaviano & Venturini, 2014) | **6.99 / 5.75** | 179 µs | 98.8 µs |
+| [Tries](https://github.com/jpcastillog/compressed-binary-tries) (Arroyuelo & Castillo, 2022), 64-bit leaves | 25.45 / 17.76 | 468 µs | 175 µs |
+| Tries, plain | 10.64 / 8.64 | 628 µs | 239 µs |
 
-- **On clustered lists Sliced is about 10% faster** than `StrataBitmap` and takes 12% more space. That held in three of three runs.
-- **`StrataBitmap`'s speed needs AVX-512 VBMI2.** With every contestant built without AVX-512, on the same machine, its mean is 130 µs natural and 96 µs clustered. Sliced takes 72 and 40 µs, CRoaring 90 and 65 µs. The size advantage stays.
+- **On clustered lists, `StrataBitmap` and Sliced are level:** `StrataBitmap` was 2% to 5% faster in every run, which is less than single results vary. Sliced takes 12% more space.
+- **Without AVX-512, Sliced is faster on clustered lists.** The same machine with AVX-512 turned off for `StrataBitmap`, Sliced and CRoaring:
+
+  | Without AVX-512 | Mean query: natural | Mean query: clustered |
+  |---|---:|---:|
+  | **`StrataBitmap`** | **76.5 µs** | 51.1 µs |
+  | Sliced, with `StrataBitmap`'s query plan | 78.1 µs | **40.7 µs** |
+  | CRoaring | 104 µs | 67.1 µs |
+
+  The first row is level with Sliced on natural lists. On clustered ones Sliced's lead was between 17% and 39% from run to run. This stands in for a CPU that has only AVX2; no such CPU, AMD or ARM, was measured.
 - "Query plan" means intersecting the two shortest lists, then testing the matches against the rest. For CRoaring it makes little difference.
 
 Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and builds the index in about 12 minutes.
@@ -275,9 +283,9 @@ Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and 
 
 | Format | File | Median query | Mean query |
 |---|---:|---:|---:|
-| **`StrataBitmap` images** | **11.6 MB** | **15.6 µs** | 37.0 µs |
-| CRoaring views | 15.0 MB | 19.9 µs | 35.3 µs |
-| `roaring`, deserialized per query | 15.0 MB | 42.6 µs | 71.8 µs |
+| **`StrataBitmap` images** | **11.6 MB** | **16.7 µs** | 38.5 µs |
+| CRoaring views | 15.0 MB | 18.8 µs | 33.2 µs |
+| `roaring`, deserialized per query | 15.0 MB | 41.0 µs | 67.1 µs |
 
 **Mapped indexes over 20M sorted `u64`,** each opened in a fresh process with the file in the page cache. *Query* is latency: each query waits for the one before it.
 
@@ -312,7 +320,7 @@ Reproduce with `benches/postings` (see its `Cargo.toml`): it fetches 1.7 GB and 
 | Dynamic **tree/forest** needing **path queries** (resistance, bottleneck `min`), **rooted subtree queries**, LCA, or **nearest marked vertex** | `mouklib::ufo_tree::UfoForest` | $O(\log V)$ for all queries simultaneously, handles 10k-degree hubs without ternarization, supports batch `link`/`cut`. Use `DynamicGraph` if cycles exist. |
 | In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
 | Versions, snapshots, or branches that must **survive a restart** and share storage | `mouklib::prolly::ProllyStore` | A commit writes only changed nodes with one `fsync`; old versions open instantly and `diff` skips what they share. If you only need the newest version, `redb` commits and reads faster. |
-| Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and, on CPUs with AVX-512 VBMI2, usually faster to intersect. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536 or for speed on other CPUs. |
+| Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and usually faster to intersect, with AVX-512 VBMI2 or AVX2. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536. |
 | Large static indexes in a daemon that must **start fast and stay small** | `mouklib::image::Image` + `EliasFano` / `STreeU32` / `STreeU64` / `StrataBitmap` | Queried in the mapped file; the kernel shares and evicts the pages. |
 | Incremental DAG cycle detection & live topological order (plugin call graphs, recipe/build DAGs) | `mouklib::graph::DynamicDag` | $O(1)$ forward edges + warm-start order hints (**130× faster than `petgraph`**). |
 | Mutable sorted-neighborhood graphs or static CSR analytics (Dijkstra, bridges, triangles) | `mouklib::graph::PackedGraph` / `CsrGraph` | Sortledton/CPMA-style 64-elem hub blocks (`PackedGraph`) freezing cleanly into `CsrGraph` for `dijkstra_radix`, iterative Tarjan `bridges`/`articulation_points`/`biconnected_components`, and `count_triangles`. |
