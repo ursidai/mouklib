@@ -11,7 +11,8 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `strata::StrataBitmap`: immutable compressed `u32` set that stores Elias-Fano suffixes transposed, so that SIMD intersects 64 buckets at a time on the compressed form. AVX-512 VBMI2, AVX2, and portable kernels; faster than CRoaring on real queries with either of the first two. `Layout::Sliced` is for clustered values.
 - `prolly::{ProllyStore, ProllyStored, Commit, Version}`: named `ProllyTree` versions in one crash-safe file. Nodes are stored once by hash, commits append only changed nodes, and checked-out trees read nodes when they are first used.
 - `prolly::ProllyTree::three_way_merge_with`: a three-way merge that resolves conflicts with a function.
-- `benches/storage`: comparison with CRoaring, `roaring`, `sux`, `prolly-map`, and `redb`. Results are in the README.
+- `micro_batcher::{MicroBatcher, Policy, Batch}`: groups items into batches per key and decides when each should go, from the cost of a flush instead of a delay. It learns from past arrivals, and costs at most 2.125× as much as a schedule that knows the future, plus four flushes and about one tick per item. The caller passes the time, so it fits any event loop.
+- `benches/storage`: comparison with CRoaring, `roaring`, `sux`, `prolly-map`, `redb`, and tokio's `DelayQueue`. Results are in the README.
 - `benches/postings`: `StrataBitmap` against sliced indexes, compressed tries, partitioned Elias-Fano, and Roaring on MS MARCO posting lists and queries.
 
 ### Changed

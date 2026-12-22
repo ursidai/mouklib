@@ -78,6 +78,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::voxel` | `sky_sweep_row_u8`, `collect_sky_boundary_x`, `pack_nibbles_u8`, `unpack_nibbles_u8`, `voronoi_3d_nearest3` | AVX-512BW 64-col branchless sky sweep (**11.3× faster**), 4-neighbor boundary seeding (**7.0× faster**), zero-shuffle 64↔32 nibble packing (**52.7× faster @ 136 GB/s**), & 9-op sorting-network 3D Voronoi top-3 (**2.81× faster @ 202 Mq/s**) |
 | `mouklib::spatial` | `Aabb3D`, `AabbIndex3D`, `Bvh3D` | Unrolled 2×16 branchless AVX-512 flat SoA AABB index (**3.97× faster** `intersects_any` on 256 boxes, $O(1)$ `push`/`truncate`) + static 16-ary SoA BVH (**43.5× faster** `query_overlaps` on 2,000 boxes) |
 | `mouklib::timing_wheel` | `TimingWheel` | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel** (Varghese–Lauck '97): $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-allocation cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `std::BTreeMap`) |
+| `mouklib::micro_batcher` | `MicroBatcher`, `Policy` | **Event-driven micro-batching without a delay to tune**: learns from past arrivals when waiting pays, at most 2.125× the cost of a schedule that knows the future, one timer per key, no clock or threads |
 
 ---
 
@@ -330,6 +331,28 @@ These keys are evenly spread, which suits `PgmIndex`: its 20M keys need 0.2 MB o
 | Keys | 100 | 100 | **0.21 ms** | 1,764 ms | 19.4 ms |
 | Keys | 100,000 | 10 | **0.33 ms** | 250 ms | 7.3 ms |
 
+**Micro-batching, quality of the decisions:** flush costs plus the waiting time of all items, relative to the best schedule made with knowledge of all arrivals. A flush costs as much as one item waiting for 1,000 ticks. The best fixed delay is chosen separately for each row, after the fact. "Classical" is the rule of Dooly, Goldman, and Scott, which `MicroBatcher` follows with `learn(false)`.
+
+| Arrivals | `MicroBatcher` | Classical | Delay of 100 | Delay of 500 | Best fixed delay |
+|---|---:|---:|---:|---:|---:|
+| Random, every 10 ticks | **1.12** | 1.13 | 1.19 | 2.23 | 1.16 (145) |
+| Random, every 100 ticks | **1.21** | 1.25 | 1.74 | 1.38 | 1.32 (355) |
+| Random, every 1,000 ticks | **1.41** | 1.55 | **1.41** | 1.52 | **1.41** (0) |
+| Random, every 10,000 ticks | **1.05** | 1.91 | 1.14 | 1.51 | **1.05** (0) |
+| Bursts of 50 | **1.18** | 1.27 | 1.22 | 4.14 | 1.20 (93) |
+| Bursts of 5 on average | **1.30** | 1.61 | 1.33 | 2.26 | 1.31 (116) |
+| Every 1,001 ticks exactly, the worst case of the classical rule | **1.00** | 2.00 | 1.10 | 1.50 | **1.00** (0) |
+| 1,000 keys, from hot to rare | **1.20** | 1.65 | 1.33 | 1.51 | 1.32 (145) |
+
+**Micro-batching, time per item** (median of 3 runs, which differed by up to 1.8×). All but the first column make the same batches by the classical rule. An outdated-entry heap is faster with a million keys, where most time goes into cache misses.
+
+| Keys | Items per batch | `MicroBatcher` | `learn(false)` | Map + `BTreeSet` | Map + lazy `BinaryHeap` | Map + tokio `DelayQueue` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 16 | 78 ns | **43 ns** | 137 ns | 102 ns | 92 ns |
+| 10,000 | 2 | 309 ns | **126 ns** | 266 ns | 172 ns | 260 ns |
+| 10,000 | 17 | 238 ns | **100 ns** | 313 ns | 407 ns | 201 ns |
+| 1,000,000 | 27 | 781 ns | 647 ns | 1,352 ns | **422 ns** | 907 ns |
+
 ---
 
 ## Where to Use What (Quick Selection Guide)
@@ -350,6 +373,7 @@ These keys are evenly spread, which suits `PgmIndex`: its 20M keys need 0.2 MB o
 | Dense voxel lighting sweeps, boundary seeding, Anvil nibble packing & 3D Voronoi top-3 | `mouklib::voxel` | 64-voxel AVX-512BW lighting & **136 GB/s** nibble packing + branchless 16-wide 9-op sorting-network Voronoi (`4.95 ns/query`). |
 | Dynamic/incremental 3D AABB overlap checks (`N <= 512`) vs large static 3D broadphase (`N > 256`) | `mouklib::spatial::AabbIndex3D` vs `Bvh3D` | Use `AabbIndex3D` for $O(1)$ `push`/`truncate` (Jigsaw `FreeSpace`, **3.97× faster**); use `Bvh3D` for static world-scale overlap queries (**43.5× faster**). |
 | Discrete-tick simulation calendars & timeout schedulers with exact per-tick FIFO | `mouklib::timing_wheel::TimingWheel` | 4-level 64-ary XOR-prefix bitmask wheel ($O(1)$ `push`, 1-cycle `tzcnt` `next_due`, covers 16.7M ticks without `BTreeMap` churn). |
+| **Batching** writes, `fsync`s, requests, or logs per key at rates that vary | `mouklib::micro_batcher::MicroBatcher` | Give it the cost of a flush instead of a delay. `Policy::learn(false)` takes 1.2× to 2.5× less time per item and usually makes worse batches. Use `TimingWheel` if due times are fixed in advance |
 
 ---
 
@@ -425,7 +449,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 # Full 11-arena divan SOTA benchmark suite
 cargo bench --bench sota
 
-# Bitmaps, mapped indexes, and stores against CRoaring, sux, prolly-map, and redb
+# Bitmaps, mapped indexes, stores, merges, and batching against CRoaring, sux, prolly-map, redb, and tokio
 # (a package of its own: about 150 dependencies and a C compiler)
 (cd benches/storage && cargo run --release)
 

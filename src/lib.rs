@@ -70,6 +70,7 @@
 //! | [`voxel`] | [`voxel::sky_sweep_row_u8`], [`voxel::collect_sky_boundary_x`], [`voxel::pack_nibbles_u8`], [`voxel::voronoi_3d_nearest3`] | AVX-512BW 64-col sky sweep (**11.3× faster**), 4-neighbor boundary seed (**7.0× faster**), zero-shuffle 64→32 nibble pack (**52.7× faster @ 136 GB/s**), & 9-op sorting-network 3D Voronoi top-3 (**2.81× faster @ 202 Mq/s**) |
 //! | [`spatial`] | [`spatial::Aabb3D`], [`spatial::AabbIndex3D`], [`spatial::Bvh3D`] | Branchless 2×16 AVX-512 dynamic SoA AABB index (**3.97× faster** `intersects_any` on 256 boxes) + static 16-ary SoA BVH (**43.5× faster** `query_overlaps` on 2,000 boxes) |
 //! | [`timing_wheel`] | [`timing_wheel::TimingWheel`] | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel**: $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-alloc cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `BTreeMap`) |
+//! | [`micro_batcher`] | [`micro_batcher::MicroBatcher`] | **Event-driven micro-batching per key**: learns when waiting for company pays, at most 2.125× the cost of a schedule that knows the future, no delay to tune, no clock or threads |
 //!
 //! ## Choosing the Right Data Structure
 //! - **Hash Maps:** Use [`f14::F14ValueMap`] for high delete/insert churn or tight tail latency;
@@ -123,6 +124,8 @@
 //!   (`N <= 512`) and [`spatial::Bvh3D`] for large static 3D broadphase (`N > 256`);
 //!   [`voxel`] kernels for dense sky-light sweeps, boundary seeding, Anvil nibble packing, and
 //!   3D Voronoi top-3; and [`timing_wheel::TimingWheel`] for $O(1)$ FIFO discrete-tick calendars.
+//! - **Batching Writes, Requests & Logs:** Use [`micro_batcher::MicroBatcher`] with the cost of a flush
+//!   to decide how long items should wait for each other.
 //!
 //! ## Optional Cargo Features
 //! - **Default (`[]`):** **Zero runtime dependencies** (includes portable spec-exact BLAKE3-256).
@@ -182,6 +185,7 @@ pub mod heavy_hitters;
 pub mod image;
 pub mod kll;
 pub mod merge;
+pub mod micro_batcher;
 pub mod noise;
 pub mod ops;
 pub mod pgm;

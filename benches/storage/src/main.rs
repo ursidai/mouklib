@@ -1,8 +1,9 @@
-//! Mapped images, `StrataBitmap`, and `ProllyStore` against the best crates for each job.
+//! Mapped images, `StrataBitmap`, `ProllyStore`, and `MicroBatcher` against the best crates for each job.
 //!
 //! Run all sections, or name the ones to run: `cargo run --release -- bitmap postings`.
 //! Every section checks that all contestants return the same answers.
 
+mod batch;
 mod bitmap;
 mod index;
 mod merge;
@@ -81,12 +82,13 @@ fn main() {
     {
         return index::row_process(rest);
     }
-    let sections: [(&str, fn()); 5] = [
+    let sections: [(&str, fn()); 6] = [
         ("bitmap", bitmap::operations),
         ("postings", bitmap::postings),
         ("index", index::run),
         ("store", store::run),
         ("merge", merge::run),
+        ("batch", batch::run),
     ];
     for (name, run) in sections {
         if args.is_empty() || args.iter().any(|a| a == name) {
