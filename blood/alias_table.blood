@@ -1,0 +1,96 @@
+/// Weighted random choice in constant time (Walker's alias method, with Vose's construction).
+///
+/// Like [[EliasFano]], a table is its own image, and files are interchangeable with the Rust crate's.
+namespace mouklib
+
+/// `ALIA`
+priv const ALIAS_KIND: u32 = 0x4149_4c41
+
+@derive(Copy, Eq, Show)
+pub enum WeightError {
+    /// There are no weights, or more than `u32.MAX`.
+    BadCount
+    /// The weight at `at` is negative, infinite or NaN.
+    BadWeight { at: u64 }
+    /// The sum is zero, or too large or too small to scale the weights by it.
+    BadTotal
+}
+
+/// Slot `i` is a `u32` threshold and the `u32` to return from the threshold on. Below it, the answer
+/// is `i`.
+pub struct AliasTable { priv bytes: Vec<u8>, priv count: u64 }
+
+@derive(Copy)
+pub struct AliasTable.View { priv slots: [u8], priv count: u64 }
+
+pub fn AliasTable.from_weights(weights: [f64]) -> AliasTable fails { WeightError } {
+    let n = weights.len()
+    if n == 0 || n > std.u32.MAX.to_u64() { fail .BadCount }
+    let total = 0.0
+    for i in 0..n {
+        if !(weights[i] >= 0.0) || !weights[i].is_finite() { fail .BadWeight { at: i } }
+        total += weights[i]
+    }
+    let scale = n.to_f64() / total
+    if !total.is_finite() || !scale.is_finite() || scale == 0.0 { fail .BadTotal }
+
+    let share: Vec<f64> = [w * scale for w in weights]
+    let small: Vec<u32> = []
+    let large: Vec<u32> = []
+    for i in 0..n { if share[i] < 1.0 { small.push(i.to_u32()) } else { large.push(i.to_u32()) } }
+
+    let bytes: Vec<u8> = std.Vec.zeroed_u8(64 + image_pad(8 * n))
+    while small.len() > 0 && large.len() > 0 {
+        let s = small[small.len() - 1].to_u64()
+        let l = large[large.len() - 1].to_u64()
+        small.truncate(small.len() - 1)
+        // The slot of `s` is filled up with a part of `l`. The conversion saturates.
+        let bound = (share[s] * 4_294_967_296.0).round().to_u32()
+        bytes.put_u64_le(64 + 8 * s, bound.to_u64() | (l << 32))
+        share[l] = share[l] + share[s] - 1.0
+        if share[l] < 1.0 {
+            large.truncate(large.len() - 1)
+            small.push(l.to_u32())
+        }
+    }
+    // Up to rounding, the rest have a slot of their own.
+    for i in large { alias_fill(mut bytes, i.to_u64()) }
+    for i in small { alias_fill(mut bytes, i.to_u64()) }
+    image_seal(mut bytes, ALIAS_KIND, [n, 0, 0, 0])
+    AliasTable { bytes: move bytes, count: n }
+}
+
+priv fn alias_fill(mut bytes: Vec<u8>, i: u64) { bytes.put_u64_le(64 + 8 * i, 0xffff_ffff | (i << 32)) }
+
+/// The image, ready to be written to a file.
+pub fn AliasTable.image(t: AliasTable) -> [u8] { t.bytes }
+
+@inline(always)
+pub fn AliasTable.view_of(t: AliasTable) -> AliasTable.View {
+    AliasTable.View { slots: t.bytes.view_of()[64..], count: t.count }
+}
+
+/// The number of outcomes.
+pub fn AliasTable.len(t: AliasTable) -> u64 { t.count }
+
+@inline(always)
+pub fn AliasTable.sample(t: AliasTable, random: u64) -> u64 { t.view_of().sample(random) }
+
+/// Opens the image at the start of `image` without copying it.
+pub fn AliasTable.View.open(image: [u8]) -> AliasTable.View fails { ImageError } {
+    let h = image_open(image, ALIAS_KIND)?
+    let count = h.words[0]
+    if count == 0 || count > std.u32.MAX.to_u64() { fail .BadHeader }
+    if (h.words[1] | h.words[2] | h.words[3]) != 0 || h.total != 64 + image_pad(8 * count) { fail .BadHeader }
+    AliasTable.View { slots: image[64..h.total], count }
+}
+
+pub fn AliasTable.View.len(v: AliasTable.View) -> u64 { v.count }
+
+/// Turns 64 uniform random bits into an outcome. Weight 0 is never chosen.
+@inline(always) @overflow(wrap)
+pub fn AliasTable.View.sample(v: AliasTable.View, random: u64) -> u64 {
+    let i = ((random >> 32) * v.count) >> 32
+    let slot = std.bytes.load_u64_le(v.slots, 8 * i)
+    if (random & 0xffff_ffff) < (slot & 0xffff_ffff) { i } else { slot >> 32 }
+}

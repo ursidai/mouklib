@@ -1,0 +1,49 @@
+namespace mouklib
+
+test "a wheel answers like that of Rust" {
+    for c in VEC_TIMING_WHEEL {
+        let rng = TestRng { state: c[0] }
+        let w: TimingWheel<u64> = TimingWheel.new(rng.next() >> 20)
+        let d: u64 = 0
+        let taken: Vec<u64> = []
+        for step in 0..c[1] {
+            let r = rng.next()
+            let far = rng.next() % (1 << ((r >> 8) % 30))
+            if r % 4 != 0 {
+                let now = w.cursor()
+                w.push(if r % 64 == 1 { now - std.num.min(now, far) } else { now + far }, step)
+            } else {
+                if r % 8 == 0 {
+                    let upto = w.cursor() + far
+                    w.take_upto(upto, mut taken)
+                } else {
+                    d = test_digest(d, w.pop_next(mut taken) ?? std.u64.MAX)
+                }
+                for x in taken { d = test_digest(d, x) }
+                taken.clear()
+            }
+            d = test_digest(d, w.cursor())
+            d = test_digest(d, w.len())
+            d = test_digest(d, w.next_due() ?? std.u64.MAX)
+        }
+        assert d == c[2]
+    }
+}
+
+test "the end of time is reachable, and items can own memory" {
+    let max = std.u64.MAX
+    let w: TimingWheel<str> = TimingWheel.new(max - 5000)
+    w.push(max, "a last event that is too long to be stored inline")
+    w.push(max - 1, "before")
+    w.push(3, "late")
+    w.push(max, "very last")
+    let out: Vec<str> = []
+    w.take_upto(max - 1, mut out)
+    assert out.eq(["late", "before"])
+    assert w.next_due() == Option<u64>.Some(max)
+    w.take_upto(max, mut out)
+    w.push(max, "again")
+    assert w.pop_next(mut out) == Option<u64>.Some(max)
+    assert out.len() == 5 && out[2].starts_with("a last") && out[3] == "very last" && out[4] == "again"
+    assert w.is_empty() && w.pop_next(mut out) is .None
+}

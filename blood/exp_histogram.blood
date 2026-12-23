@@ -1,0 +1,132 @@
+/// Counts or sums over a sliding window, in logarithmic space (Datar, Gionis, Indyk and Motwani).
+///
+/// Buckets hold powers of two. When a tier has too many, its two oldest merge into the next tier.
+/// An addition of weight `w` acts like `w` events at the same time. Every bucket is therefore older
+/// than all smaller ones, so only the oldest can reach across the edge of the window, and the
+/// estimate is within a relative error of `epsilon`. Equal buckets are stored once with a count,
+/// so an addition still takes logarithmic time.
+namespace mouklib
+
+/// `count` buckets that cover `start..=end`. There is more than one only if `start == end`.
+@derive(Copy)
+priv struct Run { start: u64, end: u64, count: u64 }
+
+/// Buckets of the same weight, the oldest at the front.
+priv struct Tier { runs: std.VecDeque<Run>, size: u64 }
+
+pub struct ExponentialHistogram {
+    priv window: u64
+    priv per_tier: u64
+    /// Tier `p` holds buckets of weight `2^p`. The last one is not empty.
+    priv tiers: Vec<Tier>
+    priv total: u64
+    priv now: u64
+    /// Scratch memory of [[ExponentialHistogram.add]].
+    priv carry: Vec<Run>
+}
+
+/// The true sum lies in `low..=high`.
+@derive(Copy, Eq, Show)
+pub struct WindowSum { pub low: u64, pub high: u64, pub estimate: f64 }
+
+/// Covers the last `window` ticks, with a relative error of at most `epsilon`.
+pub fn ExponentialHistogram.new(window: u64, epsilon: f64) -> ExponentialHistogram
+    requires window > 0 && epsilon > 0.0 && epsilon < 1.0
+{
+    let per_tier = (1.0 / epsilon).ceil().to_u64() + 1
+    ExponentialHistogram { window, per_tier, tiers: [], total: 0, now: 0, carry: [] }
+}
+
+pub fn ExponentialHistogram.num_buckets(h: ExponentialHistogram) -> u64 {
+    let n: u64 = 0
+    for t in h.tiers { n += t.size }
+    n
+}
+
+/// Adds `weight` at time `ts`, which must not go back.
+pub fn ExponentialHistogram.add(mut h: ExponentialHistogram, ts: u64, weight: u64) requires ts >= h.now {
+    expire(mut h, ts)
+    if weight == 0 { return }
+    h.total += weight
+    h.carry.clear()
+    h.carry.push(Run { start: ts, end: ts, count: weight })
+    let p: u64 = 0
+    while h.carry.len() > 0 {
+        if h.tiers.len() == p { h.tiers.push(Tier { runs: std.VecDeque.new(), size: 0 }) }
+        for r in h.carry { tier_append(mut h.tiers[p], r) }
+        h.carry.clear()
+        let size = h.tiers[p].size
+        if size > h.per_tier { tier_merge(mut h.tiers[p], (size - h.per_tier + 1) / 2, mut h.carry) }
+        p += 1
+    }
+}
+
+/// The sum over `now - window + 1 ..= now`. Later additions must not be before `now`.
+pub fn ExponentialHistogram.query(mut h: ExponentialHistogram, now: u64) -> WindowSum requires now >= h.now {
+    expire(mut h, now)
+    let n = h.tiers.len()
+    if n > 0 && tier_oldest(h.tiers[n - 1]) is .Some(r) && now - r.start >= h.window {
+        // The end of this bucket is inside, and is worth at least one.
+        let weight: u64 = 1 << (n - 1)
+        return WindowSum { low: h.total - weight + 1, high: h.total, estimate: h.total.to_f64() - weight.to_f64() * 0.5 }
+    }
+    WindowSum { low: h.total, high: h.total, estimate: h.total.to_f64() }
+}
+
+/// Drops the buckets that ended before the window. They are the oldest, so they are in the last tiers.
+@inline
+priv fn expire(mut h: ExponentialHistogram, now: u64) {
+    h.now = now
+    while h.tiers.len() > 0 {
+        let p = h.tiers.len() - 1
+        if tier_oldest(h.tiers[p]) is .Some(r) {
+            if now - r.end < h.window { return }
+            let _ = h.tiers[p].runs.pop_front()
+            h.tiers[p].size -= r.count
+            h.total -= r.count << p
+        } else {
+            h.tiers.truncate(p)
+        }
+    }
+}
+
+@inline
+priv fn tier_oldest(t: Tier) -> Option<Run> {
+    if t.runs.front() is .Some(r) { .Some(Run { start: r.start, end: r.end, count: r.count }) } else { .None }
+}
+
+/// Adds buckets that are newer than all others.
+@inline
+priv fn tier_append(mut t: Tier, r: Run) {
+    t.size += r.count
+    let same: u64 = if t.runs.back() is .Some(b) && b.start == r.end && r.start == r.end { b.count } else { 0 }
+    if same > 0 { let _ = t.runs.pop_back() }
+    t.runs.push_back(Run { start: r.start, end: r.end, count: r.count + same })
+}
+
+/// Takes out the `2 * pairs` oldest buckets, and appends them to `out` as `pairs` buckets.
+priv fn tier_merge(mut t: Tier, pairs: u64, mut out: Vec<Run>) {
+    let left = 2 * pairs
+    t.size -= left
+    let odd: Option<u64> = .None
+    while left > 0 {
+        let .Some(r) = t.runs.pop_front() else { return }
+        let count = r.count
+        if odd is .Some(start) {
+            out.push(Run { start, end: r.end, count: 1 })
+            odd = .None
+            count -= 1
+            left -= 1
+        }
+        let whole = std.num.min(count, left) / 2
+        if whole > 0 { out.push(Run { start: r.start, end: r.end, count: whole }) }
+        count -= 2 * whole
+        left -= 2 * whole
+        if count > 0 && left > 0 {
+            odd = .Some(r.start)
+            count -= 1
+            left -= 1
+        }
+        if count > 0 { t.runs.push_front(Run { start: r.start, end: r.end, count }) }
+    }
+}

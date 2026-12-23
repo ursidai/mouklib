@@ -1,0 +1,75 @@
+namespace mouklib
+
+priv fn id32(x: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = (mix64(x + i / 8) >> (8 * (i % 8))).to_u8() }
+    out
+}
+
+/// The digest of 500 coded symbols, and how many the decoder needs, or 0 if the result is wrong.
+priv fn reconcile_case<S: RatelessSymbol + std.Copy + std.Eq>(c: [u64; 7], id: u64 -> S) -> (u64, u64) fails { BadCodedSymbols } {
+    let e: RatelessEncoder<S> = RatelessEncoder.new()
+    let r: RatelessDecoder<S> = RatelessDecoder.new()
+    for x in 0..c[0] { e.add(id(x)) }
+    for x in 0..c[2] { e.add(id(1_000_000 + x)) }
+    for x in 0..c[0] + c[1] { r.add_local(id(x)) }
+    let d: u64 = 0
+    let needed: u64 = 0
+    for i in 0..5000 {
+        if i >= 500 && needed != 0 { break }
+        let s = e.next()
+        if i < 500 {
+            d = test_digest(d, s.count.to_u64())
+            d = test_digest(d, RatelessSymbol.hash64(s.key_xor))
+            d = test_digest(d, s.hash_xor)
+        }
+        if needed == 0 && r.receive(s)? { needed = i + 1 }
+    }
+    let ok = r.local_only().len() == c[1] && r.remote_only().len() == c[2]
+    for x in 0..c[1] { ok = ok && has_id(r.local_only(), id(c[0] + x)) }
+    for x in 0..c[2] { ok = ok && has_id(r.remote_only(), id(1_000_000 + x)) }
+    (d, if ok { needed } else { 0 })
+}
+
+priv fn has_id<S: std.Eq>(xs: [S], id: S) -> bool {
+    for x in xs { if x == id { return true } }
+    false
+}
+
+test "coded symbols equal those of Rust, and decode to the difference" {
+    for c in VEC_RECONCILE {
+        assert reconcile_case<u64>(c, { x => x })? == (c[3], c[4])
+        assert reconcile_case<[u8; 32]>(c, { x => id32(x) })? == (c[5], c[6])
+    }
+}
+
+test "made-up symbols are refused instead of being decoded forever" {
+    // The element 7 is in cell 0 and claims to be twice in the next cell that it belongs to.
+    let e: RatelessEncoder<u64> = RatelessEncoder.new()
+    e.add(7)
+    let r: RatelessDecoder<u64> = RatelessDecoder.new()
+    let refused = false
+    for i in 0..100 {
+        let real = e.next()
+        let s = if i > 0 { CodedSymbol<u64> { count: 0, key_xor: 0, hash_xor: 0 } } else { real }
+        if (try r.receive(s)) is .Err(_) {
+            refused = true
+            break
+        }
+    }
+    assert refused
+}
+
+test "random symbols neither trap nor loop" (seed: u64) {
+    let rng = TestRng { state: seed }
+    let r: RatelessDecoder<u64> = RatelessDecoder.new()
+    for x in 0..50 { r.add_local(x) }
+    let done: u64 = 0
+    for i in 0..300 {
+        let key = rng.next() % 4
+        let lone = CodedSymbol<u64> { count: (rng.next() % 3).to_i64() - 1, key_xor: key, hash_xor: RatelessSymbol.hash64(key) }
+        let wild = CodedSymbol<u64> { count: rng.next().to_i64(), key_xor: rng.next(), hash_xor: rng.next() }
+        if (try r.receive(if i % 3 == 0 { wild } else { lone })) is .Ok(true) { done += 1 }
+    }
+    assert r.received() == 300 && done == 0
+}

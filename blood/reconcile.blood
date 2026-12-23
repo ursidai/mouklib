@@ -1,0 +1,208 @@
+/// Finds the difference of two sets at a cost that depends on the size of the difference only
+/// (Rateless IBLT, Yang, Gilad and Alizadeh, SIGCOMM 2024).
+///
+/// One peer sends coded symbols from an endless stream until the other can decode. That takes about
+/// 1.35 times as many as there are differences, and nobody has to estimate their number. The coded
+/// symbols equal those of the Rust crate, so the two can talk to each other.
+namespace mouklib
+
+/// A set element of fixed size.
+pub trait RatelessSymbol {
+    fn zero() -> Self
+    fn xor(a: Self, b: Self) -> Self
+    fn hash64(x: Self) -> u64
+}
+
+impl RatelessSymbol for u64 {
+    fn zero() -> u64 { 0 }
+    fn xor(a: u64, b: u64) -> u64 { a ^ b }
+    fn hash64(x: u64) -> u64 { mix64(x ^ 0x9e37_79b9_7f4a_7c15) }
+}
+
+impl RatelessSymbol for [u8; 16] {
+    fn zero() -> [u8; 16] { [0u8; 16] }
+    fn xor(a: [u8; 16], b: [u8; 16]) -> [u8; 16] {
+        (std.simd.u8x16.from_array(a) ^ std.simd.u8x16.from_array(b)).to_array()
+    }
+    fn hash64(x: [u8; 16]) -> u64 { hash_bytes_seeded(x, 0x243f_6a88_85a3_08d3) }
+}
+
+impl RatelessSymbol for [u8; 32] {
+    fn zero() -> [u8; 32] { [0u8; 32] }
+    fn xor(a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
+        (std.simd.u8x32.from_array(a) ^ std.simd.u8x32.from_array(b)).to_array()
+    }
+    fn hash64(x: [u8; 32]) -> u64 { hash_bytes_seeded(x, 0x1319_8a2e_0370_7344) }
+}
+
+/// What travels between the peers: the number of elements in this cell, and their sums.
+@derive(Copy, Eq)
+pub struct CodedSymbol<S> { pub count: i64, pub key_xor: S, pub hash_xor: u64 }
+
+/// The endless list of cells that an element belongs to. Cell `i` holds about `2 / (i + 2)` of all
+/// elements.
+@derive(Copy)
+priv struct CellWalk { state: u64, at: u64 }
+
+priv fn CellWalk.new(hash: u64) -> CellWalk { CellWalk { state: mix64(hash ^ 0x517c_c1b7_2722_0a95), at: 0 } }
+
+@overflow(wrap)
+priv fn CellWalk.advance(mut m: CellWalk) {
+    m.state = m.state + 0x9e37_79b9_7f4a_7c15
+    let u = ((mix64(m.state) >> 11).to_f64() + 0.5) * (1.0 / 9_007_199_254_740_992.0)
+    let step = ((m.at.to_f64() + 1.5) * (1.0 / u.sqrt() - 1.0)).ceil().to_u64()
+    let next = m.at + std.num.max(step, 1)
+    m.at = if next < m.at { std.u64.MAX } else { next }
+}
+
+@derive(Copy)
+priv struct Source<S> { key: S, hash: u64, sign: i64, walk: CellWalk }
+
+@derive(Copy)
+priv struct NextCell { at: u64, id: u64 }
+
+/// The element with the first cell is the greatest, for the heap's sake.
+impl std.Eq for NextCell {
+    fn eq(a: NextCell, b: NextCell) -> bool { a.at == b.at }
+}
+
+impl std.Ord for NextCell {
+    fn cmp(a: NextCell, b: NextCell) -> Ordering { b.at.cmp(a.at) }
+    fn unordered(_x: NextCell) -> bool { false }
+}
+
+/// Elements ordered by the next cell that they belong to.
+priv struct Sources<S> { all: Vec<Source<S>>, queue: std.BinaryHeap<NextCell> }
+
+priv fn Sources.new<S>() -> Sources<S> { Sources<S> { all: [], queue: std.BinaryHeap.new() } }
+
+priv fn Sources.add<S: std.Copy>(mut q: Sources<S>, move s: Source<S>) {
+    q.queue.push(NextCell { at: s.walk.at, id: q.all.len() })
+    q.all.push(move s)
+}
+
+/// Adds all elements that belong to cell `at` to `cell`. The cells must be visited in order.
+priv fn Sources.visit<S: RatelessSymbol + std.Copy>(mut q: Sources<S>, at: u64, mut cell: CodedSymbol<S>) {
+    loop {
+        let id = if q.queue.peek_view() is .Some(top) && top.at == at { top.id } else { return }
+        let s = q.all[id].clone()
+        cell_add(mut cell, s.key, s.hash, s.sign)
+        s.walk.advance()
+        q.all[id].walk = s.walk
+        let _ = q.queue.replace_top(NextCell { at: s.walk.at, id })
+    }
+}
+
+/// Wraps, because a peer chooses the counts that it sends.
+@inline @overflow(wrap)
+priv fn cell_add<S: RatelessSymbol + std.Copy>(mut cell: CodedSymbol<S>, key: S, hash: u64, sign: i64) {
+    cell.count = cell.count + sign
+    cell.key_xor = RatelessSymbol.xor(cell.key_xor, key)
+    cell.hash_xor = cell.hash_xor ^ hash
+}
+
+priv fn cell_empty<S: RatelessSymbol>() -> CodedSymbol<S> {
+    CodedSymbol<S> { count: 0, key_xor: RatelessSymbol.zero(), hash_xor: 0 }
+}
+
+priv fn cell_is_empty<S: RatelessSymbol + std.Eq>(c: CodedSymbol<S>) -> bool {
+    c.count == 0 && c.hash_xor == 0 && c.key_xor == RatelessSymbol.zero()
+}
+
+/// Holds a single element, up to a collision of 64-bit hashes.
+priv fn cell_is_single<S: RatelessSymbol>(c: CodedSymbol<S>) -> bool {
+    (c.count == 1 || c.count == -1) && RatelessSymbol.hash64(c.key_xor) == c.hash_xor
+}
+
+/// Turns a set into its stream of coded symbols.
+pub struct RatelessEncoder<S> { priv sources: Sources<S>, priv sent: u64 }
+
+pub fn RatelessEncoder.new<S>() -> RatelessEncoder<S> { RatelessEncoder<S> { sources: Sources.new(), sent: 0 } }
+
+/// Adds an element. All must be added before the first coded symbol, and only once.
+pub fn RatelessEncoder.add<S: RatelessSymbol + std.Copy>(mut e: RatelessEncoder<S>, key: S) requires e.sent == 0 {
+    let hash = RatelessSymbol.hash64(key)
+    e.sources.add(Source { key, hash, sign: 1, walk: CellWalk.new(hash) })
+}
+
+pub fn RatelessEncoder.next<S: RatelessSymbol + std.Copy>(mut e: RatelessEncoder<S>) -> CodedSymbol<S> {
+    let cell: CodedSymbol<S> = cell_empty()
+    e.sources.visit(e.sent, mut cell)
+    e.sent += 1
+    cell
+}
+
+/// The coded symbols contradict each other, so the peer is broken or malicious.
+@derive(Copy)
+pub struct BadCodedSymbols {}
+
+/// Recovers the difference between its own set and the set behind a stream of coded symbols.
+pub struct RatelessDecoder<S> {
+    priv local: RatelessEncoder<S>
+    /// The differences found so far, with the sign to subtract them from later cells.
+    priv found: Sources<S>
+    priv cells: Vec<CodedSymbol<S>>
+    priv not_empty: u64
+    priv local_only: Vec<S>
+    priv remote_only: Vec<S>
+}
+
+pub fn RatelessDecoder.new<S>() -> RatelessDecoder<S> {
+    RatelessDecoder<S> {
+        local: RatelessEncoder.new(), found: Sources.new(), cells: [], not_empty: 0, local_only: [], remote_only: [],
+    }
+}
+
+/// Adds an element of the own set. All must be added before the first coded symbol, and only once.
+pub fn RatelessDecoder.add_local<S: RatelessSymbol + std.Copy>(mut d: RatelessDecoder<S>, key: S) { d.local.add(key) }
+
+pub fn RatelessDecoder.received<S>(d: RatelessDecoder<S>) -> u64 { d.cells.len() }
+
+/// Whether the whole difference is known.
+pub fn RatelessDecoder.is_done<S>(d: RatelessDecoder<S>) -> bool { d.cells.len() > 0 && d.not_empty == 0 }
+
+/// Elements that the peer lacks, as far as they are known.
+pub fn RatelessDecoder.local_only<S>(d: RatelessDecoder<S>) -> [S] { d.local_only }
+/// Elements that only the peer has, as far as they are known.
+pub fn RatelessDecoder.remote_only<S>(d: RatelessDecoder<S>) -> [S] { d.remote_only }
+
+/// Takes the next coded symbol of the peer, and returns whether the whole difference is known.
+@overflow(wrap)
+pub fn RatelessDecoder.receive<S: RatelessSymbol + std.Copy + std.Eq>(mut d: RatelessDecoder<S>, remote: CodedSymbol<S>) -> bool
+    fails { BadCodedSymbols }
+{
+    let at = d.cells.len()
+    let cell = d.local.next()
+    cell_add(mut cell, remote.key_xor, remote.hash_xor, 0 - remote.count)
+    d.found.visit(at, mut cell)
+    d.cells.push(cell)
+    if !cell_is_empty(cell) { d.not_empty = d.not_empty + 1 }
+    if cell_is_single(cell) { peel(mut d, at)? }
+    d.is_done()
+}
+
+/// Takes the element in cell `from` out of all cells, which may leave others with a single one.
+priv fn peel<S: RatelessSymbol + std.Copy + std.Eq>(mut d: RatelessDecoder<S>, from: u64) fails { BadCodedSymbols } {
+    let ready: Vec<u64> = [from]
+    while (try ready.pop()).ok() is .Some(at) {
+        let cell = d.cells[at].clone()
+        if !cell_is_single(cell) { continue }
+        // Each element empties the cell it was found in for good. A peer that makes up cells could
+        // otherwise have the same element found forever.
+        if d.found.all.len() >= d.cells.len() { fail BadCodedSymbols {} }
+        if cell.count == 1 { d.local_only.push(cell.key_xor) } else { d.remote_only.push(cell.key_xor) }
+        let walk = CellWalk.new(cell.hash_xor)
+        while walk.at < d.cells.len() {
+            let c = d.cells[walk.at].clone()
+            let was_empty = cell_is_empty(c)
+            cell_add(mut c, cell.key_xor, cell.hash_xor, -cell.count)
+            d.cells[walk.at] = c
+            if cell_is_empty(c) != was_empty {
+                if was_empty { d.not_empty += 1 } else { d.not_empty -= 1 }
+            }
+            if cell_is_single(c) { ready.push(walk.at) }
+            walk.advance()
+        }
+        d.found.add(Source { key: cell.key_xor, hash: cell.hash_xor, sign: -cell.count, walk })
+    }
+}

@@ -1,0 +1,9 @@
+/// Choices without branches, for conditions that the CPU can't predict.
+namespace mouklib
+
+/// All ones if `a < b`, else zero. The difference must fit an `i64`.
+///
+/// LLVM turns an `if` whose result is only added or masked into a branch, and the same arithmetic
+/// too when it recognises it. `black_box` keeps it from looking.
+@inline(always)
+priv fn mask_if_less(a: i64, b: i64) -> u64 { ((a - b) >> 63).black_box().to_u64() }

@@ -1,0 +1,69 @@
+namespace mouklib
+
+priv const UDD_QS: [f64; 7] = [0.001, 0.05, 0.25, 0.5, 0.75, 0.95, 0.999]
+
+priv fn udd_input(mut rng: TestRng) -> f64 {
+    let r = rng.next()
+    let m = (rng.next() % 1_000_003).to_f64() / 1_000_003.0 + 1.0
+    let x = m * (1u64 << ((r >> 8) % 40)).to_f64() / 1_048_576.0
+    match r % 5 { 3 => -x, 4 => 0.0, _ => x }
+}
+
+priv fn udd_near(a: f64, b: f64) -> bool { (a - b).abs() <= 0.000000001 * b.abs() }
+
+priv fn udd_agrees(s: UddSketch, want: [u64; 9]) -> bool {
+    let ok = s.collapses() == want[0] && s.num_buckets() == want[1]
+    for i in 0..7 { ok = ok && udd_near(s.quantile(UDD_QS[i]) ?? std.f64.NAN, std.f64.from_bits(want[i + 2])) }
+    ok
+}
+
+test "buckets equal those of Rust, and quantiles up to rounding" {
+    let rng = TestRng { state: 5 }
+    let sketches = [UddSketch.new(0.005, 128), UddSketch.new(0.01, 4096), UddSketch.new(0.02, 64), UddSketch.new(0.005, 1000)]
+    for i in 0..4 { for _ in 0..3000 { sketches[i].add(udd_input(mut rng)) } }
+    for i in 0..3 { assert udd_agrees(sketches[i], VEC_UDDSKETCH[i]) }
+    let merged = sketches[0].clone()
+    merged.merge(sketches[3])?
+    assert udd_agrees(merged, VEC_UDDSKETCH[3])
+}
+
+test "every quantile is within alpha of the exact one" (seed: u64) {
+    let rng = TestRng { state: seed.wrapping_add(100) }
+    let xs: Vec<f64> = []
+    let a = UddSketch.new(0.01, 100)
+    let b = UddSketch.new(0.01, 100)
+    let n = 1 + rng.next() % 3000
+    for i in 0..n {
+        let x = udd_input(mut rng)
+        xs.push(x)
+        if i % 3 == 0 { a.add(x) } else { b.add(x) }
+    }
+    a.merge(b)?
+    assert a.count() == n && a.num_buckets() <= 100
+    std.slice.sort_f64(mut xs)
+    let wrong: u64 = 0
+    for i in 0..=200 {
+        let q = i.to_f64() / 200.0
+        let rank = std.num.clamp((q * n.to_f64()).ceil().to_u64(), 1, n)
+        let exact = xs[rank - 1]
+        if ((a.quantile(q) ?? std.f64.NAN) - exact).abs() > (a.alpha() + 0.000001) * exact.abs() { wrong += 1 }
+    }
+    assert wrong == 0
+}
+
+test "odd input" {
+    let s = UddSketch.new(0.01, 100)
+    assert s.quantile(0.5) is .None
+    s.add(std.f64.NAN)
+    s.add(1.0 / 0.0)
+    s.add_weighted(3.0, 0)
+    assert s.count() == 0
+    s.add_weighted(-2.0, 10)
+    assert s.quantile(0.5) == Option<f64>.Some(-2.0) && s.quantile(0.0) == Option<f64>.Some(-2.0)
+    assert (try s.merge(UddSketch.new(0.02, 100))) is .Err(_)
+    let extreme = UddSketch.new(0.01, 4)
+    extreme.add(std.f64.MAX)
+    extreme.add(-std.f64.MAX)
+    for _ in 0..100 { extreme.add(1.0) }
+    assert udd_near(extreme.quantile(1.0) ?? 0.0, std.f64.MAX)
+}

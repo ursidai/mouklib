@@ -1,0 +1,185 @@
+/// A calendar queue for events at discrete ticks: four levels of 64 slots, each level 64 times
+/// coarser than the one below, with a bitmask of the occupied slots.
+///
+/// Pushing and taking an event cost constant amortized time, and empty stretches are skipped at
+/// once. Events of the same tick come out in the order in which they were pushed.
+namespace mouklib
+
+priv const WHEEL_LEVELS: u64 = 4
+/// Ticks that differ from the cursor in bit 24 or above wait in `far`.
+priv const WHEEL_BITS: u64 = 24
+
+priv struct Timer<T> { due: u64, item: T }
+
+/// An event outside the wheel. The one that is due first is the greatest, for the heap's sake.
+priv struct FarTimer<T> { due: u64, serial: u64, item: T }
+
+impl<T> std.Eq for FarTimer<T> {
+    fn eq(a: FarTimer<T>, b: FarTimer<T>) -> bool { a.due == b.due && a.serial == b.serial }
+}
+
+impl<T> std.Ord for FarTimer<T> {
+    fn cmp(a: FarTimer<T>, b: FarTimer<T>) -> Ordering {
+        if a.due != b.due { b.due.cmp(a.due) } else { b.serial.cmp(a.serial) }
+    }
+    fn unordered(_t: FarTimer<T>) -> bool { false }
+}
+
+pub struct TimingWheel<T> {
+    /// Nothing before this tick is in the wheel.
+    priv cursor: u64
+    priv count: u64
+    /// Occupied slots of each level.
+    priv masks: [u64; 4]
+    /// The slots of level 0, whose ticks follow from their position.
+    priv near: Vec<Vec<T>>
+    /// The slots of levels 1 to 3, and the earliest tick in each.
+    priv slots: Vec<Vec<Timer<T>>>
+    priv first: Vec<u64>
+    priv far: std.BinaryHeap<FarTimer<T>>
+    /// Events that were pushed when their tick had passed.
+    priv late: std.BinaryHeap<FarTimer<T>>
+    priv serial: u64
+}
+
+pub fn TimingWheel.new<T>(start: u64) -> TimingWheel<T> {
+    TimingWheel<T> {
+        cursor: start, count: 0, masks: [0, 0, 0, 0],
+        near: Vec.from_fn(64) { _ => Vec.new<T>() },
+        slots: Vec.from_fn(192) { _ => Vec.new<Timer<T>>() },
+        first: Vec.filled(192, std.u64.MAX),
+        far: std.BinaryHeap.new(), late: std.BinaryHeap.new(), serial: 0,
+    }
+}
+
+/// The first tick that has not been taken yet.
+pub fn TimingWheel.cursor<T>(w: TimingWheel<T>) -> u64 { w.cursor }
+pub fn TimingWheel.len<T>(w: TimingWheel<T>) -> u64 { w.count }
+pub fn TimingWheel.is_empty<T>(w: TimingWheel<T>) -> bool { w.count == 0 }
+
+/// Schedules `item` for tick `due`. If that tick has passed, the next `take_upto` returns it first.
+@inline
+pub fn TimingWheel.push<T>(mut w: TimingWheel<T>, due: u64, move item: T) {
+    w.count += 1
+    if due < w.cursor {
+        w.serial += 1
+        w.late.push(FarTimer { due, serial: w.serial, item: move item })
+    } else {
+        wheel_insert(mut w, due, move item)
+    }
+}
+
+/// The earliest tick with an event.
+@inline
+pub fn TimingWheel.next_due<T>(w: TimingWheel<T>) -> Option<u64> {
+    if w.late.peek_view() is .Some(t) { return .Some(t.due) }
+    wheel_next(w)
+}
+
+@inline
+priv fn wheel_next<T>(w: TimingWheel<T>) -> Option<u64> {
+    if w.masks[0] != 0 { return .Some((w.cursor & ~63) | w.masks[0].trailing_zeros()) }
+    for level in 1..WHEEL_LEVELS {
+        if w.masks[level] != 0 { return .Some(w.first[64 * (level - 1) + w.masks[level].trailing_zeros()]) }
+    }
+    if w.far.peek_view() is .Some(t) { .Some(t.due) } else { .None }
+}
+
+/// Moves all events up to and including tick `upto` to the end of `out`, in order of their ticks.
+pub fn TimingWheel.take_upto<T>(mut w: TimingWheel<T>, upto: u64, mut out: Vec<T>) {
+    let before = out.len()
+    while heap_due(w.late, upto) {
+        if w.late.pop() is .Some(t) { out.push(t.item) }
+    }
+    while wheel_next(w) is .Some(tick) {
+        if tick > upto { break }
+        if tick > w.cursor { wheel_advance(mut w, tick) }
+        let last = std.num.min(upto, w.cursor | 63)
+        let slots = std.u64.MAX >> (63 - (last & 63))
+        let ready = w.masks[0] & slots
+        w.masks[0] = w.masks[0] & ~slots
+        while ready != 0 {
+            let s = ready.trailing_zeros()
+            ready &= ready - 1
+            // Popping one by one keeps the memory of the slot.
+            w.near[s].reverse()
+            while (try w.near[s].pop()).ok() is .Some(item) { out.push(move item) }
+        }
+    }
+    w.count -= out.len() - before
+    let next = if upto == std.u64.MAX { upto } else { upto + 1 }
+    if next > w.cursor { wheel_advance(mut w, next) }
+}
+
+/// Moves all events of the earliest tick to the end of `out`, and returns that tick.
+pub fn TimingWheel.pop_next<T>(mut w: TimingWheel<T>, mut out: Vec<T>) -> Option<u64> {
+    let tick = w.next_due()?
+    w.take_upto(tick, mut out)
+    .Some(tick)
+}
+
+@inline
+priv fn empty_out<T>(mut from: Vec<T>) -> Vec<T> {
+    let items: Vec<T> = move from
+    from = Vec.new()
+    items
+}
+
+priv fn heap_due<T>(h: std.BinaryHeap<FarTimer<T>>, upto: u64) -> bool {
+    if h.peek_view() is .Some(t) { t.due <= upto } else { false }
+}
+
+/// Files an event that is not late. The level is that of the highest bit in which its tick differs
+/// from the cursor, so all events of one tick are in the same slot.
+@inline
+priv fn wheel_insert<T>(mut w: TimingWheel<T>, due: u64, move item: T) {
+    let changed = due ^ w.cursor
+    if changed < 64 {
+        let s = due & 63
+        w.near[s].push(move item)
+        w.masks[0] = w.masks[0] | (1 << s)
+        return
+    }
+    if (changed >> WHEEL_BITS) != 0 {
+        w.serial += 1
+        w.far.push(FarTimer { due, serial: w.serial, item: move item })
+        return
+    }
+    let level: u64 = if changed < 4096 { 1 } else if changed < 262_144 { 2 } else { 3 }
+    let s = (due >> (6 * level)) & 63
+    let at = 64 * (level - 1) + s
+    w.slots[at].push(Timer { due, item: move item })
+    if due < w.first[at] { w.first[at] = due }
+    w.masks[level] = w.masks[level] | (1 << s)
+}
+
+/// Moves the cursor to `to`, with no event before it, and refiles the events that are now closer.
+priv fn wheel_advance<T>(mut w: TimingWheel<T>, to: u64) {
+    let changed = w.cursor ^ to
+    w.cursor = to
+    if changed < 64 { return }
+    if (changed >> WHEEL_BITS) != 0 {
+        while heap_due(w.far, to | ((1 << WHEEL_BITS) - 1)) {
+            if w.far.pop() is .Some(t) {
+                let FarTimer { due, item, .. } = move t
+                wheel_insert(mut w, due, move item)
+            }
+        }
+    }
+    for down in 0..3 {
+        let level = 3 - down
+        let s = (to >> (6 * level)) & 63
+        if (changed >> (6 * level)) != 0 && ((w.masks[level] >> s) & 1) == 1 {
+            let at = 64 * (level - 1) + s
+            w.masks[level] = w.masks[level] ^ (1 << s)
+            w.first[at] = std.u64.MAX
+            let timers = empty_out(mut w.slots[at])
+            timers.reverse()
+            while (try timers.pop()).ok() is .Some(t) {
+                let Timer { due, item } = move t
+                wheel_insert(mut w, due, move item)
+            }
+            w.slots[at] = move timers
+        }
+    }
+}

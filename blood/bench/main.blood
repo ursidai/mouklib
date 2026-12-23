@@ -88,4 +88,118 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, mouklib.NotSorted
             h
         }?
     }
+    more(mut rng)?
+}
+
+priv const EVENTS: u64 = 100_000
+
+/// An event for the standard heap, ordered like in the wheel.
+@derive(Copy, Eq, Ord)
+priv struct Event { due: u64, id: u64 }
+
+priv fn more(mut rng: Rng) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let delays = [1 + rng.next() % (if i % 10 == 0 { 100_000 } else { 200 }) for i in 0..EVENTS]
+    time("timing_wheel/push+take", EVENTS) {
+        let w: mouklib.TimingWheel<u64> = mouklib.TimingWheel.new(0)
+        let out: Vec<u64> = []
+        let sum: u64 = 0
+        for i in 0..EVENTS {
+            w.push(i / 8 + delays[i], i)
+            if i % 8 == 7 {
+                out.clear()
+                w.take_upto(i / 8, mut out)
+                sum += out.len()
+            }
+        }
+        out.clear()
+        w.take_upto(1_000_000, mut out)
+        sum + out.len()
+    }?
+    time("binary_heap/push+take", EVENTS) {
+        let h: std.BinaryHeap<std.Reverse<Event>> = std.BinaryHeap.new()
+        let sum: u64 = 0
+        for i in 0..EVENTS {
+            h.push(std.Reverse.new(Event { due: i / 8 + delays[i], id: i }))
+            if i % 8 == 7 {
+                while h.peek_view() is .Some(e) {
+                    if e.value.due > i / 8 { break }
+                    let _ = h.pop()
+                    sum += 1
+                }
+            }
+        }
+        while h.pop() is .Some(_) { sum += 1 }
+        sum
+    }?
+
+    let weights = [rng.next() % 1000 for _ in 0..EVENTS]
+    time("exp_histogram/add 1", EVENTS) {
+        let h = mouklib.ExponentialHistogram.new(10_000, 0.01)
+        for i in 0..EVENTS { h.add(i, 1) }
+        h.query(EVENTS).low
+    }?
+    time("exp_histogram/add weight", EVENTS) {
+        let h = mouklib.ExponentialHistogram.new(10_000, 0.01)
+        for i in 0..EVENTS { h.add(i, weights[i]) }
+        h.query(EVENTS).low
+    }?
+    let hist = mouklib.ExponentialHistogram.new(10_000, 0.01)
+    for i in 0..EVENTS { hist.add(i, weights[i]) }
+    time("exp_histogram/query", EVENTS) {
+        let sum: u64 = 0
+        for _ in 0..EVENTS { sum = sum.wrapping_add(hist.query(EVENTS).low.black_box()) }
+        sum
+    }?
+
+    let values = [(1 + rng.next() % 1_000_000).to_f64() / 1000.0 for _ in 0..EVENTS]
+    time("uddsketch/add", EVENTS) {
+        let s = mouklib.UddSketch.new(0.01, 256)
+        for x in values { s.add(x) }
+        s.count()
+    }?
+
+    let shares = [1.0 / (i + 1).to_f64() for i in 0..4096]
+    let sums: Vec<f64> = []
+    let total = 0.0
+    for x in shares {
+        total += x
+        sums.push(total)
+    }
+    let picks = [rng.next() for _ in 0..EVENTS]
+    time("alias_table/build", 4096) {
+        if (try mouklib.AliasTable.from_weights(shares)).ok() is .Some(t) { t.len() } else { 0 }
+    }?
+    if (try mouklib.AliasTable.from_weights(shares)).ok() is .Some(table) {
+        time("alias_table/sample", EVENTS) {
+            let sum: u64 = 0
+            for r in picks { sum += table.sample(r) }
+            sum
+        }?
+    }
+    time("cumulative/sample", EVENTS) {
+        let sum: u64 = 0
+        for r in picks {
+            let at = r.to_f64() / 18_446_744_073_709_551_616.0 * total
+            sum += sums.view_of().partition_point({ x => x <= at })
+        }
+        sum
+    }?
+
+    time("reconcile/encode 10k, 300 symbols", 300) {
+        let e: mouklib.RatelessEncoder<u64> = mouklib.RatelessEncoder.new()
+        for x in 0..10_000 { e.add(x) }
+        let h: u64 = 0
+        for _ in 0..300 { h ^= e.next().hash_xor }
+        h
+    }?
+    time("reconcile/10k vs 10k, 200 differ", 1) {
+        let e: mouklib.RatelessEncoder<u64> = mouklib.RatelessEncoder.new()
+        let d: mouklib.RatelessDecoder<u64> = mouklib.RatelessDecoder.new()
+        for x in 0..10_000 {
+            e.add(x)
+            d.add_local(x + 100)
+        }
+        while (try d.receive(e.next())) is .Ok(false) {}
+        d.received()
+    }?
 }

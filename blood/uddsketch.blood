@@ -1,0 +1,177 @@
+/// Quantiles of a stream of numbers with a bound on the relative error of the value, in bounded
+/// memory (UDDSketch, Epicoco et al., 2020).
+///
+/// Values fall into buckets whose edges grow by a constant factor. When there are too many buckets,
+/// all neighbours merge in pairs, so the error stays uniform instead of ruining one tail.
+namespace mouklib
+
+@derive(Copy)
+priv struct UddBucket { key: i32, count: u64 }
+
+pub struct UddSketch {
+    priv alpha: f64
+    priv first_alpha: f64
+    priv gamma: f64
+    priv per_ln: f64
+    priv max_buckets: u64
+    /// Sorted by key.
+    priv pos: Vec<UddBucket>
+    /// By absolute value, sorted by key.
+    priv neg: Vec<UddBucket>
+    priv zeros: u64
+    priv count: u64
+    priv min: f64
+    priv max: f64
+    priv collapses: u64
+}
+
+/// The sketches to merge began with different error bounds, so their buckets don't line up.
+@derive(Copy)
+pub struct SketchMismatch {}
+
+/// Magnitudes below this count as zero.
+pub const UDD_MIN_VALUE: f64 = 0.000000000001
+
+/// Starts with relative error `alpha`, which grows once `max_buckets` is exceeded.
+pub fn UddSketch.new(alpha: f64, max_buckets: u64) -> UddSketch
+    requires alpha > 0.0 && alpha < 1.0 && max_buckets >= 4
+{
+    let gamma = (1.0 + alpha) / (1.0 - alpha)
+    UddSketch {
+        alpha, first_alpha: alpha, gamma, per_ln: 1.0 / gamma.ln(), max_buckets, pos: [], neg: [], zeros: 0,
+        count: 0, min: 0.0, max: 0.0, collapses: 0,
+    }
+}
+
+/// The present bound on the relative error.
+pub fn UddSketch.alpha(s: UddSketch) -> f64 { s.alpha }
+pub fn UddSketch.collapses(s: UddSketch) -> u64 { s.collapses }
+pub fn UddSketch.count(s: UddSketch) -> u64 { s.count }
+pub fn UddSketch.num_buckets(s: UddSketch) -> u64 { s.pos.len() + s.neg.len() }
+
+@inline
+pub fn UddSketch.add(mut s: UddSketch, x: f64) { s.add_weighted(x, 1) }
+
+/// Adds `x` as often as `weight` says. NaN and infinities are ignored.
+@inline
+pub fn UddSketch.add_weighted(mut s: UddSketch, x: f64, weight: u64) {
+    if !x.is_finite() || weight == 0 { return }
+    if s.count == 0 || x < s.min { s.min = x }
+    if s.count == 0 || x > s.max { s.max = x }
+    s.count += weight
+    let size = x.abs()
+    if size < UDD_MIN_VALUE {
+        s.zeros += weight
+        return
+    }
+    let key = (size.ln() * s.per_ln).ceil().to_i32()
+    if x > 0.0 { udd_insert(mut s.pos, key, weight) } else { udd_insert(mut s.neg, key, weight) }
+    while s.num_buckets() > s.max_buckets { udd_collapse(mut s) }
+}
+
+/// A value near rank `q * count`, off by at most `alpha` relative to the exact one. `q` is between
+/// 0 and 1.
+pub fn UddSketch.quantile(s: UddSketch, q: f64) -> Option<f64> requires q >= 0.0 && q <= 1.0 {
+    if s.count == 0 { return .None }
+    if q == 0.0 { return .Some(s.min) }
+    if q == 1.0 { return .Some(s.max) }
+    let rank = std.num.clamp((q * s.count.to_f64()).ceil().to_u64(), 1, s.count)
+    let seen: u64 = 0
+    for i in 0..s.neg.len() {
+        let b = s.neg[s.neg.len() - 1 - i]
+        seen += b.count
+        if seen >= rank { return .Some(udd_value(s, b.key, -1.0)) }
+    }
+    seen += s.zeros
+    if seen >= rank { return .Some(0.0) }
+    for b in s.pos {
+        seen += b.count
+        if seen >= rank { return .Some(udd_value(s, b.key, 1.0)) }
+    }
+    .Some(s.max)
+}
+
+/// Adds everything that `other` has seen. Both must have been created with the same error bound.
+pub fn UddSketch.merge(mut s: UddSketch, other: UddSketch) fails { SketchMismatch } {
+    if s.first_alpha != other.first_alpha { fail SketchMismatch {} }
+    if other.count == 0 { return }
+    let o = other.clone()
+    while s.collapses < o.collapses { udd_collapse(mut s) }
+    while o.collapses < s.collapses { udd_collapse(mut o) }
+    s.min = if s.count == 0 || o.min < s.min { o.min } else { s.min }
+    s.max = if s.count == 0 || o.max > s.max { o.max } else { s.max }
+    s.zeros += o.zeros
+    s.count += o.count
+    s.pos = udd_union(s.pos, o.pos)
+    s.neg = udd_union(s.neg, o.neg)
+    while s.num_buckets() > s.max_buckets { udd_collapse(mut s) }
+}
+
+/// The value with the same relative distance to both edges of the bucket.
+priv fn udd_value(s: UddSketch, key: i32, sign: f64) -> f64 {
+    let x = sign * (2.0 * std.f64.pow(s.gamma, key.to_f64())) / (1.0 + s.gamma)
+    std.num.clamp(x, s.min, s.max)
+}
+
+@inline
+priv fn udd_insert(mut store: Vec<UddBucket>, key: i32, weight: u64) {
+    // The number of smaller keys.
+    let lo: u64 = 0
+    let n = store.len()
+    while n > 0 {
+        let half = (n + 1) / 2
+        lo += half & mask_if_less(store[lo + half - 1].key.to_i64(), key.to_i64())
+        n -= half
+    }
+    if lo < store.len() && store[lo].key == key {
+        store[lo].count += weight
+    } else {
+        // Can't fail, since `lo` is at most the length.
+        let _ = (try store.insert_copy(lo, UddBucket { key, count: weight })).ok()
+    }
+}
+
+/// Merges buckets `2j - 1` and `2j` into `j`, which squares the growth factor.
+priv fn udd_collapse(mut s: UddSketch) {
+    udd_halve(mut s.pos)
+    udd_halve(mut s.neg)
+    s.alpha = 2.0 * s.alpha / (1.0 + s.alpha * s.alpha)
+    s.gamma = s.gamma * s.gamma
+    s.per_ln = s.per_ln * 0.5
+    s.collapses += 1
+}
+
+priv fn udd_halve(mut store: Vec<UddBucket>) {
+    let kept: u64 = 0
+    for i in 0..store.len() {
+        let b = store[i]
+        let key = (b.key + 1) >> 1
+        if kept > 0 && store[kept - 1].key == key {
+            store[kept - 1].count += b.count
+        } else {
+            store[kept] = UddBucket { key, count: b.count }
+            kept += 1
+        }
+    }
+    store.truncate(kept)
+}
+
+priv fn udd_union(a: [UddBucket], b: [UddBucket]) -> Vec<UddBucket> {
+    let out: Vec<UddBucket> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i].key < b[j].key) {
+            out.push(a[i])
+            i += 1
+        } else if i == a.len() || b[j].key < a[i].key {
+            out.push(b[j])
+            j += 1
+        } else {
+            out.push(UddBucket { key: a[i].key, count: a[i].count + b[j].count })
+            i += 1
+            j += 1
+        }
+    }
+    out
+}

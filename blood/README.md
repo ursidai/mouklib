@@ -43,55 +43,81 @@ Blood equivalent.
 | `elastic` | Redesign, small | no | no | no |
 | `cache` | Direct, after `f14` | no | no | no |
 | `concurrent` | Redesign | no | no | no |
-| `uddsketch` | Direct | no | no | no |
+| `uddsketch` | Direct | yes | yes | yes |
 | `tdigest` | Direct | no | no | no |
 | `ultraloglog` | Direct | no | no | no |
-| `exp_histogram` | Direct | no | no | no |
+| `exp_histogram` | Redesign | yes | yes | yes |
 | `kll` | Direct | no | no | no |
 | `count_min` | Direct | no | no | no |
 | `heavy_hitters` | Direct, after `f14` | no | no | no |
-| `alias_table` | Direct | no | no | no |
+| `alias_table` | Direct | yes | yes | yes |
 | `filter` | Direct | no | no | no |
 | `range_filter` | Direct, after `elias_fano` and `f14` | no | no | no |
-| `reconcile` | Direct | no | no | no |
+| `reconcile` | Direct | yes | yes | yes |
 | `cdc` | Direct | no | no | no |
 | `merge` | Direct, with a risk | no | no | no |
 | `ops` | Redesign | no | no | no |
 | `dynamic_graph` | Direct | no | no | no |
 | `ufo_tree` | Direct | no | no | no |
 | `graph` | Direct | no | no | no |
-| `timing_wheel` | Direct | no | no | no |
+| `timing_wheel` | Direct | yes | yes | yes |
 | `micro_batcher` | Direct, after `f14` | no | no | no |
 | `spatial` | Redesign, small | no | no | no |
 | `rtree` | Redesign | no | no | no |
 | `voxel` | Redesign, small | no | no | no |
 | `noise` | Redesign | no | no | no |
-| `image` | Redesign | in part: header, checksum, `elias_fano` | that part | no |
+| `image` | Redesign | in part: header, checksum, `elias_fano`, `alias_table` | that part | no |
 | `prolly` | Redesign | no | no | no |
 | `prolly/store` | Redesign, last | no | no | no |
 
+## Differences from the Rust crate
+
+The port found four bugs in the Rust crate at `a0b74db`. It does not reproduce them:
+
+- **`reconcile`: a peer can make the decoder loop forever**, with growing memory, by sending two made-up
+  coded symbols. Here `receive` fails with `BadCodedSymbols`: every element empties one cell for good,
+  so there can't be more elements than cells.
+- **`exp_histogram`: the bounds can be wrong when weights are above 1.** Buckets get out of order, and
+  the query stops too early. With random weights below 1000 and an error bound of 2%, 6% of the
+  queries had bounds that excluded the true sum, and estimates were off by up to 10.6%. Here a weight
+  acts like that many events, which keeps the order. For counts, both give the same results.
+- **`alias_table`: weights whose sum overflows are sampled uniformly**, even those that are zero. Here
+  `from_weights` fails with `BadTotal`, also when the sum is too small.
+- **`alias_table`: a slot may lack its own number**, so that once in 2^32 draws of it, outcome 0 comes
+  out, even if its weight is zero.
+
 ## Measurements
 
-Nanoseconds per operation, best of 7 interleaved runs with 15 rounds each, on a shared virtual
-machine with an Intel Xeon at 2.8 GHz (AVX-512, no VAES). Between runs of the same program, most
-rows repeat within a few percent, but the hash rows varied by up to 20%. Rust 1.97, with overflow
-checks off as the crate ships. Blood keeps its checks.
+Nanoseconds per operation, best of 8 interleaved runs with 15 rounds each, on a shared virtual machine
+with an Intel Xeon at 2.3 GHz (Rocket Lake). Rust 1.97, with overflow checks off as the crate ships.
+Blood keeps its checks. **Bold** marks the faster one if they differ by more than 10%.
 
 | Work | Blood | Rust | Closest in Blood |
 |---|---:|---:|---:|
-| Elias-Fano, build, per value (1M values) | 3.21 | 3.66 | |
-| Elias-Fano, `get`, random | 36.7 | 33.9 | |
-| Elias-Fano, `next_geq`, random | 48.5 | 42.3 | `partition_point` on the plain list: 389 |
-| Elias-Fano, iterate | 5.35 | 4.92 | |
-| `hash_u64_seeded` | 0.75 | 0.76 | |
-| `hash_bytes_seeded`, 8 bytes | 2.21 | 2.53 | `std.hash.wyhash`: 4.60 |
-| `hash_bytes_seeded`, 64 bytes | 4.29 | 4.71 | 8.56 |
-| `hash_bytes_seeded`, 256 bytes | 18.0 | 15.1 | 31.9 |
-| `hash_bytes_seeded`, 4 KiB | 164 | 171 | 754 |
+| Elias-Fano, build, per value (1M values) | 2.56 | 2.40 | |
+| Elias-Fano, `get`, random | 31.0 | **26.0** | |
+| Elias-Fano, `next_geq`, random | 43.2 | **33.8** | `partition_point` on the plain list: 159 |
+| Elias-Fano, iterate | 4.61 | **3.92** | |
+| `hash_u64_seeded` | 0.64 | 0.62 | |
+| `hash_bytes_seeded`, 8 bytes | 2.18 | **1.88** | `std.hash.wyhash`: 2.83 |
+| `hash_bytes_seeded`, 64 bytes | 3.20 | 3.25 | 5.44 |
+| `hash_bytes_seeded`, 256 bytes | 9.54 | 10.1 | 23.0 |
+| `hash_bytes_seeded`, 4 KiB | 112 | 115 | 627 |
+| Timing wheel, push and take | 13.9 | **11.0** | `std.BinaryHeap`: 75.0 |
+| Exponential histogram, add 1 | 22.4 | **15.3** | |
+| Exponential histogram, add a weight below 1000 | 375 | 180, with wrong results | |
+| Exponential histogram, query | **3.08** | 55.5 | |
+| UDDSketch, add | 28.6 | **17.3** | |
+| Alias table, build, per weight | **4.87** | 6.44 | |
+| Alias table, sample from 4096 | **0.85** | 3.24 | search in cumulative weights: 43.2 |
+| Reconcile, one coded symbol of a set of 10,000 | **18,100** | 24,800 | |
+| Reconcile, two sets of 10,000 with 200 differences | **11.4 ms** | 15.7 ms | |
 
-- `get` and `next_geq` lose 8% and 15% to Rust, which has `pdep` for `select`.
-- `partition_point` took 389 in the AVX2 build, 197 in an AVX-512 build and 72 in Rust, on the same
-  list. So most of its distance to `next_geq` is that function's own slowness: against Rust's binary
-  search, `next_geq` is about 1.5 times faster.
-- The AVX-512 build (`BLOOD_CPU=x86-64-v4`) changes nothing else here.
+- `get` and `next_geq` lose 19% and 28% to Rust, which has `pdep` for `select`.
+- `std`'s `partition_point` takes 159 here and 46 in Rust, because LLVM compiles its choice to a branch
+  that can't be predicted. `branchless.blood` avoids that, and nearly halved the time of UDDSketch.
+- The histogram's query and reconciling are faster because of a different method, not the language: a
+  query looks at one bucket instead of all tiers, and the encoder's heap replaces its top instead of
+  removing and adding an element. Both would help Rust as well. Why the alias
+  table samples faster has not been looked into.
 - Rust's faster AES path for hash maps (`FastHasher`, above 128 bytes) is not part of this table.

@@ -1,0 +1,49 @@
+namespace mouklib
+
+test "slots and samples equal those of Rust" {
+    for c in VEC_ALIAS_TABLE {
+        let rng = TestRng { state: c[0] }
+        let weights: Vec<f64> = []
+        for _ in 0..c[0] { weights.push((rng.next() % 1000 / 3 * 3).to_f64() / 7.0) }
+        weights[0] = 1.5
+        let t = AliasTable.from_weights(weights)?
+        let slots: u64 = 0
+        for i in 0..c[0] {
+            let slot = std.bytes.load_u64_le(t.image(), 64 + 8 * i)
+            let full = (slot & 0xffff_ffff) == 0xffff_ffff
+            assert !full || (slot >> 32) == i
+            slots = test_digest(slots, if full { i } else { slot })
+        }
+        assert slots == c[1]
+        image_verify(t.image())?
+        let v = AliasTable.View.open(t.image())?
+        let d: u64 = 0
+        for _ in 0..10_000 { d = test_digest(d, v.sample(rng.next())) }
+        assert d == c[2] && v.len() == c[0]
+    }
+}
+
+test "outcomes are as frequent as their weights say" {
+    let weights: [f64; 6] = [0.0, 1.0, 5.0, 0.0, 0.5, 3.5]
+    let t = AliasTable.from_weights(weights)?
+    let rng = TestRng { state: 3 }
+    let seen: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    for _ in 0..200_000 { seen[t.sample(rng.next())] += 1 }
+    assert seen[0] == 0 && seen[3] == 0
+    for i in 0..6 { assert (seen[i].to_f64() / 200_000.0 - weights[i] / 10.0).abs() < 0.006 }
+}
+
+priv fn alias_refusal(weights: [f64]) -> Option<WeightError> {
+    match (try AliasTable.from_weights(weights)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "weights that can't be scaled are refused" {
+    assert alias_refusal([]) is .Some(.BadCount)
+    assert alias_refusal([0.0, 0.0]) is .Some(.BadTotal)
+    assert alias_refusal([1.0, -1.0]) is .Some(.BadWeight { .. })
+    assert alias_refusal([std.f64.NAN]) is .Some(.BadWeight { .. })
+    // The sum overflows. The Rust crate answers with a uniform choice here.
+    let huge = std.f64.MAX
+    assert alias_refusal([huge, huge, 0.0, 0.0]) is .Some(.BadTotal)
+    assert alias_refusal([std.f64.from_bits(1), 0.0]) is .Some(.BadTotal)
+}

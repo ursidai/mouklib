@@ -90,7 +90,7 @@ It is out of scope until measurements show a loss that matters.
 | `uddsketch` | Direct | `ln` and `pow` may differ from Rust in the last bit, so bucket choice at boundaries needs a tolerance | none |
 | `tdigest` | Direct | Same caution: the scale function uses `asin` and `sin` | none |
 | `ultraloglog` | Direct | Registers must match exactly, estimates within a tolerance | `sketch.HyperLogLog` |
-| `exp_histogram` | Direct | `std.VecDeque` per tier | none |
+| `exp_histogram` | Redesign | Weights are added as single events, stored as runs, since the Rust version gives wrong bounds for them | none |
 | `kll` | Direct | Generic over `Ord`, while Blood's takes `f64` only. For `f64`, theirs may simply be better | `sketch.Kll` |
 | `count_min` | Direct | Blood's already has conservative update. Ported only if it wins, or if another module needs it | `sketch.CountMin` |
 | `heavy_hitters` | Direct, after `f14` | | none |
@@ -141,6 +141,10 @@ It is out of scope until measurements show a loss that matters.
 
 ## Order
 
+After the pilot, the port was narrowed to structures without a Blood equivalent that don't depend on
+special CPU instructions. Besides those already done: `range_filter`, `dynamic_graph` and `ufo_tree`.
+The rest of this list stands as an option.
+
 1. **Scaffold, `hash`, `elias_fano`.** `elias_fano` is the pilot: small, scalar, without a Blood
    equivalent, with a byte format to compare, and needed by `range_filter`. It settles the
    conventions for tests, vectors, benchmarks and mapped data.
@@ -188,8 +192,7 @@ To answer with the compiler before the design of the modules that depend on them
 | Are there const parameters (`struct Box<const D>`)? I found none in `std` | `rtree` |
 | Does the prover remove bounds checks behind a mask or a `requires`? **Partly answered:** slicing a block first and loading at constant offsets leaves one check per block, which made hashing 4 KiB 1.9 times faster | all kernels |
 | Does LLVM vectorize a `u64` count loop with checks on? | `stree`, `pgm` |
-| Does an `if` expression become `cmov` in a tournament loop? **A warning:** `std`'s binary search is 3 to 5 times slower than Rust's | `merge`, `pgm` |
-| Do arrays of `Vec` (64 slots) work in a struct, with `std.mem.take` on one slot? | `timing_wheel`, `graph` |
+| Does an `if` expression become `cmov` in a tournament loop? **No.** LLVM makes a branch even of masks and multiplications. Passing the mask through `black_box` prevents it (`branchless.blood`) | `merge`, `pgm`, `stree` |
 | What does `Option<(K, V)>` cost as a slot, compared with dense entries? | `f14`, `elastic` |
 | Does touching memory ahead with plain loads recover part of the batching gain? | `amac` and all batch lookups |
 
