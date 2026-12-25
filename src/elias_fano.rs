@@ -47,6 +47,7 @@ pub struct EliasFano {
     select1_samples: SharedSlice<u64>,
     /// Bit position of every `SELECT_SAMPLE_RATE`-th `0`-bit in `upper`.
     select0_samples: SharedSlice<u64>,
+    #[cfg(target_arch = "x86_64")]
     use_bmi2: bool,
 }
 
@@ -89,7 +90,8 @@ impl Mappable for EliasFano {
             upper: from.slice(sizes[1])?,
             select1_samples: from.slice(sizes[2])?,
             select0_samples: from.slice(sizes[3])?,
-            use_bmi2: detect_bmi2(),
+            #[cfg(target_arch = "x86_64")]
+            use_bmi2: std::arch::is_x86_feature_detected!("bmi2"),
         })
     }
 }
@@ -101,7 +103,6 @@ impl EliasFano {
     /// Panics if `sorted` is not sorted in non-decreasing order.
     pub fn from_sorted(sorted: &[u64]) -> Self {
         let len = sorted.len();
-        let use_bmi2 = detect_bmi2();
 
         if len == 0 {
             return Self {
@@ -114,7 +115,8 @@ impl EliasFano {
                 upper: SharedSlice::empty(),
                 select1_samples: SharedSlice::empty(),
                 select0_samples: SharedSlice::empty(),
-                use_bmi2,
+                #[cfg(target_arch = "x86_64")]
+                use_bmi2: std::arch::is_x86_feature_detected!("bmi2"),
             };
         }
 
@@ -210,7 +212,8 @@ impl EliasFano {
             upper: upper.into(),
             select1_samples: select1_samples.into(),
             select0_samples: select0_samples.into(),
-            use_bmi2,
+            #[cfg(target_arch = "x86_64")]
+            use_bmi2: std::arch::is_x86_feature_detected!("bmi2"),
         }
     }
 
@@ -414,14 +417,6 @@ impl EliasFano {
         }
         (w_idx << 6) + word.trailing_zeros() as usize
     }
-}
-
-#[inline]
-fn detect_bmi2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return std::arch::is_x86_feature_detected!("bmi2");
-    #[cfg(not(target_arch = "x86_64"))]
-    false
 }
 
 /// Streaming forward iterator over an [`EliasFano`] sequence.

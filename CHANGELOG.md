@@ -10,6 +10,10 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `search::PostingList` shares packed IDs or a `StrataBitmap` with the index. The mapped format opens individual lists on demand and works in `Image` and `Bundle`.
 - The [catalog example](examples/catalog_search.rs) filters tags by availability. The `inverted` storage benchmark compares common and rare term pairs with packed IDs and Roaring.
 
+### Fixed
+
+- Compile x86-64 dispatch fields, masks and lookup tables only on their target. This clears the strict Clippy failures on Apple Silicon and an unused import under Miri. The serialized layouts are unchanged.
+
 ## [0.7.0](https://github.com/ursidai/mouklib/compare/v0.6.0...v0.7.0) - 2026-12-25
 
 ### Added

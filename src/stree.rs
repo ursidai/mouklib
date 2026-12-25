@@ -99,6 +99,7 @@ macro_rules! impl_mappable {
                     level_offsets,
                     len,
                     backend: detect_backend(),
+                    #[cfg(target_arch = "x86_64")]
                     mapped: true,
                 })
             }
@@ -144,6 +145,7 @@ pub struct STreeU32 {
     len: usize,
     backend: SimdBackend,
     /// Whether the blocks come from an image, so that they may be damaged.
+    #[cfg(target_arch = "x86_64")]
     mapped: bool,
 }
 
@@ -165,6 +167,7 @@ impl STreeU32 {
                 level_offsets: Vec::new(),
                 len: 0,
                 backend,
+                #[cfg(target_arch = "x86_64")]
                 mapped: false,
             };
         }
@@ -221,6 +224,7 @@ impl STreeU32 {
             level_offsets,
             len,
             backend,
+            #[cfg(target_arch = "x86_64")]
             mapped: false,
         }
     }
@@ -545,6 +549,7 @@ pub struct STreeU64 {
     len: usize,
     backend: SimdBackend,
     /// Whether the blocks come from an image, so that they may be damaged.
+    #[cfg(target_arch = "x86_64")]
     mapped: bool,
 }
 
@@ -563,6 +568,7 @@ impl STreeU64 {
                 level_offsets: Vec::new(),
                 len: 0,
                 backend,
+                #[cfg(target_arch = "x86_64")]
                 mapped: false,
             };
         }
@@ -615,6 +621,7 @@ impl STreeU64 {
             level_offsets,
             len,
             backend,
+            #[cfg(target_arch = "x86_64")]
             mapped: false,
         }
     }

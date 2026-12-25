@@ -21,8 +21,8 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, RwLock};
 
 use crate::f14::{
-    CHUNK_CAPACITY, F14ValueMap, FULL_SLOT_MASK, MAX_LOAD_PER_CHUNK, OVERFLOW_SATURATED,
-    chunks_for_capacity, make_stride, make_tag,
+    CHUNK_CAPACITY, F14ValueMap, MAX_LOAD_PER_CHUNK, OVERFLOW_SATURATED, chunks_for_capacity,
+    make_stride, make_tag,
 };
 use crate::hash::{DefaultBuildHasher, hash_one, mum};
 
@@ -111,7 +111,7 @@ fn match_tag_packed(lo: u64, hi: u64, tag: u8) -> u32 {
             use core::arch::x86_64::*;
             let ctrl = _mm_set_epi64x(hi as i64, lo as i64);
             let needle = _mm_set1_epi8(tag as i8);
-            (_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, needle)) as u32) & FULL_SLOT_MASK
+            (_mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, needle)) as u32) & crate::f14::FULL_SLOT_MASK
         }
     }
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]
@@ -138,7 +138,7 @@ fn match_occupied_packed(lo: u64, hi: u64) -> u32 {
         unsafe {
             use core::arch::x86_64::*;
             let ctrl = _mm_set_epi64x(hi as i64, lo as i64);
-            (_mm_movemask_epi8(ctrl) as u32) & FULL_SLOT_MASK
+            (_mm_movemask_epi8(ctrl) as u32) & crate::f14::FULL_SLOT_MASK
         }
     }
     #[cfg(not(all(target_arch = "x86_64", not(miri))))]

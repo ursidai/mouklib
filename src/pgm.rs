@@ -74,19 +74,19 @@ pub struct PgmIndex {
     levels: Vec<SharedSlice<Segment>>,
     epsilon: usize,
     n: usize,
+    #[cfg(target_arch = "x86_64")]
     use_avx512: bool,
+    #[cfg(target_arch = "x86_64")]
     use_avx2: bool,
 }
 
 /// Whether AVX-512F and AVX2 are available.
+#[cfg(target_arch = "x86_64")]
 fn detect() -> (bool, bool) {
-    #[cfg(target_arch = "x86_64")]
-    return (
+    (
         std::arch::is_x86_feature_detected!("avx512f"),
         std::arch::is_x86_feature_detected!("avx2"),
-    );
-    #[cfg(not(target_arch = "x86_64"))]
-    (false, false)
+    )
 }
 
 /// Does not include the sorted array, which [`SharedSlice`] can map. Opening reads the headers of
@@ -114,12 +114,15 @@ impl Mappable for PgmIndex {
         if levels.iter().any(|l| l.is_empty()) {
             return Err(ImageError::BadHeader);
         }
+        #[cfg(target_arch = "x86_64")]
         let (use_avx512, use_avx2) = detect();
         Ok(Self {
             levels,
             epsilon,
             n,
+            #[cfg(target_arch = "x86_64")]
             use_avx512,
+            #[cfg(target_arch = "x86_64")]
             use_avx2,
         })
     }
@@ -138,6 +141,7 @@ impl PgmIndex {
         let epsilon = epsilon.max(2);
         let n = sorted.len();
 
+        #[cfg(target_arch = "x86_64")]
         let (use_avx512, use_avx2) = detect();
 
         if n == 0 {
@@ -145,7 +149,9 @@ impl PgmIndex {
                 levels: Vec::new(),
                 epsilon,
                 n: 0,
+                #[cfg(target_arch = "x86_64")]
                 use_avx512,
+                #[cfg(target_arch = "x86_64")]
                 use_avx2,
             };
         }
@@ -175,7 +181,9 @@ impl PgmIndex {
             levels,
             epsilon,
             n,
+            #[cfg(target_arch = "x86_64")]
             use_avx512,
+            #[cfg(target_arch = "x86_64")]
             use_avx2,
         }
     }

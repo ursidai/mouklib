@@ -40,6 +40,7 @@ pub(crate) const CHUNK_CAPACITY: usize = 14;
 pub(crate) const MAX_LOAD_PER_CHUNK: usize = 9;
 
 /// Bitmask covering the 14 valid tag positions (bits `0..14`).
+#[cfg(target_arch = "x86_64")]
 pub(crate) const FULL_SLOT_MASK: u32 = (1u32 << CHUNK_CAPACITY) - 1; // 0x3FFF
 
 /// Saturating ceiling for per-chunk overflow counter. Once saturated at `255`, the counter

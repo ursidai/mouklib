@@ -177,18 +177,13 @@ impl Backend {
     /// Every backend this CPU can run, for differential tests.
     #[cfg(test)]
     pub(super) fn all() -> Vec<Self> {
-        let mut v = vec![Self::Scalar];
-        #[cfg(target_arch = "x86_64")]
-        {
-            let best = Self::detect();
-            if best != Self::Scalar {
-                v.push(Self::Avx2);
-            }
-            if best == Self::Avx512 {
-                v.push(best);
-            }
+        match Self::detect() {
+            Self::Scalar => vec![Self::Scalar],
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => vec![Self::Scalar, Self::Avx2],
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => vec![Self::Scalar, Self::Avx2, Self::Avx512],
         }
-        v
     }
 
     #[inline]

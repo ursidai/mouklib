@@ -55,6 +55,7 @@ struct BloomBlock([u32; 8]);
 pub struct BlockedSimdBloom {
     blocks: Box<[BloomBlock]>,
     hash_builder: FastBuildHasher,
+    #[cfg(target_arch = "x86_64")]
     use_avx2: bool,
 }
 
@@ -64,15 +65,12 @@ impl BlockedSimdBloom {
     pub fn with_bits_per_item(expected_items: usize, bits_per_item: usize) -> Self {
         let total_bits = expected_items.max(1).saturating_mul(bits_per_item.max(8));
         let num_blocks = total_bits.div_ceil(256).max(1);
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
 
         Self {
             blocks: vec![BloomBlock([0u32; 8]); num_blocks].into_boxed_slice(),
             hash_builder: FastBuildHasher::new(),
-            use_avx2,
+            #[cfg(target_arch = "x86_64")]
+            use_avx2: std::arch::is_x86_feature_detected!("avx2"),
         }
     }
 
@@ -151,6 +149,7 @@ impl BlockedSimdBloom {
                 blocks: &self.blocks,
                 b_idx,
                 key: h as u32,
+                #[cfg(target_arch = "x86_64")]
                 use_avx2: self.use_avx2,
                 primed: false,
             }
@@ -167,6 +166,7 @@ impl BlockedSimdBloom {
                 blocks: &self.blocks,
                 b_idx,
                 key: h as u32,
+                #[cfg(target_arch = "x86_64")]
                 use_avx2: self.use_avx2,
                 primed: false,
             }
@@ -178,6 +178,7 @@ struct BloomProbeJob<'a> {
     blocks: &'a [BloomBlock],
     b_idx: usize,
     key: u32,
+    #[cfg(target_arch = "x86_64")]
     use_avx2: bool,
     primed: bool,
 }

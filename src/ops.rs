@@ -46,6 +46,7 @@ use crate::prefetch::prefetch_read_l1;
 // Compile-time AVX2 8-lane Compression Permutation Table (8 KiB -> fits L1d)
 // ============================================================================
 
+#[cfg(target_arch = "x86_64")]
 const fn build_compress_lut_8x32() -> [[i32; 8]; 256] {
     let mut lut = [[0i32; 8]; 256];
     let mut mask = 0usize;
