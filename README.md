@@ -13,7 +13,7 @@
 
 | Task | Module | Example |
 |---|---|---|
-| Find names, resolve sparse IDs and intersect row sets | [`mouklib::search`](src/search/mod.rs) | `LoudsDictionary`, `FrozenMapU64`, `StrataBitmap` |
+| Find names, resolve sparse IDs and intersect row sets | [`mouklib::search`](src/search/mod.rs) | `InvertedIndex`, `LoudsDictionary`, `FrozenMapU64` |
 | Query time windows or summarize a stream | [`mouklib::analytics`](src/analytics.rs) | `TimeSeriesU32`, `WaveletMatrixU32`, `AdaptiveCountMin` |
 | Save and reopen indexes together | [`mouklib::image`](src/image.rs) | `Bundle`, `Mappable`, `Image` |
 
@@ -41,11 +41,12 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::bit_trie` | `BitTrie64` | 4-level 64-ary hardware **van Emde Boas Tree** — $O(1)$ worst-case `insert`/`remove`/`successor`/`predecessor`/`min`/`max` (**55× faster than `bbtree`**, **8.2× faster `contains` than `roaring`**) |
 | `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
 | `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
+| `mouklib::search` | `InvertedIndex`, `PostingList` | Find documents matching all terms, any term or a byte prefix. Open each posting list on demand. |
 | `mouklib::dictionary` | `LoudsDictionary` | Compressed byte strings with sorted IDs. Map a prefix to an ID interval for range queries or scan matching keys in byte order. |
 | `mouklib::hybrid` | `HybridBitVec` | Compressed immutable masks with rank and select on zeros and ones. Query mapped row positions in place. |
 | `mouklib::wavelet` | `WaveletMatrixU32`, `TimeSeriesU32` | Exact counts and order statistics in row ranges and time windows. Combine hybrid rank/select and Elias–Fano with mapped storage. |
 | `mouklib::strata` | `StrataBitmap` | **Transposed Elias-Fano Bitmap**: immutable compressed `u32` set, intersected 64 buckets per instruction without decompressing. **9%–59% smaller than Roaring** on random sets below one value in 16, **41%–58%** on clustered ones |
-| `mouklib::image` | `Mappable`, `Image`, `Bundle`, `SharedSlice`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, `StrataBitmap`, `HybridBitVec`, `LoudsDictionary`, `WaveletMatrixU32`, `TimeSeriesU32`, `PgmIndex`, `FrozenMapU64`, `FrozenSetU64`, `MphfU64`, `BinaryFuse8`, `BinaryFuse16`, `GrafiteFilter`, `CsrGraph`, `AliasTable`, plain arrays, and your own `Mappable` types are queried in place from a memory-mapped file, one or many per file. Opening reads headers without copying the indexed arrays |
+| `mouklib::image` | `Mappable`, `Image`, `Bundle`, `SharedSlice`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, `StrataBitmap`, `HybridBitVec`, `LoudsDictionary`, `InvertedIndex`, `WaveletMatrixU32`, `TimeSeriesU32`, `PgmIndex`, `FrozenMapU64`, `FrozenSetU64`, `MphfU64`, `BinaryFuse8`, `BinaryFuse16`, `GrafiteFilter`, `CsrGraph`, `AliasTable`, plain arrays, and your own `Mappable` types are queried in place from a memory-mapped file, one or many per file. Opening reads headers without copying the indexed arrays |
 | `mouklib::prolly` | `ProllyTree`, `ProllyStore`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()`, `three_way_merge()` that takes over whole subtrees, Merkle inclusion proofs. `ProllyStore` keeps versions in one crash-safe file and writes only changed nodes |
 | `mouklib::cow_btree` | `CowBTreeMap` | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`, right-biased splits, vectorized intra-node scan): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes (**394× faster than `Arc<BTreeMap>`**), **1.23× faster lookups & 1.49× faster sorted batch writes than `imbl::OrdMap`**, **2.03× faster lookups than `std::BTreeMap`** |
 
@@ -551,6 +552,41 @@ Reproduce with `cd benches/storage && cargo run --release -- dictionary`. The be
 
 ---
 
+### 21. Find documents by tags or tokens
+
+Use `search::InvertedIndex` when a document has several tags and queries need the matching document IDs. Supply application-defined tokens as byte strings. Case folding and tokenization are up to the caller. Repeated pairs collapse to one posting.
+
+```rust
+use mouklib::search::{InvertedIndex, StrataBitmap};
+
+let tags = InvertedIndex::from_pairs(&[
+    ("book", 10), ("book", 27), ("topic:db", 10),
+    ("topic:db", 42), ("topic:io", 27), ("topic:io", 42),
+]);
+assert_eq!(tags.search_all(&["book", "topic:db"]), [10]);
+assert_eq!(tags.intersection_len(b"book", b"topic:db"), 1);
+assert_eq!(tags.search_any(&["topic:db", "topic:io"]), [10, 27, 42]);
+let mut matches = tags.search_prefix(b"topic:");
+StrataBitmap::from_sorted(&[10, 42]).retain_common(&mut matches);
+assert_eq!(matches, [10, 42]);
+```
+
+Run [`cargo run --example catalog_search`](examples/catalog_search.rs) to bundle a tag index with a product availability mask. For a sorted vocabulary and sorted, unique postings, `from_sorted` avoids sorting the pairs. Reuse a results buffer with `search_all_into`. Unions and prefix searches use scratch space proportional to the sum of the selected posting counts. For a wide prefix, `dictionary().prefix_range` and `postings` let you process one list at a time.
+
+**Space and construction.** For 8,256 terms and 1,114,845 distinct postings, building from sorted lists took 9.06 ms. The complete mapped file used **1.26 MiB**. Packed terms with 32-bit offsets and plain IDs used 4.45 MiB. The same vocabulary and offsets with serialized Roaring lists used 2.63 MiB. The index chose bitmaps for the 64 common terms and packed IDs for all 8,192 rare terms.
+
+**Median microseconds per two-term count**, including both term lookups. The packed implementation uses a merge for similar list lengths and binary search for skewed pairs. Roaring uses the packed vocabulary and in-memory `roaring::RoaringBitmap` sets. The mapped index queries a resident file.
+
+| Terms | Packed IDs | Roaring | Mapped index |
+|---|---:|---:|---:|
+| Common + common | 86.714 | 8.954 | **3.259** |
+| Common + rare | **0.670** | 0.753 | 0.700 |
+| Rare + rare | **0.287** | 0.375 | 0.427 |
+
+The compressed intersection paid off most for two common terms. For two rare terms, lookup overhead dominated. Reproduce with `cd benches/storage && cargo run --release -- inverted`. Common and rare terms use 16,384 and 12 uniform draws respectively from 262,144 document IDs before deduplication. Each round uses 256 common pairs, 2,048 mixed pairs and 4,096 rare pairs. The benchmark checks IDs and counts, warms the file and rotates method order across nine timed rounds. Results are medians across three processes pinned to one logical CPU of a shared Ryzen 9 9900X, Rust 1.100.1.
+
+---
+
 ## Where to Use What (Quick Selection Guide)
 
 | Problem | Reach For | Why (and When to Pick the Alternative) |
@@ -561,6 +597,7 @@ Reproduce with `cd benches/storage && cargo run --release -- dictionary`. The be
 | In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
 | Versions, snapshots, or branches that must **survive a restart** and share storage | `mouklib::prolly::ProllyStore` | A commit writes only changed nodes with one `fsync`; old versions open instantly and `diff` skips what they share. If you only need the newest version, `redb` commits and reads faster. |
 | Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and usually faster to intersect, with AVX-512 VBMI2 or AVX2. Pick `Layout::Sliced` if similar items have neighbouring ids. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536. |
+| Find documents by multiple tags | `mouklib::search::InvertedIndex` | Intersect exact terms or take the union under a prefix. Filter the sorted results with a separate availability mask. |
 | Count events with a shared path prefix in a time window | `mouklib::dictionary::LoudsDictionary` + `mouklib::wavelet::TimeSeriesU32` | Turn a prefix into a single interval of sorted IDs. Use `ArtMap` when keys change frequently. |
 | Exact p95 or threshold counts in historical windows | `mouklib::wavelet::{WaveletMatrixU32, TimeSeriesU32}` | Use the matrix for row ranges and the series for timestamp bounds. Choose `KllSketch` for streaming estimates. |
 | Count live rows or find the position of the k-th live or deleted row | `mouklib::hybrid::HybridBitVec` | Compress runs and mixed regions. Use `EliasFano` for globally sparse position lists. |
@@ -586,9 +623,9 @@ Add `mouklib` to your `Cargo.toml` (**zero runtime dependencies** by default; ad
 
 ```toml
 [dependencies]
-mouklib = "0.7"
+mouklib = "0.8"
 # Or with optional AVX-512 multi-chunk BLAKE3 acceleration:
-# mouklib = { version = "0.7", features = ["blake3"] }
+# mouklib = { version = "0.8", features = ["blake3"] }
 ```
 
 ```rust
@@ -652,7 +689,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 # Full 11-arena divan SOTA benchmark suite
 cargo bench --bench sota
 
-# Bitmaps, rank/select, wavelet matrices, mapped indexes, dictionaries, sketches, stores, merges and batching
+# Bitmaps, rank/select, wavelet matrices, mapped indexes, dictionaries, inverted indexes, sketches, stores, merges and batching
 # (a package of its own: about 150 dependencies and a C compiler)
 (cd benches/storage && cargo run --release)
 

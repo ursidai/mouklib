@@ -1,13 +1,12 @@
 //! Exact byte keys, prefix counts and time-window counts. Run with
 //! `cargo run --release -- dictionary` from benches/storage.
-use crate::{Rng, Scratch, median};
+use crate::{Rng, Scratch, compare};
 use mouklib::art::ArtMap;
 use mouklib::dictionary::LoudsDictionary;
 use mouklib::frozen::FrozenMapU64;
 use mouklib::hash::hash_bytes_seeded;
 use mouklib::image::{Bundle, BundleWriter, Image, Mappable, write_atomic};
 use mouklib::wavelet::TimeSeriesU32;
-use std::hint::black_box;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -66,31 +65,6 @@ impl Packed {
         let width = self.ends[start..N]
             .partition_point(|&offset| self.data[offset as usize..].starts_with(prefix));
         start as u32..(start + width) as u32
-    }
-}
-
-type Method<'a, Q> = (&'a str, &'a mut dyn FnMut(&Q) -> usize);
-
-fn compare<Q>(op: &str, queries: &[Q], expected: &[usize], methods: &mut [Method<'_, Q>]) {
-    let mut out = vec![0; queries.len()];
-    let mut times = vec![Vec::new(); methods.len()];
-    for round in 0..=9 {
-        for j in 0..methods.len() {
-            let i = (round + j) % methods.len();
-            let (name, f) = &mut methods[i];
-            let start = Instant::now();
-            for (result, query) in out.iter_mut().zip(black_box(queries)) {
-                *result = f(query);
-            }
-            let elapsed = start.elapsed().as_secs_f64() * 1e9 / queries.len() as f64;
-            assert_eq!(out, expected, "{op} {name}");
-            if round > 0 {
-                times[i].push(elapsed);
-            }
-        }
-    }
-    for ((name, _), samples) in methods.iter().zip(times) {
-        println!("{op},{name},{:.2}", median(samples));
     }
 }
 

@@ -10,6 +10,7 @@ mod frequency;
 mod frozen;
 mod hybrid;
 mod index;
+mod inverted;
 mod merge;
 mod store;
 mod wavelet;
@@ -77,6 +78,33 @@ impl Drop for Scratch {
     }
 }
 
+/// One warmup, then nine measured rounds. Rotate method order and check
+/// every answer outside the timed loop.
+type Method<'a, Q> = (&'a str, &'a mut dyn FnMut(&Q) -> usize);
+
+fn compare<Q>(op: &str, queries: &[Q], expected: &[usize], methods: &mut [Method<'_, Q>]) {
+    let mut out = vec![0; queries.len()];
+    let mut times = vec![Vec::new(); methods.len()];
+    for round in 0..=9 {
+        for j in 0..methods.len() {
+            let i = (round + j) % methods.len();
+            let (name, f) = &mut methods[i];
+            let start = Instant::now();
+            for (result, query) in out.iter_mut().zip(black_box(queries)) {
+                *result = f(query);
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1e9 / queries.len() as f64;
+            assert_eq!(out, expected, "{op} {name}");
+            if round > 0 {
+                times[i].push(elapsed);
+            }
+        }
+    }
+    for ((name, _), samples) in methods.iter().zip(times) {
+        println!("{op},{name},{:.2}", median(samples));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args()
         .skip(1)
@@ -87,7 +115,7 @@ fn main() {
     {
         return index::row_process(rest);
     }
-    let sections: [(&str, fn()); 12] = [
+    let sections: [(&str, fn()); 13] = [
         ("bitmap", bitmap::operations),
         ("postings", bitmap::postings),
         ("index", index::run),
@@ -100,6 +128,7 @@ fn main() {
         ("frequency", frequency::run),
         ("wavelet", wavelet::run),
         ("dictionary", dictionary::run),
+        ("inverted", inverted::run),
     ];
     for (name, run) in sections {
         if args.is_empty() || args.iter().any(|a| a == name) {

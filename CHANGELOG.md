@@ -2,6 +2,14 @@
 
 Dates use UTC. Benchmark results come from each version’s README.
 
+## [0.8.0](https://github.com/ursidai/mouklib/compare/v0.7.0...v0.8.0) - 2026-12-25
+
+### Added
+
+- `search::InvertedIndex` builds an immutable index from term and document pairs or sorted posting lists. It supports exact intersections, unions, prefix searches and two-term counts. Callers supply the tokens and document IDs.
+- `search::PostingList` shares packed IDs or a `StrataBitmap` with the index. The mapped format opens individual lists on demand and works in `Image` and `Bundle`.
+- The [catalog example](examples/catalog_search.rs) filters tags by availability. The `inverted` storage benchmark compares common and rare term pairs with packed IDs and Roaring.
+
 ## [0.7.0](https://github.com/ursidai/mouklib/compare/v0.6.0...v0.7.0) - 2026-12-25
 
 ### Added

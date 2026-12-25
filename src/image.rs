@@ -8,6 +8,7 @@
 //!
 //! | Structure | Use |
 //! |---|---|
+//! | [`InvertedIndex`](crate::search::InvertedIndex) | exact term intersections and prefix unions with lazy access to posting lists |
 //! | [`LoudsDictionary`](crate::dictionary::LoudsDictionary) | compressed byte strings with exact lookup and sorted prefix ranges |
 //! | [`WaveletMatrixU32`](crate::wavelet::WaveletMatrixU32), [`TimeSeriesU32`](crate::wavelet::TimeSeriesU32) | exact counts and order statistics in row or time ranges |
 //! | [`HybridBitVec`](crate::hybrid::HybridBitVec) | compressed masks with zero and one rank and select |
@@ -578,6 +579,15 @@ impl Load<'_> {
             .ok_or(ImageError::Truncated)?;
         self.advance(size_of_val(&s[..]))?;
         Ok(s)
+    }
+
+    // An aligned byte region with its own directory of nested images.
+    // Keep the original mapping alive and defer parsing to individual lookups.
+    pub(crate) fn subimage(&mut self, len: usize) -> Result<Image, ImageError> {
+        Ok(Image {
+            data: self.slice(len)?,
+            mapped: self.image.is_mapped(),
+        })
     }
 
     /// The next structure.

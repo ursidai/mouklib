@@ -16,6 +16,7 @@ use mouklib::image::{
 };
 use mouklib::pgm::PgmIndex;
 use mouklib::range_filter::GrafiteFilter;
+use mouklib::search::InvertedIndex;
 use mouklib::strata::{Layout, StrataBitmap};
 use mouklib::stree::{STreeU32, STreeU64};
 use mouklib::wavelet::{TimeSeriesU32, WaveletMatrixU32};
@@ -338,6 +339,23 @@ fn cases() -> Vec<Case> {
                     s.key(i)
                         .map_or(!0, |v| u64::from_be_bytes(v.try_into().unwrap()))
                 }));
+                a
+            },
+        ));
+        let pairs: Vec<_> = narrow
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| (if i % 3 == 0 { "tag/a" } else { "tag/b" }, x))
+            .collect();
+        out.push(case(
+            name("InvertedIndex"),
+            InvertedIndex::from_pairs(&pairs),
+            |s| {
+                let mut a = all([0, 1, 2], |i| s.postings(i).map_or(!0, |p| p.len() as u64));
+                a.extend(all([()], |()| {
+                    s.search_all(&["tag/a", "tag/b"]).len() as u64
+                }));
+                a.extend(all([()], |()| s.search_prefix(b"tag/").len() as u64));
                 a
             },
         ));

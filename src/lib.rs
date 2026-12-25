@@ -34,11 +34,12 @@
 //! | [`pgm`] | [`pgm::PgmIndex`] | **VLDB '20 Optimal Learned PGM-Index**: **2.2 KiB total index for 1M keys** (3,750× smaller than data) + AVX-512 scan |
 //! | [`bit_trie`] | [`bit_trie::BitTrie64`] | 64-ary hardware **van Emde Boas Tree**: $O(1)$ `succ`/`pred` (**55× faster than `bbtree`**, **8× faster `contains` than `roaring`**) |
 //! | [`elias_fano`] | [`elias_fano::EliasFano`] | **Succinct Monotone Sequence**: **8.5× smaller than `Vec<u64>`** with BMI2 `pdep` $O(1)$ `get` & `next_geq` |
+//! | [`search`] | [`search::InvertedIndex`], [`search::PostingList`] | Exact document sets for tags, terms and prefixes on owned or mapped data |
 //! | [`dictionary`] | [`dictionary::LoudsDictionary`] | Compressed byte strings with sorted IDs, exact lookup, reverse lookup and prefix ranges |
 //! | [`hybrid`] | [`hybrid::HybridBitVec`] | Compressed immutable masks with rank and select on zeros and ones, including in mapped files |
 //! | [`wavelet`] | [`wavelet::WaveletMatrixU32`], [`wavelet::TimeSeriesU32`] | Exact counts and order statistics within row ranges or time windows on immutable data |
 //! | [`strata`] | [`strata::StrataBitmap`] | **Transposed Elias-Fano Bitmap**: immutable compressed `u32` set intersected 64 buckets per instruction on the compressed form; smaller than Roaring on sparse and clustered sets |
-//! | [`image`] | [`image::Mappable`], [`image::Image`], [`image::Bundle`], [`image::SharedSlice`] | **Zero-Copy Index Files**: search trees, [`pgm::PgmIndex`], [`elias_fano::EliasFano`], [`hybrid::HybridBitVec`], [`dictionary::LoudsDictionary`], [`wavelet::WaveletMatrixU32`], [`wavelet::TimeSeriesU32`], [`strata::StrataBitmap`], filters, graphs, and your own types query a memory-mapped file in place |
+//! | [`image`] | [`image::Mappable`], [`image::Image`], [`image::Bundle`], [`image::SharedSlice`] | **Zero-Copy Index Files**: search trees, [`pgm::PgmIndex`], [`elias_fano::EliasFano`], [`hybrid::HybridBitVec`], [`dictionary::LoudsDictionary`], [`search::InvertedIndex`], [`wavelet::WaveletMatrixU32`], [`wavelet::TimeSeriesU32`], [`strata::StrataBitmap`], filters, graphs, and your own types query a memory-mapped file in place |
 //! | [`art`] | [`art::ArtMap`], [`art::ArtIter`] | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc leaves, zero-alloc `range`/`iter`/`prefix_iter`; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 //! | [`prolly`] | [`prolly::ProllyTree`], [`prolly::ProllyStore`], [`prolly::blake3_hash`] | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): $O(1)$ CoW branches, $O(\|\Delta\|\log N)$ subtree-skipping `diff`, `three_way_merge` that takes over whole subtrees, Merkle proofs, crash-safe version store that writes only changed nodes |
 //! | [`cow_btree`] | [`cow_btree::CowBTreeMap`] | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes, zero-alloc unique mutations, batched sorted-run updates |
@@ -123,6 +124,8 @@
 //!   [`filter::BinaryFuse8`] / [`filter::BinaryFuse16`] for static ~9-bit/key point membership;
 //!   [`range_filter::GrafiteFilter`] for static adversary-proof **range** emptiness (SSTables);
 //!   [`range_filter::MementoFilter`] for dynamic **range** emptiness (MemTables / dirty overlays).
+//! - For **documents with multiple tags**, [`search::InvertedIndex`] resolves
+//!   exact terms and prefixes. Filter hits with [`strata::StrataBitmap::retain_common`].
 //! - For **prefix counts over time**, encode paths with [`dictionary::LoudsDictionary`]
 //!   and pass its ID ranges to [`wavelet::TimeSeriesU32`]. Use [`art::ArtMap`] for
 //!   mutable byte keys.
