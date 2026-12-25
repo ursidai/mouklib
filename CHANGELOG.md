@@ -2,6 +2,31 @@
 
 Dates use UTC. Benchmark results come from each version’s README.
 
+## Unreleased
+
+### Added
+
+- `philox::Philox4x64`, a counter-based Philox4x64-10 generator that is bit-exact with Random123. `block` is a `const fn`; `blocks_into` and `first_words_into` compute many independent counters at once (AVX-512F with 24 interleaved blocks, or 2 interleaved scalar blocks) with the same bits.
+- `grid_map::GridMap<V>`, an ordered map keyed by 2-D integer points `(x, z)`: 16×16 tiles of one cache line each, lookups in two dependent loads, iteration in ascending key order that never depends on insertion history, `first_at_or_after`/`iter_from`, `extract_if`, `get_batch_into`, and `prefetch`/`prefetch_value` for overlapping lookups in different maps. Scattered keys fall back to a `BTreeMap` of tiles.
+- `f14::F14OrderedMap<K, V, S>`, a hash map that iterates in ascending key order whatever the hasher and history, with `sort` to make repeated iteration a slice scan.
+- `f14::F14VectorMap::warm` (also on `F14OrderedMap`), which fetches index chunks and entries of the keys that come next with overlapping waits, and hands each entry to a callback that can go on to what it points to.
+- `prefetch::prefetch_value`, which asks for the cache lines a value lies on.
+
+### Changed
+
+- Single lookups in `F14VectorMap` ask for both cache lines of an index chunk at once.
+
+### Benchmarks (median, Ryzen 9 9900X Zen 5)
+
+| Workload | `mouklib` | Reference |
+| --- | ---: | ---: |
+| Philox4x64-10, one word per counter | `first_words_into` 2.11 ns | One block at a time 5.20 ns |
+| 4,096 maps of 21×21 points, cold lookup | `GridMap` 117 ns · prefetched 17.2 ns | `BTreeMap` 236 ns · `F14ValueMap` 130 ns |
+| Same, iteration in key order | `GridMap` 4.65 ns | `BTreeMap` 15.3 ns |
+| 1M scattered points, cold lookup | `GridMap` 398 ns | `BTreeMap` 234 ns |
+| 1M entries of 256 B, cold lookup | `F14OrderedMap` 145 ns · after `warm` 27.4 ns | `BTreeMap` 270 ns · `F14ValueMap` 126 ns |
+| Same, iteration in key order | `F14OrderedMap` 37.1 ns · after `sort` 1.40 ns | `BTreeMap` 17.5 ns |
+
 ## [0.5.0](https://github.com/ursidai/mouklib/compare/v0.4.0...v0.5.0) - 2026-12-17
 
 ### Added

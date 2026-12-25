@@ -2,7 +2,7 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **36 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **38 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + AVX-512 VBMI + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
 - **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` / `# Where to Use What` guidance, a crate-root decision matrix, runnable doctests, exhaustive differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
@@ -17,7 +17,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | Module | Key Types | Where It Shines |
 |---|---|---|
 | `mouklib::amac` | `AmacJob`, `run_amac` | Zero-alloc **AMAC** (*Asynchronous Memory Access Chaining*, VLDB '15) hiding DRAM latency across 16 concurrent prefetched chains |
-| `mouklib::f14` | `F14ValueMap`, `F14VectorMap`, `F14Set` | **Split-Header F14**: Meta Folly's 14-way SSE2 zero-tombstone overflow refcounts + dense contiguous header array eliminating dTLB thrashing (beats `hashbrown` on churn & tail latency) |
+| `mouklib::f14` | `F14ValueMap`, `F14VectorMap`, `F14OrderedMap`, `F14Set` | **Split-Header F14**: Meta Folly's 14-way SSE2 zero-tombstone overflow refcounts + dense contiguous header array eliminating dTLB thrashing (beats `hashbrown` on churn & tail latency); `F14OrderedMap` adds iteration in ascending key order and `warm(keys)`, which fetches index and entries of the keys that come next |
 | `mouklib::elastic` | `ElasticHashMap` | **Elastic Hashing** (Farach-Colton, Krapivin & Kuszmaul, Jan 2025): disproved Yao's Conjecture — $O(1)$ amortized probes at **95%+ load factor** with zero element reordering |
 | `mouklib::concurrent` | `ConcurrentF14U64Map`, `ShardedF14Map` | **Zero-RMW Optimistic Seqlock F14**: 64 cache-line-padded shards with packed atomic headers (linear multi-core read scaling, **3.65× faster than `scc::HashMap`** at 8 threads) |
 | `mouklib::cache` | `SieveCache`, `S3FifoCache`, `KangarooCache` | **NSDI '24 SIEVE** (**1.6×–1.8× faster** than `lru` & `quick_cache`) + **SOSP '23 S3-FIFO** (scan-resistant 3-FIFO) + **SOSP '21 Kangaroo** (2-tier KLog+KSet cutting SSD flash wear **3×–5×**) |
@@ -66,7 +66,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::ops` | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51.2 GB/s**), 3-pass 11-11-10 radix sort (**1.14× faster than `radsort`**, **4.72× faster than `std`**), AVX-512F+BW prefix scan |
 | `mouklib::merge` | `LoserTree`, `PrefixLoserTree`, `merge_slices` | **Branchless `cmov` Tree of Losers**: 1 comparison/level + parallel L1 loads (`0.007` branch misses/elem; **3.8× faster than `BinaryHeap`** on `u64`, **3.5× faster** on `u128`, **2.8× faster** on 56-byte shared-prefix keys) |
 | `mouklib::hash` | `DefaultBuildHasher`, `FastHasher`, `mix64` | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` (`<= 128 B`) + runtime VAES/AES-NI (`> 128 B`) — **75 GB/s** without `RUSTFLAGS` |
-| `mouklib::prefetch` | `LeapPrefetcher`, `prefetch_read_l1`/`l2`/`nta`, `CacheAligned` | **ATC '20 Leap** $O(1)$-space Boyer-Moore majority-vote strided WAN/NVMe prefetcher (~7.7 ns/access) + software prefetching & 64-byte alignment |
+| `mouklib::prefetch` | `LeapPrefetcher`, `prefetch_read_l1`/`l2`/`nta`, `prefetch_value`, `CacheAligned` | **ATC '20 Leap** $O(1)$-space Boyer-Moore majority-vote strided WAN/NVMe prefetcher (~7.7 ns/access) + software prefetching & 64-byte alignment |
 
 ### Procedural Worldgen, Spatial Indexing, Voxel Kernels & Simulation Calendars
 | Module | Key Types / Functions | Where It Shines |
@@ -76,6 +76,8 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::voxel` | `sky_sweep_row_u8`, `collect_sky_boundary_x`, `pack_nibbles_u8`, `unpack_nibbles_u8`, `voronoi_3d_nearest3` | AVX-512BW 64-col branchless sky sweep (**11.3× faster**), 4-neighbor boundary seeding (**7.0× faster**), zero-shuffle 64↔32 nibble packing (**52.7× faster @ 136 GB/s**), & 9-op sorting-network 3D Voronoi top-3 (**2.81× faster @ 202 Mq/s**) |
 | `mouklib::spatial` | `Aabb3D`, `AabbIndex3D`, `Bvh3D` | Unrolled 2×16 branchless AVX-512 flat SoA AABB index (**3.97× faster** `intersects_any` on 256 boxes, $O(1)$ `push`/`truncate`) + static 16-ary SoA BVH (**43.5× faster** `query_overlaps` on 2,000 boxes) |
 | `mouklib::timing_wheel` | `TimingWheel` | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel** (Varghese–Lauck '97): $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-allocation cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `std::BTreeMap`) |
+| `mouklib::grid_map` | `GridMap` | **Ordered map from 2-D points `(x, z)`** in 16×16 tiles of one cache line each (bitmap + rank + packed values): lookups in 2 dependent loads, ascending iteration that never depends on history, `BTreeMap` of tiles when keys scatter (**2.0×–2.8× faster** cold lookups and **3.3× faster** cold iteration than `std::BTreeMap`) |
+| `mouklib::philox` | `Philox4x64` | **Counter-based Philox4x64-10** (Salmon et al., SC '11), bit-exact with Random123 on every path: 24 interleaved blocks per AVX-512 step (**2.5× faster** than one block at a time), interleaved scalar elsewhere |
 
 ---
 
@@ -223,6 +225,27 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | **Dynamic Jigsaw `can_fit` (`256` boxes, 2k probes)** | **`spatial::AabbIndex3D`: 46.87 µs** (42.7 M/s) | AoS scalar `Vec<Aabb3D>`: 185.9 µs | **3.97× faster** (`23.4 ns/probe`, $O(1)$ `push`/`truncate`, zero rebuild) |
 | **Mixed-Delay Tick Calendar (`100k` scheduled ticks)** | **`timing_wheel::TimingWheel`: 1.188 ms** (84.1 M/s) | 128-ring+BTreeMap: 2.799 ms · `BTreeMap`: 4.857 ms | **2.36× faster than ring+BTreeMap**, **4.09× faster than `std::BTreeMap`** |
 
+### 14. Counter-Based Randomness, 2-D Point Maps & Ordered Hash Maps
+Nanoseconds per item, median. "Cold" tables are larger than L3 (140–260 MiB) and every round asks for other keys; "in turn" means that each lookup waits for the one before it. The table includes the cases that each type loses.
+
+| Benchmark | `mouklib` | Baselines | Result |
+|---|---:|---:|---|
+| **Philox4x64-10**, one word per counter | **`first_words_into`: 2.11** (batches of 4: 5.10) | `block` in a loop: 5.20 | **2.5× faster**; no gain in batches under 8 |
+| **Philox4x64-10**, whole blocks | **`blocks_into`: 2.35** | `block` in a loop: 5.97 | **2.5× faster** |
+| **4,096 maps of 21×21 points**, cold lookups in turn | **`GridMap`: 117** · known 16 ahead (`prefetch`): **17.2** | `F14ValueMap` 130 · `BTreeMap` 236 | **2.0× faster than `BTreeMap`**, 13.7× when prefetched |
+| Same, 3×3 neighbours at a time | **`GridMap`: 30.3** | `F14ValueMap` 34.6 · `BTreeMap` 97.9 | **3.2× faster than `BTreeMap`** |
+| Same, every entry in key order | **`GridMap`: 4.65** | `BTreeMap` 15.3 | **3.3× faster** |
+| Same, square of keys moving on (insert + remove) | `GridMap`: 50.0 | `F14ValueMap` **36.6** · `BTreeMap` 61.3 | 1.2× faster than `BTreeMap`, slower than hashing |
+| **4 such maps, all in L2**: in turn / 3×3 / iterate | `GridMap`: **9.01** / 4.02 / 1.32 | `F14ValueMap` 10.5 / **3.83** / – · `BTreeMap` 35.8 / 23.1 / **0.75** | iteration in cache is slower than `BTreeMap` |
+| **1,400×1,400 points**, cold: in turn / batch | **`GridMap`: 103 / 5.91** | `F14ValueMap` 118 / 16.5 · `BTreeMap` 292 / – | **2.8× faster than `BTreeMap`** |
+| 1M points alone in their tiles: lookup in turn | `GridMap`: 398 | `F14ValueMap` **106** · `BTreeMap` 234 | **1.7× slower than `BTreeMap`**: not for scattered keys |
+| **1M entries of 256 B**, cold lookups in turn | `F14OrderedMap`: 145 | `F14ValueMap` **126** · `BTreeMap` 270 | 1.9× faster than `BTreeMap` |
+| Same, announced 16 at a time (`warm`) | **`F14OrderedMap`: 27.4** | `F14ValueMap::get_batch_into` 45.5 | **5.3× faster than in turn** |
+| Same, every entry in key order | `F14OrderedMap`: 37.1 · after `sort()`: **1.40** | `BTreeMap` 17.5 | 2.1× slower than `BTreeMap` unless sorted |
+| Same, remove + insert | `F14OrderedMap`: 124 | `F14ValueMap` **88.0** · `BTreeMap` 471 | 3.8× faster than `BTreeMap` |
+
+`GridMap` counts bits on every lookup. These figures are for default target flags; with `-C target-cpu=x86-64-v2` or later, which has `popcnt`, lookups in L2 take 6.75 (in turn) and 2.77 (3×3).
+
 ---
 
 ## Where to Use What (Quick Selection Guide)
@@ -240,6 +263,9 @@ Measured on **AMD Ryzen 9 9900X** (Zen 5, 12C/24T, AVX-512F+BW, AVX2, BMI2, 64 M
 | Dense voxel lighting sweeps, boundary seeding, Anvil nibble packing & 3D Voronoi top-3 | `mouklib::voxel` | 64-voxel AVX-512BW lighting & **136 GB/s** nibble packing + branchless 16-wide 9-op sorting-network Voronoi (`4.95 ns/query`). |
 | Dynamic/incremental 3D AABB overlap checks (`N <= 512`) vs large static 3D broadphase (`N > 256`) | `mouklib::spatial::AabbIndex3D` vs `Bvh3D` | Use `AabbIndex3D` for $O(1)$ `push`/`truncate` (Jigsaw `FreeSpace`, **3.97× faster**); use `Bvh3D` for static world-scale overlap queries (**43.5× faster**). |
 | Discrete-tick simulation calendars & timeout schedulers with exact per-tick FIFO | `mouklib::timing_wheel::TimingWheel` | 4-level 64-ary XOR-prefix bitmask wheel ($O(1)$ `push`, 1-cycle `tzcnt` `next_due`, covers 16.7M ticks without `BTreeMap` churn). |
+| Values at clustered 2-D integer points (chunk columns, map tiles), read by point and listed in order | `mouklib::grid_map::GridMap` | One cache line of index per 16×16 points, ordered iteration, `prefetch` across many maps. Use `F14ValueMap` when order does not matter and keys come and go constantly, `std::BTreeMap` when most points are alone in their tile. |
+| Hash-speed lookups, but listings must be reproducible (deterministic simulations, stable logs) | `mouklib::f14::F14OrderedMap` | Iterates in key order whatever the hasher or history, and `warm(keys)` overlaps the DRAM waits of lookups that are known in advance. Use `BTreeMap` if you list after every change. |
+| Random numbers that must not depend on call order, thread count or replay position | `mouklib::philox::Philox4x64` | Pure function from counter to bits, compatible with Random123. A sequential generator is cheaper when a stream is all you need. |
 
 ---
 
