@@ -7,7 +7,7 @@
 //! Automatic runtime **AVX-512F + AVX-512BW + AVX-512 VBMI → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (38 High-Performance Modules)
+//! ## Complete Module Guide (41 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
