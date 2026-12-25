@@ -2,6 +2,12 @@
 
 Dates use UTC. See [benchmarks by workload](BENCHMARKS.md) for measurements.
 
+## [0.9.1](https://github.com/ursidai/mouklib/compare/v0.9.0...v0.9.1) - 2026-12-27
+
+### Added
+
+- `philox::Philox4x64::first_words_shared_into` computes the first word of many counters that share their two middle words, from half the input of `first_words_into`. The bits are the same.
+
 ## [0.9.0](https://github.com/ursidai/mouklib/compare/v0.8.0...v0.9.0) - 2026-12-26
 
 ### Added
