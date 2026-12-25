@@ -4322,6 +4322,21 @@ fn philox_batches_match_the_scalar_block() {
                 "first_words_into, n={n}"
             );
             assert_eq!(words[n], 7);
+
+            let shared = [word(&mut rng), word(&mut rng)];
+            let first: Vec<u64> = counters.iter().map(|c| c[0]).collect();
+            let last: Vec<u64> = counters.iter().map(|c| c[3]).collect();
+            let mut words = vec![7u64; n + 1];
+            philox.first_words_shared_into(shared, &first, &last, &mut words[..n]);
+            for i in 0..n {
+                let counter = [first[i], shared[0], shared[1], last[i]];
+                assert_eq!(
+                    words[i],
+                    reference(counter, philox.key())[0],
+                    "n={n}, i={i}"
+                );
+            }
+            assert_eq!(words[n], 7);
         }
     }
 }

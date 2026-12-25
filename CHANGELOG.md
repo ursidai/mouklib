@@ -6,7 +6,7 @@ Dates use UTC. Benchmark results come from each version’s README.
 
 ### Added
 
-- `philox::Philox4x64`, a counter-based Philox4x64-10 generator that is bit-exact with Random123. `block` is a `const fn`; `blocks_into` and `first_words_into` compute many independent counters at once (AVX-512F with 24 interleaved blocks, or 2 interleaved scalar blocks) with the same bits.
+- `philox::Philox4x64`, a counter-based Philox4x64-10 generator that is bit-exact with Random123. `block` is a `const fn`; `blocks_into` and `first_words_into` compute many independent counters at once (AVX-512F with 24 interleaved blocks, or 2 interleaved scalar blocks) with the same bits. `first_words_shared_into` does so for counters that share their two middle words, from half the input.
 - `grid_map::GridMap<V>`, an ordered map keyed by 2-D integer points `(x, z)`: 16×16 tiles of one cache line each, lookups in two dependent loads, iteration in ascending key order that never depends on insertion history, `first_at_or_after`/`iter_from`, `extract_if`, `get_batch_into`, and `prefetch`/`prefetch_value` for overlapping lookups in different maps. Scattered keys fall back to a `BTreeMap` of tiles.
 - `f14::F14OrderedMap<K, V, S>`, a hash map that iterates in ascending key order whatever the hasher and history, with `sort` to make repeated iteration a slice scan.
 - `f14::F14VectorMap::warm` (also on `F14OrderedMap`), which fetches index chunks and entries of the keys that come next with overlapping waits, and hands each entry to a callback that can go on to what it points to.

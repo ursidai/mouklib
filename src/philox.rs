@@ -132,6 +132,39 @@ impl Philox4x64 {
         self.portable(&counters[done..], &mut out[done..], |block| block[0]);
     }
 
+    /// `out[i] = self.block([first[i], shared[0], shared[1], last[i]])[0]` for every `i`, several
+    /// blocks at a time.
+    ///
+    /// For draws of one step and purpose that differ in who draws and in which draw it is. Against
+    /// [`Philox4x64::first_words_into`] the caller writes half as much, nothing has to be
+    /// transposed, and the two products that depend on `shared` alone are computed once.
+    ///
+    /// # Panics
+    /// If the slices differ in length.
+    pub fn first_words_shared_into(
+        &self,
+        shared: [u64; 2],
+        first: &[u64],
+        last: &[u64],
+        out: &mut [u64],
+    ) {
+        assert_eq!(first.len(), out.len(), "one output word per counter");
+        assert_eq!(last.len(), out.len(), "one output word per counter");
+        let done = self.simd_first_words_shared(shared, first, last, out);
+        let (out, rest) = out[done..].as_chunks_mut::<PORTABLE_LANES>();
+        let (firsts, first_rest) = first[done..].as_chunks::<PORTABLE_LANES>();
+        let (lasts, last_rest) = last[done..].as_chunks::<PORTABLE_LANES>();
+        let counter = |first: u64, last: u64| [first, shared[0], shared[1], last];
+        for ((first, last), out) in firsts.iter().zip(lasts).zip(out) {
+            let counters =
+                core::array::from_fn::<_, PORTABLE_LANES, _>(|i| counter(first[i], last[i]));
+            self.portable(&counters, out, |block| block[0]);
+        }
+        for ((first, last), out) in first_rest.iter().zip(last_rest).zip(rest) {
+            *out = self.block(counter(*first, *last))[0];
+        }
+    }
+
     /// Interleaves [`PORTABLE_LANES`] blocks. `pick` is inlined, so words it drops cost nothing.
     #[inline(always)]
     fn portable<T>(&self, counters: &[[u64; 4]], out: &mut [T], pick: impl Fn([u64; 4]) -> T) {
@@ -176,6 +209,28 @@ impl Philox4x64 {
             return groups.len() * avx512::LANES;
         }
         let _ = (counters, out);
+        0
+    }
+
+    /// Computes a prefix of the counters with SIMD and returns its length.
+    #[inline(always)]
+    fn simd_first_words_shared(
+        &self,
+        shared: [u64; 2],
+        first: &[u64],
+        last: &[u64],
+        out: &mut [u64],
+    ) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if out.len() >= avx512::LANES && std::arch::is_x86_feature_detected!("avx512f") {
+            let (first, last) = (first.as_chunks().0, last.as_chunks().0);
+            // SAFETY: AVX-512F was detected on this CPU.
+            unsafe {
+                avx512::first_words_shared(self.key, shared, first, last, out.as_chunks_mut().0);
+            }
+            return first.len() * avx512::LANES;
+        }
+        let _ = (shared, first, last, out);
         0
     }
 }
@@ -354,6 +409,16 @@ mod avx512 {
         run(&keys(key), counters, out, |c, out| store(c, out));
     }
 
+    /// Word zero of the last round, which needs the high half of one of its products.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn first_word(c: [__m512i; 4], key: __m512i, out: &mut [u64; LANES]) {
+        let (h1, _) = mul_wide::<false>(c[2], M[1]);
+        let word = _mm512_ternarylogic_epi64::<XOR3>(h1, c[1], key);
+        // SAFETY: `out` is 64 writable bytes, and `storeu` needs no alignment.
+        unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), word) };
+    }
+
     #[target_feature(enable = "avx512f")]
     pub(super) fn first_words(
         key: [u64; 2],
@@ -363,12 +428,111 @@ mod avx512 {
         let keys = keys(key);
         let ([last_key, _], keys) = keys.split_last().expect("ten rounds");
         run(keys, counters, out, |c, out| {
-            // Word zero of the last round needs the high half of one of its products.
-            let (h1, _) = mul_wide::<false>(c[2], M[1]);
-            let word = _mm512_ternarylogic_epi64::<XOR3>(h1, c[1], *last_key);
-            // SAFETY: `out` is 64 writable bytes, and `storeu` needs no alignment.
-            unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), word) };
+            first_word(c, *last_key, out);
         });
+    }
+
+    /// Rounds one and two of counters that share their two middle words: what depends on these
+    /// alone, computed once.
+    #[derive(Clone, Copy)]
+    struct FirstRounds {
+        /// Low half of the first round's product of the third word.
+        low: __m512i,
+        /// Both halves of the second round's product of the first word, which the first round
+        /// makes the same for every counter.
+        product: (__m512i, __m512i),
+        /// The second key word of round one, and both of round two.
+        keys: (__m512i, [__m512i; 2]),
+    }
+
+    impl FirstRounds {
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn new(key: [u64; 2], shared: [u64; 2], keys: &[[__m512i; 2]; ROUNDS]) -> Self {
+            let (high, low) = super::mul_wide(shared[1], M[1]);
+            let product = super::mul_wide(high ^ shared[0] ^ key[0], M[0]);
+            let set = |v: u64| _mm512_set1_epi64(v as i64);
+            Self {
+                low: set(low),
+                product: (set(product.0), set(product.1)),
+                keys: (keys[0][1], keys[1]),
+            }
+        }
+
+        /// The state of eight counters after round two.
+        #[inline]
+        #[target_feature(enable = "avx512f")]
+        fn state(&self, first: &[u64; LANES], last: &[u64; LANES]) -> [__m512i; 4] {
+            // SAFETY: each is 64 readable bytes, and `loadu` needs no alignment.
+            let (first, last) = unsafe {
+                (
+                    _mm512_loadu_si512(first.as_ptr().cast()),
+                    _mm512_loadu_si512(last.as_ptr().cast()),
+                )
+            };
+            let (h0, l0) = mul_wide::<true>(first, M[0]);
+            let third = _mm512_ternarylogic_epi64::<XOR3>(h0, last, self.keys.0);
+            let (h1, l1) = mul_wide::<true>(third, M[1]);
+            let [k0, k1] = self.keys.1;
+            [
+                _mm512_ternarylogic_epi64::<XOR3>(h1, self.low, k0),
+                l1,
+                _mm512_ternarylogic_epi64::<XOR3>(self.product.0, l0, k1),
+                self.product.1,
+            ]
+        }
+    }
+
+    /// `G` groups side by side, as in [`run`].
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn interleave_shared<const G: usize>(
+        begin: FirstRounds,
+        keys: &[[__m512i; 2]; ROUNDS],
+        first: &[[[u64; LANES]; G]],
+        last: &[[[u64; LANES]; G]],
+        out: &mut [[[u64; LANES]; G]],
+    ) {
+        for ((first, last), out) in first.iter().zip(last).zip(out) {
+            let mut state = [[_mm512_setzero_si512(); 4]; G];
+            for ((c, first), last) in state.iter_mut().zip(first).zip(last) {
+                *c = begin.state(first, last);
+            }
+            for k in &keys[2..ROUNDS - 1] {
+                for c in &mut state {
+                    *c = round(*c, *k);
+                }
+            }
+            for (c, out) in state.into_iter().zip(out) {
+                first_word(c, keys[ROUNDS - 1][0], out);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) fn first_words_shared(
+        key: [u64; 2],
+        shared: [u64; 2],
+        first: &[[u64; LANES]],
+        last: &[[u64; LANES]],
+        out: &mut [[u64; LANES]],
+    ) {
+        let keys = keys(key);
+        let begin = FirstRounds::new(key, shared, &keys);
+        let (first_threes, first) = first.as_chunks::<3>();
+        let (last_threes, last) = last.as_chunks::<3>();
+        let (out_threes, out) = out.as_chunks_mut::<3>();
+        interleave_shared(begin, &keys, first_threes, last_threes, out_threes);
+        let (first_twos, first) = first.as_chunks::<2>();
+        let (last_twos, last) = last.as_chunks::<2>();
+        let (out_twos, out) = out.as_chunks_mut::<2>();
+        interleave_shared(begin, &keys, first_twos, last_twos, out_twos);
+        let (first, last, out) = (
+            first.as_chunks().0,
+            last.as_chunks().0,
+            out.as_chunks_mut().0,
+        );
+        interleave_shared::<1>(begin, &keys, first, last, out);
     }
 }
 
@@ -427,6 +591,22 @@ mod tests {
             let mut words = [0; 19];
             rng.first_words_into(&[counter; 19], &mut words);
             assert_eq!(words, [answer[0]; 19]);
+        }
+    }
+
+    #[test]
+    fn shared_words_match_whole_counters() {
+        let shared = [0xffff_fff0, u64::MAX / 3];
+        let rng = Philox4x64::new([!7, W[1]]);
+        let first: Vec<u64> = (0..61u64).map(|i| i.wrapping_mul(M[0])).collect();
+        let last: Vec<u64> = (0..61u64).map(|i| 1 << 32 | i << 20).collect();
+        for n in 0..first.len() {
+            let mut out = vec![0; n];
+            rng.first_words_shared_into(shared, &first[..n], &last[..n], &mut out);
+            for (i, out) in out.iter().enumerate() {
+                let counter = [first[i], shared[0], shared[1], last[i]];
+                assert_eq!(*out, rng.block(counter)[0], "{i} of {n}");
+            }
         }
     }
 
