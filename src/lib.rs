@@ -7,13 +7,14 @@
 //! Automatic runtime **AVX-512F + AVX-512BW + AVX-512 VBMI → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (41 High-Performance Modules)
+//! ## Complete Module Guide (42 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
 //! |---|---|---|
 //! | [`amac`] | [`amac::AmacJob`], [`amac::run_amac`] | Zero-alloc **AMAC** (VLDB '15) hiding DRAM latency across 16 concurrent prefetched chains |
 //! | [`f14`] | [`f14::F14ValueMap`], [`f14::F14VectorMap`], [`f14::F14OrderedMap`], [`f14::F14Set`] | **Split-Header F14**: zero tombstones (beats `hashbrown` on churn), dense vector scans, dTLB-friendly headers; `F14OrderedMap` iterates in key order and is told which keys come next (`warm`) |
+//! | [`frozen`] | [`frozen::FrozenMapU64`], [`frozen::FrozenSetU64`], [`frozen::MphfU64`] | Immutable sparse IDs with exact membership, in-place mapped queries and about three bits per key of routing data |
 //! | [`elastic`] | [`elastic::ElasticHashMap`] | **Elastic Hashing (Jan 2025)**: $O(1)$ amortized probes at **95%+ load** with zero element reordering |
 //! | [`concurrent`] | [`concurrent::ConcurrentF14U64Map`], [`concurrent::ShardedF14Map`] | **Zero-RMW Optimistic Seqlock F14**: flat multi-core read scaling (**3.65× faster than `scc::HashMap`** at 8 threads) |
 //! | [`cache`] | [`cache::SieveCache`], [`cache::WeightedSieveCache`], [`cache::S3FifoCache`], [`cache::WeightedS3FifoCache`], [`cache::KangarooCache`] | `Sync` **NSDI '24 SIEVE** + **SOSP '23 S3-FIFO** (count- and byte-weighted) + $O(1)$-indexed **SOSP '21 Kangaroo** |
@@ -79,7 +80,8 @@
 //!   [`f14::F14VectorMap`] for large values or full scans; [`elastic::ElasticHashMap`] when you
 //!   need **95%+ load factor** with zero element movement; [`f14::F14OrderedMap`] when hashed
 //!   lookups dominate but listings must come in key order; [`concurrent::ConcurrentF14U64Map`]
-//!   for read-heavy multi-core `u64` maps.
+//!   for read-heavy multi-core `u64` maps. For immutable sparse IDs, use [`frozen::FrozenMapU64`]
+//!   or [`frozen::FrozenSetU64`] to query the table directly from a file.
 //! - **Ordered / Prefix / Persistent / Merkle Indexes:** Use [`art::ArtMap`] for mutable LSM MemTables and
 //!   shared-prefix byte keys (4.4× faster reads and 1.7× faster writes than `std::BTreeMap`);
 //!   [`cow_btree::CowBTreeMap`] for **in-memory persistent snapshots** (`clone()` = $O(1)$,
@@ -184,6 +186,7 @@ pub mod elias_fano;
 pub mod exp_histogram;
 pub mod f14;
 pub mod filter;
+pub mod frozen;
 pub mod graph;
 pub mod grid_map;
 pub mod hash;

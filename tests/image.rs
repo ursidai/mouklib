@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use mouklib::alias_table::AliasTable;
 use mouklib::elias_fano::EliasFano;
 use mouklib::filter::{BinaryFuse8, BinaryFuse16};
+use mouklib::frozen::{FrozenMapU64, FrozenSetU64, MphfU64};
 use mouklib::graph::{CsrGraph, bridges};
 use mouklib::image::{
     Advice, Bundle, BundleWriter, Image, ImageError, Load, Mappable, SharedSlice, Store,
@@ -354,6 +355,39 @@ fn cases() -> Vec<Case> {
             a.extend(batch.iter().map(|&x| x as u64));
             a
         }));
+        let mut unique = v.clone();
+        unique.dedup();
+        let q = queries.clone();
+        out.push(case(
+            name("MphfU64"),
+            MphfU64::try_from_keys(&unique).unwrap(),
+            move |s| {
+                q.iter()
+                    .map(|&k| s.index(k).map_or(!0, |i| i as u64))
+                    .collect()
+            },
+        ));
+        let q = queries.clone();
+        out.push(case(
+            name("FrozenSetU64"),
+            FrozenSetU64::try_from_keys(&unique).unwrap(),
+            move |s| {
+                let mut out = vec![false; q.len()];
+                s.contains_batch_into(&q, &mut out);
+                out.into_iter().map(u64::from).collect()
+            },
+        ));
+        let pairs: Vec<_> = unique.iter().map(|&k| (k, k.rotate_left(17))).collect();
+        let q = queries.clone();
+        out.push(case(
+            name("FrozenMapU64"),
+            FrozenMapU64::try_from_pairs(pairs).unwrap(),
+            move |s| {
+                let mut out = vec![None; q.len()];
+                s.get_batch_into(&q, &mut out);
+                out.into_iter().map(|v| v.unwrap_or(0)).collect()
+            },
+        ));
         let q = queries.clone();
         out.push(case(
             name("BinaryFuse8"),

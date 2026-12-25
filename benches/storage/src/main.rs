@@ -5,6 +5,7 @@
 
 mod batch;
 mod bitmap;
+mod frozen;
 mod index;
 mod merge;
 mod store;
@@ -82,13 +83,14 @@ fn main() {
     {
         return index::row_process(rest);
     }
-    let sections: [(&str, fn()); 6] = [
+    let sections: [(&str, fn()); 7] = [
         ("bitmap", bitmap::operations),
         ("postings", bitmap::postings),
         ("index", index::run),
         ("store", store::run),
         ("merge", merge::run),
         ("batch", batch::run),
+        ("frozen", frozen::run),
     ];
     for (name, run) in sections {
         if args.is_empty() || args.iter().any(|a| a == name) {

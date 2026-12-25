@@ -1,7 +1,7 @@
 # A package of its own, so that the competitors (a C compiler for CRoaring, about 150 crates for
 # `sux` and `prolly-map`) stay out of the library's own builds, tests and lockfile.
 #
-#     cd benches/storage && cargo run --release [bitmap|postings|index|store|merge|batch]
+#     cd benches/storage && cargo run --release [bitmap|postings|index|store|merge|batch|frozen]
 [package]
 name = "mouklib-storage-bench"
 version = "0.0.0"
@@ -22,6 +22,8 @@ xorf = "0.13.0"
 tokio-util = { version = "0.7.20", features = ["time"] }
 tokio = { version = "1.55.0", features = ["rt", "time", "test-util"] }
 hashbrown = "0.17.2"
+ptr_hash = { version = "2.1.5", default-features = false }
+dsi-progress-logger = "0.8.11"
 
 [profile.release]
 opt-level = 3

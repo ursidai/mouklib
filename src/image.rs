@@ -10,6 +10,7 @@
 //! |---|---|
 //! | [`EliasFano`](crate::elias_fano::EliasFano), [`StrataBitmap`](crate::strata::StrataBitmap) | compressed sorted lists and sets |
 //! | [`STreeU32`](crate::stree::STreeU32), [`STreeU64`](crate::stree::STreeU64), [`PgmIndex`](crate::pgm::PgmIndex) | search in sorted keys |
+//! | [`FrozenMapU64`](crate::frozen::FrozenMapU64), [`FrozenSetU64`](crate::frozen::FrozenSetU64), [`MphfU64`](crate::frozen::MphfU64) | exact point lookups and minimal perfect hashing |
 //! | [`BinaryFuse8`](crate::filter::BinaryFuse8), [`BinaryFuse16`](crate::filter::BinaryFuse16), [`GrafiteFilter`](crate::range_filter::GrafiteFilter) | point and range filters |
 //! | [`CsrGraph`](crate::graph::CsrGraph), [`AliasTable`](crate::alias_table::AliasTable) | graphs, weighted sampling |
 //! | [`SharedSlice<T>`] | plain arrays, such as the keys a `PgmIndex` searches |
