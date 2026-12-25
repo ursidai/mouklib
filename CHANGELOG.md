@@ -9,6 +9,7 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `frozen::{FrozenMapU64, FrozenSetU64, MphfU64}` for immutable 64-bit keys. The map and set check full keys, support allocation-free batch lookups and use about three extra bits per entry. All three types can open in place from `Image` and `Bundle`.
 - The `frozen` section in `benches/storage` compares scalar, batched and mapped lookups with F14, hashbrown, PtrHash and PHastR. The `mphf` section measures slot assignment on known members.
 - `hybrid::HybridBitVec` supports access, rank and select for both bit values in compressed and mapped masks. The `hybrid` benchmark compares it with indexed plain words and Elias–Fano.
+- `count_min::AdaptiveCountMin` estimates frequencies with short counters and optional growth up to a specified table budget. The `frequency` benchmark compares its error with `CountMinCu`.
 
 ## [0.6.0](https://github.com/ursidai/mouklib/compare/v0.5.0...v0.6.0) - 2026-12-25
 

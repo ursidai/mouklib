@@ -49,7 +49,7 @@
 //! | [`ultraloglog`] | [`ultraloglog::UltraLogLog`] | **VLDB '24 UltraLogLog** ($d=2$): **28% smaller than HyperLogLog** + Cramér–Rao optimal MLE (≤ 1% error in 4 KiB) |
 //! | [`exp_histogram`] | [`exp_histogram::ExponentialHistogram`] | **DGIM Exponential Histogram**: sliding-window counting & weighted sums within $\varepsilon$ error in $O(\frac{1}{\varepsilon}\log^2(\varepsilon W))$ space |
 //! | [`heavy_hitters`] | [`heavy_hitters::WeightedHeavyHitters`] | **Weighted Space-Saving Top-$k$** backed by F14 + indexed min-heap: zero false negatives, mergeable, exact bounds |
-//! | [`count_min`] | [`count_min::CountMinCu`] | **Conservative-Update Count-Min Sketch**: 5×–10× lower error than classic CMS, mergeable, inner-product estimation |
+//! | [`count_min`] | [`count_min::CountMinCu`], [`count_min::AdaptiveCountMin`] | Conservative-update frequency sketches with mergeable full-width counters or short counters and optional growth |
 //! | [`alias_table`] | [`alias_table::AliasTable`] | **Walker–Vose Alias Table**: $O(n)$ build, **branchless $O(1)$ exact weighted discrete sampling** (~2 ns/sample) |
 //!
 //! ### Sync, Range Filters, Dedup Chunking & Probabilistic Filters
@@ -119,7 +119,8 @@
 //!   distribution-free rank-error quantiles on any `Ord + Clone` type; [`ultraloglog::UltraLogLog`]
 //!   for distinct counting (28% smaller than HLL); [`exp_histogram::ExponentialHistogram`] for
 //!   sliding-window counts/sums; [`heavy_hitters::WeightedHeavyHitters`] for Top-$k$ streams;
-//!   [`count_min::CountMinCu`] for point frequencies; [`alias_table::AliasTable`] for $O(1)$ sampling.
+//!   [`count_min::CountMinCu`] for mergeable counts or [`count_min::AdaptiveCountMin`]
+//!   for streams with many infrequent keys; [`alias_table::AliasTable`] for $O(1)$ sampling.
 //! - **CDC & Sync:** Use [`cdc::VramCdc`] for 100+ GB/s AVX-512 hashless dedup chunking,
 //!   [`cdc::FastCdc`] for normalized Gear-hash chunking, and [`reconcile::RatelessEncoder`] /
 //!   [`reconcile::RatelessDecoder`] for 1-RTT unknown-delta set reconciliation.

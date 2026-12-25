@@ -60,7 +60,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::ultraloglog` | `UltraLogLog` | **VLDB '24 UltraLogLog** (Otmar Ertl, $d=2$): **28% smaller than HyperLogLog** + exact Poisson Cramér–Rao optimal MLE (≤ 1.0% error from $n=1$ to $500{,}000$ in 4 KiB) |
 | `mouklib::exp_histogram` | `ExponentialHistogram` | **DGIM Exponential Histogram**: sliding-window counting & positive weighted sums within $\varepsilon$ relative error in $O(\frac{1}{\varepsilon}\log^2(\varepsilon W))$ space with exact `[lo, hi]` bounds |
 | `mouklib::heavy_hitters` | `WeightedHeavyHitters` | **Weighted Space-Saving Top-$k$** backed by `F14ValueMap` + indexed binary min-heap: zero false negatives, exact `[guaranteed, upper]` bounds, associative `merge` |
-| `mouklib::count_min` | `CountMinCu` | **Conservative-Update Count-Min Sketch**: 5×–10× tighter point estimates than classic CMS under Zipf skew, mergeable, plus `inner_product` join-size estimation |
+| `mouklib::count_min` | `CountMinCu`, `AdaptiveCountMin` | Conservative updates with mergeable full-width counters or byte counters and optional growth for mostly infrequent keys. |
 | `mouklib::alias_table` | `AliasTable` | **Walker–Vose Alias Table**: $O(n)$ build, fused 8-byte `(prob_u32, alias)` slots, **branchless $O(1)$ exact weighted discrete sampling** (**4.08× faster than CDF binary search**) |
 
 ### Probabilistic Filters, SIMD Kernels & Primitives
@@ -442,6 +442,35 @@ Mixed pages cycle through 4,096 bits of zeros, ones, one random set bit per word
 
 Run `cd benches/storage && cargo run --release -- hybrid`. Medians of three runs on one pinned logical CPU of a shared Ryzen 9 9900X with Rust 1.100.1. Each run rotates method order and takes the median of nine rounds of 100,000 uniform queries after warmup. Timings varied under contention, particularly `Select9` on mixed pages (70–201 ns).
 
+### 18. Frequency counts under a memory limit (experimental)
+
+Use `AdaptiveCountMin` for many infrequent keys. It fits four times as many short counters as a four-row `CountMinCu` with the same table size. At 255, a counter starts sharing a wider counter with up to seven other promoted counters. Sharing can inflate estimates on sustained hot workloads. Keep `CountMinCu` for those or for merging sketches.
+
+```rust
+use mouklib::count_min::AdaptiveCountMin;
+
+let mut counts = AdaptiveCountMin::with_budget(256 * 1024);
+counts.add("page A", 37);
+assert!(counts.estimate("page A") >= 37);
+
+// Begin at 16 KiB. Double at 32,768, 131,072, 524,288 and 2,097,152 updates.
+let mut growing = AdaptiveCountMin::growing(16 * 1024, 256 * 1024, 32_768);
+growing.add("page A", 32_768);
+assert_eq!(growing.memory_bytes(), 32 * 1024);
+```
+
+The table gives **mean overcount / 99th percentile overcount / ns per update** for 4,194,304 unit updates. Each observed key contributes once to the error statistics. All three sketches finish at 256 KiB. Growth preserves errors from early collisions and briefly holds both tables during a resize.
+
+| Stream | CountMinCu | Adaptive fixed | Adaptive growing |
+|---|---:|---:|---:|
+| Shifting popularity | 30.16 / 39 / 6.74 | 1.91 / 10 / 7.85 | 11.23 / 19 / 8.92 |
+| Uniform over 65,536 keys | 145.64 / 166 / 13.13 | 5.48 / 26 / 13.99 | 48.79 / 69 / 13.97 |
+| Uniform over 8,192 hot keys | 2.60 / 43 / 13.00 | 13.20 / 70 / 10.09 | 24.58 / 81 / 11.95 |
+
+In each of eight phases of shifting popularity, 80% of traffic goes to a new set of 64 keys and the rest is uniform over 65,536 keys. The largest overcount on that stream was 6,552 for `CountMinCu`, 16 for the fixed adaptive table and 6,237 for the growing one. The fixed table is preferable when the full budget is available up front.
+
+Run `cd benches/storage && cargo run --release -- frequency`. These are deterministic streams using one seed and pre-mixed hashes. Timings are medians of three runs of nine timed rounds after warmup, with rotating method order, on one pinned logical CPU of a shared Ryzen 9 9900X with Rust 1.100.1.
+
 ---
 
 ## Where to Use What (Quick Selection Guide)
@@ -543,7 +572,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 # Full 11-arena divan SOTA benchmark suite
 cargo bench --bench sota
 
-# Bitmaps, rank/select, mapped indexes, frozen dictionaries, stores, merges and batching
+# Bitmaps, rank/select, mapped indexes, frozen dictionaries, frequency sketches, stores, merges and batching
 # (a package of its own: about 150 dependencies and a C compiler)
 (cd benches/storage && cargo run --release)
 

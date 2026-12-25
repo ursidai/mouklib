@@ -2,6 +2,10 @@
 //! with 4-row Kirsch–Mitzenmacher double-hashing, cache-friendly power-of-2 row width, and
 //! vectorized AVX2 sketch merging.
 //!
+//! [`AdaptiveCountMin`] uses smaller counters for infrequent keys and can
+//! grow as the stream length increases. Choose [`CountMinCu`] when the
+//! stream has many high counts or sketches need to be merged.
+//!
 //! # Where It Shines
 //! - **Point Frequency Estimation with 5×–10× Less Noise:** Classic Count-Min increments all
 //!   $d$ hash counters unconditionally. **Conservative Update** only raises counters equal to
@@ -24,6 +28,9 @@
 //! assert!(cms.estimate(&"alpha") >= 42);
 //! assert!(cms.estimate(&"beta") >= 7);
 //! ```
+
+mod adaptive;
+pub use adaptive::AdaptiveCountMin;
 
 use core::hash::Hash;
 
