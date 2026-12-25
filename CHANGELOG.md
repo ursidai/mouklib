@@ -2,9 +2,12 @@
 
 Dates use UTC. Benchmark results come from each version’s README.
 
-## Unreleased
+## [0.7.0](https://github.com/ursidai/mouklib/compare/v0.6.0...v0.7.0) - 2026-12-25
 
 ### Added
+
+- `search` and `analytics` group common imports by task. All original module paths remain available.
+- The benchmark-only compact sets experiment compares cache-line bins and peeling with existing static sets and filters. See [measurements and tradeoffs](benches/storage/COMPACT.md).
 
 - `frozen::{FrozenMapU64, FrozenSetU64, MphfU64}` for immutable 64-bit keys. The map and set check full keys, support allocation-free batch lookups and use about three extra bits per entry. All three types can open in place from `Image` and `Bundle`.
 - The `frozen` section in `benches/storage` compares scalar, batched and mapped lookups with F14, hashbrown, PtrHash and PHastR. The `mphf` section measures slot assignment on known members.

@@ -1,10 +1,10 @@
 //! Find a request by ID, then compare its latency with the surrounding traffic.
 //! Run with `cargo run --example request_latency`.
 
-use mouklib::frozen::FrozenMapU64;
+use mouklib::analytics::TimeSeriesU32;
 use mouklib::hash::mix64;
 use mouklib::image::{Bundle, BundleWriter, Image};
-use mouklib::wavelet::TimeSeriesU32;
+use mouklib::search::FrozenMapU64;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Four requests per second. The external IDs are unrelated to row order.

@@ -2,12 +2,20 @@
 //!
 //! **Algorithmically optimal native Rust data structures, streaming statistical sketches,
 //! and AVX-512/AVX2 processing kernels** — crafted to go beyond `std`, Meta's `folly`, and
-//! Google's `abseil` with 2020–2025 systems and algorithmic breakthroughs.
+//! Google's `abseil` with 2020–2026 systems and algorithmic breakthroughs.
 //!
 //! Automatic runtime **AVX-512F + AVX-512BW + AVX-512 VBMI → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (45 High-Performance Modules)
+//! ## Start with a task
+//!
+//! - [`search`] groups byte dictionaries, frozen maps, posting lists and row masks.
+//! - [`analytics`] groups exact time-window queries and streaming sketches.
+//! - [`image`] writes indexes individually or together in a [`Bundle`](image::Bundle).
+//!
+//! These modules expose the same types as the individual algorithm modules.
+//!
+//! ## Complete Module Guide (47 Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -183,6 +191,7 @@
 
 pub mod alias_table;
 pub mod amac;
+pub mod analytics;
 pub mod art;
 pub mod bit_trie;
 pub mod cache;
@@ -216,6 +225,7 @@ pub mod prolly;
 pub mod range_filter;
 pub mod reconcile;
 pub mod rtree;
+pub mod search;
 pub mod spatial;
 pub mod strata;
 pub mod stree;

@@ -1,10 +1,9 @@
 //! Look up an event by its original request ID, then count traffic under its
 //! directory in a time window. Run with `cargo run --example path_events`.
 
-use mouklib::dictionary::LoudsDictionary;
-use mouklib::frozen::FrozenMapU64;
+use mouklib::analytics::TimeSeriesU32;
 use mouklib::image::{Bundle, BundleWriter, Image};
-use mouklib::wavelet::TimeSeriesU32;
+use mouklib::search::{FrozenMapU64, LoudsDictionary};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Row numbers refer to observations. Path IDs refer to distinct names.

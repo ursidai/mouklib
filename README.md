@@ -1,13 +1,23 @@
 # `mouklib`
 
-**Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
+**Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2026 academic breakthroughs**.
 
-- **45 modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **47 modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + AVX-512 VBMI + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
 - **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` / `# Where to Use What` guidance, a crate-root decision matrix, runnable doctests, exhaustive differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
 
 ---
+
+## Start with a task
+
+| Task | Module | Example |
+|---|---|---|
+| Find names, resolve sparse IDs and intersect row sets | [`mouklib::search`](src/search/mod.rs) | `LoudsDictionary`, `FrozenMapU64`, `StrataBitmap` |
+| Query time windows or summarize a stream | [`mouklib::analytics`](src/analytics.rs) | `TimeSeriesU32`, `WaveletMatrixU32`, `AdaptiveCountMin` |
+| Save and reopen indexes together | [`mouklib::image`](src/image.rs) | `Bundle`, `Mappable`, `Image` |
+
+The task modules re-export the original types. Existing imports keep working. See [path events](examples/path_events.rs) for a query that uses all three modules.
 
 ## Why `mouklib`? (Folly / Abseil Gap Analysis & Beyond)
 
@@ -380,7 +390,7 @@ These keys are evenly spread, which suits `PgmIndex`: its 20M keys need 0.2 MB o
 | 10,000 | 17 | 238 ns | **100 ns** | 313 ns | 407 ns | 201 ns |
 | 1,000,000 | 27 | 781 ns | 647 ns | 1,352 ns | **422 ns** | 907 ns |
 
-### 16. Frozen dictionaries for sparse 64-bit IDs (unreleased)
+### 16. Frozen dictionaries for sparse 64-bit IDs
 
 Build a map of IDs to offsets once and open it directly from an `Image` or `Bundle`. Each entry takes 16 bytes for the key and value, plus about three bits for routing. `FrozenSetU64` omits the value. The underlying [PtrHash](https://doi.org/10.4230/LIPIcs.SEA.2025.21)-based `MphfU64` assigns one slot per member. A missing key can also name a slot, so both dictionaries check the complete key.
 
@@ -417,7 +427,7 @@ The map image occupied 73,680,128 bytes on disk and opened in 22 µs after writi
 
 Reproduce with `cd benches/storage && cargo run --release -- frozen mphf`. Medians of three runs on one pinned logical CPU of a shared Ryzen 9 9900X, Rust 1.100.1. The map benchmark rotates method order and takes the median of nine batches of 200,000 independent queries after a warmup batch. The numbers measure throughput. Dependent lookups and cold page faults can take longer.
 
-### 17. Rank and select on compressed row masks (unreleased)
+### 17. Rank and select on compressed row masks
 
 `HybridBitVec` stores 256 bits at a time as plain bytes, minority positions or run boundaries. It opens directly from a mapped `Image` or `Bundle`. For a live-row mask, `rank1(end)` counts live rows before `end`, and `select1(k)` finds the original row number of the zero-based live row `k`. The same operations work on deleted rows with `rank0` and `select0`.
 
@@ -473,7 +483,7 @@ In each of eight phases of shifting popularity, 80% of traffic goes to a new set
 
 Run `cd benches/storage && cargo run --release -- frequency`. These are deterministic streams using one seed and pre-mixed hashes. Timings are medians of three runs of nine timed rounds after warmup, with rotating method order, on one pinned logical CPU of a shared Ryzen 9 9900X with Rust 1.100.1.
 
-### 19. Exact percentiles and counts over time windows (unreleased)
+### 19. Exact percentiles and counts over time windows
 
 `WaveletMatrixU32` indexes an immutable `u32` column. A stack of `HybridBitVec` levels supports exact order statistics, counts in a value range, original row access, prefix counts and finding the row of a particular occurrence. `TimeSeriesU32` adds `EliasFano` for nondecreasing timestamps. You can choose the time window **after** building the index and query it directly from an image or bundle.
 
@@ -506,7 +516,7 @@ Reproduce with `cd benches/storage && cargo run --release -- wavelet`. The bench
 
 ---
 
-### 20. Count events under a path prefix (unreleased)
+### 20. Count events under a path prefix
 
 `LoudsDictionary` assigns each distinct byte string a sorted `u32` ID. All paths starting with `img/` fall in one interval, so a single `TimeSeriesU32` query can count requests across the whole directory. No path enumeration is needed.
 
@@ -576,9 +586,9 @@ Add `mouklib` to your `Cargo.toml` (**zero runtime dependencies** by default; ad
 
 ```toml
 [dependencies]
-mouklib = "0.6"
+mouklib = "0.7"
 # Or with optional AVX-512 multi-chunk BLAKE3 acceleration:
-# mouklib = { version = "0.6", features = ["blake3"] }
+# mouklib = { version = "0.7", features = ["blake3"] }
 ```
 
 ```rust
