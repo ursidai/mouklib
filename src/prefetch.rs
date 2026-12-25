@@ -51,6 +51,19 @@ pub fn prefetch_read_l1<T>(ptr: *const T) {
     }
 }
 
+/// Prefetch the cache lines `value` lies on into all cache levels: all of them, or the first 8 of
+/// a larger value.
+#[inline(always)]
+pub fn prefetch_value<T: ?Sized>(value: &T) {
+    let start = core::ptr::from_ref(value).cast::<u8>();
+    // A value need not start at the start of a line, and then ends on one line more.
+    let within = start.addr() % CACHE_LINE_SIZE;
+    let lines = (within + size_of_val(value)).div_ceil(CACHE_LINE_SIZE);
+    for line in 0..lines.min(8) {
+        prefetch_read_l1(start.wrapping_add(line * CACHE_LINE_SIZE));
+    }
+}
+
 /// Prefetch memory at `ptr` into L2/L3 cache (`PREFETCHT1`).
 #[inline(always)]
 pub fn prefetch_read_l2<T>(ptr: *const T) {

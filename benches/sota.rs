@@ -4595,3 +4595,572 @@ mod timing_wheel_calendar_sota {
         });
     }
 }
+
+// ============================================================================
+// 25. Counter-Based Philox4x64-10 (`mouklib::philox`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 100)]
+mod philox_draws {
+    use super::*;
+    use mouklib::philox::Philox4x64;
+
+    const RNG: Philox4x64 = Philox4x64::new([0x1234_5678_9abc_def0, 77]);
+
+    /// One draw per cell of a 2-D field at one step, as a simulation asks for them.
+    fn counters(n: usize) -> Vec<[u64; 4]> {
+        (0..n as u64)
+            .map(|i| [(i % 32) | ((i / 32) << 32), 3, 123_456, (1 << 32) | i])
+            .collect()
+    }
+
+    /// All in L1, and 160 MiB of counters and results.
+    const SIZES: [usize; 2] = [1_024, 4 << 20];
+
+    #[divan::bench(args = SIZES)]
+    fn words_mouklib_batched(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![0; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            RNG.first_words_into(&counters, &mut out);
+            black_box(&mut out);
+        });
+    }
+
+    /// Batches too short for a group of SIMD lanes.
+    #[divan::bench(args = [1_024])]
+    fn words_mouklib_batches_of_4(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![0; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            for (counters, out) in counters.chunks(4).zip(out.chunks_mut(4)) {
+                RNG.first_words_into(counters, out);
+            }
+            black_box(&mut out);
+        });
+    }
+
+    #[divan::bench(args = SIZES)]
+    fn words_scalar_baseline(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![0; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            for (counter, out) in counters.iter().zip(&mut out) {
+                *out = RNG.block(*counter)[0];
+            }
+            black_box(&mut out);
+        });
+    }
+
+    #[divan::bench(args = [1_024])]
+    fn blocks_mouklib_batched(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![[0; 4]; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            RNG.blocks_into(&counters, &mut out);
+            black_box(&mut out);
+        });
+    }
+
+    #[divan::bench(args = [1_024])]
+    fn blocks_scalar_baseline(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![[0; 4]; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            for (counter, out) in counters.iter().zip(&mut out) {
+                *out = RNG.block(*counter);
+            }
+            black_box(&mut out);
+        });
+    }
+}
+
+/// Lookups to make, a different part of them in each round. With one fixed set, the lines it
+/// touches would be in L3 from the second round on, however large the table is.
+struct Rounds<T> {
+    asks: Vec<T>,
+    per_round: usize,
+    at: usize,
+}
+impl<T> Rounds<T> {
+    const COUNT: usize = 40;
+
+    fn new(per_round: usize, ask: impl FnMut() -> T) -> Self {
+        Self {
+            asks: std::iter::repeat_with(ask)
+                .take(per_round * Self::COUNT)
+                .collect(),
+            per_round,
+            at: 0,
+        }
+    }
+
+    fn next(&mut self) -> &[T] {
+        self.at = (self.at + 1) % Self::COUNT;
+        &self.asks[self.at * self.per_round..][..self.per_round]
+    }
+}
+
+// ============================================================================
+// 26. Ordered 2-D Point Map (`mouklib::grid_map`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod grid_map_points {
+    use super::*;
+    use mouklib::grid_map::GridMap;
+
+    type Point = (i32, i32);
+    /// 80 bytes. The second word is 0, which the compiler does not know.
+    type Val = [u64; 10];
+
+    trait PointMap: Default {
+        fn look(&self, key: Point) -> Option<&Val>;
+        fn put(&mut self, key: Point, value: Val);
+        fn take(&mut self, key: Point) -> Option<Val>;
+    }
+    /// Those that iterate in key order.
+    trait Ordered: PointMap {
+        fn sum(&self) -> u64;
+    }
+
+    impl PointMap for GridMap<Val> {
+        fn look(&self, key: Point) -> Option<&Val> {
+            self.get(key)
+        }
+        fn put(&mut self, key: Point, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: Point) -> Option<Val> {
+            self.remove(key)
+        }
+    }
+    impl Ordered for GridMap<Val> {
+        fn sum(&self) -> u64 {
+            self.iter().fold(0u64, |sum, ((x, _), v)| {
+                sum.wrapping_add(v[0]).wrapping_add(x as u64)
+            })
+        }
+    }
+    impl PointMap for BTreeMap<Point, Val> {
+        fn look(&self, key: Point) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: Point, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: Point) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ordered for BTreeMap<Point, Val> {
+        fn sum(&self) -> u64 {
+            self.iter().fold(0u64, |sum, ((x, _), v)| {
+                sum.wrapping_add(v[0]).wrapping_add(*x as u64)
+            })
+        }
+    }
+    impl PointMap for F14ValueMap<Point, Val> {
+        fn look(&self, key: Point) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: Point, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: Point) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+
+    /// The keys around each centre: 21×21, a square of loaded cells around a player.
+    const SIDE: i32 = 21;
+    const PER_MAP: usize = (SIDE * SIDE) as usize;
+    /// 144 KiB of values, within L2, and 140 MiB, beyond L3.
+    const FEW: usize = 4;
+    const MANY: usize = 4_096;
+    const Q: usize = 50_000;
+
+    /// `n` maps of 21×21 keys, inserted in random order, each somewhere else.
+    fn small_maps<M: PointMap>(n: usize) -> (Vec<M>, Vec<Point>) {
+        let mut rng = Rng::new(26_001);
+        let mut maps: Vec<M> = (0..n).map(|_| M::default()).collect();
+        let mut centres = Vec::new();
+        for map in &mut maps {
+            let low = (
+                rng.next_u32() as i32 % 100_000,
+                rng.next_u32() as i32 % 100_000,
+            );
+            let mut keys: Vec<Point> = (0..SIDE * SIDE)
+                .map(|i| (low.0 + i / SIDE, low.1 + i % SIDE))
+                .collect();
+            for i in (1..keys.len()).rev() {
+                keys.swap(i, rng.next_u64() as usize % (i + 1));
+            }
+            for key in keys {
+                map.put(key, [rng.next_u64() >> 32, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            centres.push(low);
+        }
+        (maps, centres)
+    }
+
+    fn asks(centres: &[Point]) -> Rounds<(usize, Point)> {
+        let mut rng = Rng::new(26_002);
+        Rounds::new(Q, || {
+            let map = rng.next_u64() as usize % centres.len();
+            let mut near = || (rng.next_u32() % SIDE as u32) as i32;
+            (map, (centres[map].0 + near(), centres[map].1 + near()))
+        })
+    }
+
+    /// Each lookup in a random map, once the one before it is answered.
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>, F14ValueMap<Point, Val>], consts = [FEW, MANY])]
+    fn small_maps_lookup_in_turn<M: PointMap, const N: usize>(bencher: Bencher) {
+        let (maps, centres) = small_maps::<M>(N);
+        let mut asks = asks(&centres);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for (map, key) in asks.next() {
+                let value = maps[map + zero].look(*key).expect("a held key");
+                zero = value[1] as usize;
+                sum += value[0];
+            }
+            black_box(sum)
+        });
+    }
+
+    /// A 3×3 neighbourhood in a random map, once the one before it is answered.
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>, F14ValueMap<Point, Val>], consts = [FEW, MANY])]
+    fn small_maps_lookup_3x3<M: PointMap, const N: usize>(bencher: Bencher) {
+        let (maps, centres) = small_maps::<M>(N);
+        let mut asks = asks(&centres);
+        bencher.counter(ItemsCount::new(Q / 9 * 9)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for (map, key) in &asks.next()[..Q / 9] {
+                let map = &maps[map + zero];
+                for i in 0..9 {
+                    if let Some(value) = map.look((key.0 + i / 3 - 1, key.1 + i % 3 - 1)) {
+                        zero |= value[1] as usize;
+                        sum += value[0];
+                    }
+                }
+            }
+            black_box(sum)
+        });
+    }
+
+    /// The same lookups as `small_maps_lookup_in_turn`, known 16 ahead.
+    #[divan::bench(consts = [FEW, MANY])]
+    fn small_maps_lookup_prefetched<const N: usize>(bencher: Bencher) {
+        let (maps, centres) = small_maps::<GridMap<Val>>(N);
+        let mut asks = asks(&centres);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let mut sum = 0;
+            for asks in asks.next().chunks(16) {
+                for (map, _) in asks {
+                    mouklib::prefetch::prefetch_value(&maps[*map]);
+                }
+                for (map, key) in asks {
+                    maps[*map].prefetch(*key);
+                }
+                for (map, key) in asks {
+                    maps[*map].prefetch_value(*key);
+                }
+                for (map, key) in asks {
+                    sum += maps[*map].get(*key).expect("a held key")[0];
+                }
+            }
+            black_box(sum)
+        });
+    }
+
+    /// Every entry of each map in key order.
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>], consts = [FEW, MANY])]
+    fn small_maps_iterate<M: Ordered, const N: usize>(bencher: Bencher) {
+        let (maps, _) = small_maps::<M>(N);
+        bencher
+            .counter(ItemsCount::new(N * PER_MAP))
+            .bench_local(|| black_box(maps.iter().map(M::sum).fold(0, u64::wrapping_add)));
+    }
+
+    /// A square of keys that moves on: a row of 21 added, a row removed.
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>, F14ValueMap<Point, Val>], consts = [FEW, MANY])]
+    fn small_maps_walk<M: PointMap, const N: usize>(bencher: Bencher) {
+        let (mut maps, mut centres) = small_maps::<M>(N);
+        let mut rng = Rng::new(26_003);
+        const STEPS: usize = 500;
+        bencher
+            .counter(ItemsCount::new(2 * STEPS * SIDE as usize))
+            .bench_local(|| {
+                for _ in 0..STEPS {
+                    let i = rng.next_u64() as usize % N;
+                    let (map, low) = (&mut maps[i], &mut centres[i]);
+                    for z in low.1..low.1 + SIDE {
+                        map.put((low.0 + SIDE, z), [0; 10]);
+                        black_box(map.take((low.0, z)));
+                    }
+                    low.0 += 1;
+                }
+            });
+    }
+
+    /// One map with a square of 1,400×1,400 keys: 150 MiB of values.
+    const WIDE: i32 = 1_400;
+
+    fn big_map<M: PointMap>() -> (M, Rounds<Point>) {
+        let mut map = M::default();
+        for x in 0..WIDE {
+            for z in 0..WIDE {
+                map.put((x, z), [(x ^ z) as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+        let mut rng = Rng::new(26_004);
+        let mut at = || (rng.next_u32() % WIDE as u32) as i32;
+        (map, Rounds::new(Q, || (at(), at())))
+    }
+
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>, F14ValueMap<Point, Val>])]
+    fn big_map_lookup_in_turn<M: PointMap>(bencher: Bencher) {
+        let (map, mut asks) = big_map::<M>();
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for key in asks.next() {
+                let value = map.look((key.0 + zero, key.1)).expect("a held key");
+                zero = value[1] as i32;
+                sum += value[0];
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench]
+    fn big_map_lookup_batch_grid_map(bencher: Bencher) {
+        let (map, mut asks) = big_map::<GridMap<Val>>();
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            map.get_batch_into(asks.next(), &mut out);
+            black_box(out.iter().flatten().map(|v| v[0]).sum::<u64>())
+        });
+    }
+
+    #[divan::bench]
+    fn big_map_lookup_batch_f14(bencher: Bencher) {
+        let (map, mut asks) = big_map::<F14ValueMap<Point, Val>>();
+        let mut out = vec![None; Q];
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            map.get_batch_into(asks.next(), &mut out);
+            black_box(out.iter().flatten().map(|v| v[0]).sum::<u64>())
+        });
+    }
+
+    /// Keys all over the plane, each alone in its tile: what the type is not for.
+    fn scattered(n: usize) -> Vec<Point> {
+        let mut rng = Rng::new(26_005);
+        (0..n)
+            .map(|_| (rng.next_u32() as i32, rng.next_u32() as i32))
+            .collect()
+    }
+
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>, F14ValueMap<Point, Val>], consts = [1_000, 1_000_000])]
+    fn scattered_lookup_in_turn<M: PointMap, const N: usize>(bencher: Bencher) {
+        let keys = scattered(N);
+        let mut map = M::default();
+        for key in &keys {
+            map.put(*key, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let mut rng = Rng::new(26_006);
+        let mut asks = Rounds::new(Q, || keys[rng.next_u64() as usize % N]);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for key in asks.next() {
+                let value = map.look((key.0 + zero, key.1)).expect("a held key");
+                zero = value[1] as i32;
+                sum += value[0];
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench(types = [GridMap<Val>, BTreeMap<Point, Val>, F14ValueMap<Point, Val>], consts = [100_000])]
+    fn scattered_build<M: PointMap, const N: usize>(bencher: Bencher) {
+        let keys = scattered(N);
+        bencher.counter(ItemsCount::new(N)).bench_local(|| {
+            let mut map = M::default();
+            for key in &keys {
+                map.put(*key, [0; 10]);
+            }
+            map
+        });
+    }
+}
+
+// ============================================================================
+// 27. Hash Map with Ordered Iteration & Warming (`mouklib::f14::F14OrderedMap`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod ordered_hash_map {
+    use super::*;
+    use mouklib::f14::F14OrderedMap;
+
+    /// 256 bytes, all of which a use reads. The second word is 0.
+    type Val = [u64; 32];
+
+    trait Table: Default {
+        fn look(&self, key: u64) -> Option<&Val>;
+        fn put(&mut self, key: u64, value: Val);
+        fn take(&mut self, key: u64) -> Option<Val>;
+    }
+    /// Those that iterate in key order.
+    trait Ordered: Table {
+        fn sum(&self) -> u64;
+    }
+    /// Those that can be told what comes next.
+    trait Ahead: Table {
+        fn ahead(&self, keys: &[u64]);
+    }
+
+    impl Table for F14OrderedMap<u64, Val> {
+        fn look(&self, key: u64) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: u64, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: u64) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ordered for F14OrderedMap<u64, Val> {
+        fn sum(&self) -> u64 {
+            self.iter().fold(0, |sum, (k, v)| sum ^ k ^ v[0])
+        }
+    }
+    impl Ahead for F14OrderedMap<u64, Val> {
+        fn ahead(&self, keys: &[u64]) {
+            self.warm(keys, |_, _| {});
+        }
+    }
+    impl Table for BTreeMap<u64, Val> {
+        fn look(&self, key: u64) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: u64, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: u64) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ordered for BTreeMap<u64, Val> {
+        fn sum(&self) -> u64 {
+            self.iter().fold(0, |sum, (k, v)| sum ^ k ^ v[0])
+        }
+    }
+    impl Table for F14ValueMap<u64, Val> {
+        fn look(&self, key: u64) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: u64, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: u64) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ahead for F14ValueMap<u64, Val> {
+        fn ahead(&self, keys: &[u64]) {
+            let mut out = [None; 16];
+            self.get_batch_into(keys, &mut out[..keys.len()]);
+            black_box(&out);
+        }
+    }
+
+    /// 256 KiB of values, within L2, and 256 MiB, beyond L3.
+    const SIZES: [usize; 2] = [1_000, 1_000_000];
+    const Q: usize = 48_000;
+
+    fn table<T: Table>(n: usize) -> (T, Rounds<u64>) {
+        let mut rng = Rng::new(27_001);
+        let keys: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+        let mut table = T::default();
+        for key in &keys {
+            let mut value = [*key; 32];
+            value[1] = 0;
+            table.put(*key, value);
+        }
+        let asks = Rounds::new(Q, || keys[rng.next_u64() as usize % n]);
+        (table, asks)
+    }
+
+    /// A use of a value reads one word of each of its lines.
+    fn read(value: &Val) -> u64 {
+        value[0] ^ value[8] ^ value[16] ^ value[24]
+    }
+
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, BTreeMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn lookup_in_turn<T: Table>(bencher: Bencher, n: usize) {
+        let (table, mut asks) = table::<T>(n);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for key in asks.next() {
+                let value = table.look(key ^ zero).expect("a held key");
+                zero = value[1];
+                sum ^= read(value);
+            }
+            black_box(sum)
+        });
+    }
+
+    /// The same lookups, each still after the one before it, but announced 16 at a time.
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn lookup_announced_by_16<T: Ahead>(bencher: Bencher, n: usize) {
+        announced::<T, 16>(bencher, n);
+    }
+
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn lookup_announced_by_6<T: Ahead>(bencher: Bencher, n: usize) {
+        announced::<T, 6>(bencher, n);
+    }
+
+    fn announced<T: Ahead, const GROUP: usize>(bencher: Bencher, n: usize) {
+        let (table, mut asks) = table::<T>(n);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for keys in asks.next().chunks(GROUP) {
+                table.ahead(keys);
+                for key in keys {
+                    let value = table.look(key ^ zero).expect("a held key");
+                    zero = value[1];
+                    sum ^= read(value);
+                }
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, BTreeMap<u64, Val>], args = SIZES)]
+    fn iterate_in_key_order<T: Ordered>(bencher: Bencher, n: usize) {
+        let (table, _) = table::<T>(n);
+        bencher
+            .counter(ItemsCount::new(n))
+            .bench_local(|| black_box(table.sum()));
+    }
+
+    /// As above, after `F14OrderedMap::sort`.
+    #[divan::bench(args = SIZES)]
+    fn iterate_in_key_order_sorted_f14(bencher: Bencher, n: usize) {
+        let (mut table, _) = table::<F14OrderedMap<u64, Val>>(n);
+        table.sort();
+        bencher
+            .counter(ItemsCount::new(n))
+            .bench_local(|| black_box(table.sum()));
+    }
+
+    /// Entries leave and come back.
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, BTreeMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn remove_and_insert<T: Table>(bencher: Bencher, n: usize) {
+        let (mut table, mut asks) = table::<T>(n);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            for key in asks.next() {
+                let value = table.take(*key).expect("a held key");
+                table.put(*key, value);
+            }
+        });
+    }
+}

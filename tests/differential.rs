@@ -4406,3 +4406,506 @@ fn v050_timing_wheel_fifo_and_drop_leak_oracle() {
         "TimingWheel DropToken leak!"
     );
 }
+
+// ============================================================================
+// 34. Counter-Based Philox4x64-10 (`mouklib::philox`)
+// ============================================================================
+
+#[test]
+fn philox_batches_match_the_scalar_block() {
+    use mouklib::philox::Philox4x64;
+
+    // Written out with `u128` and no shared code: the definition in Random123's philox.h.
+    fn reference(mut c: [u64; 4], mut k: [u64; 2]) -> [u64; 4] {
+        for _ in 0..10 {
+            let p0 = u128::from(c[0]) * 0xd2e7_470e_e14c_6c93;
+            let p1 = u128::from(c[2]) * 0xca5a_8263_9512_1157;
+            c = [
+                (p1 >> 64) as u64 ^ c[1] ^ k[0],
+                p1 as u64,
+                (p0 >> 64) as u64 ^ c[3] ^ k[1],
+                p0 as u64,
+            ];
+            k[0] = k[0].wrapping_add(0x9e37_79b9_7f4a_7c15);
+            k[1] = k[1].wrapping_add(0xbb67_ae85_84ca_a73b);
+        }
+        c
+    }
+
+    let mut rng = Rng::new(0x9411_0001);
+    // Words whose 32-bit halves carry, or do not, in every partial product.
+    let edge = [0, 1, u64::MAX, 0xffff_ffff, 0xffff_ffff_0000_0000, 1 << 63];
+    let word = |rng: &mut Rng| match rng.next_usize(3) {
+        0 => edge[rng.next_usize(edge.len())],
+        _ => rng.next_u64(),
+    };
+    // Every length around the group sizes 2, 8, 16 and 24, at every alignment of the slices.
+    for n in 0..120 {
+        let philox = Philox4x64::new([word(&mut rng), word(&mut rng)]);
+        let counters: Vec<[u64; 4]> = (0..n + 3)
+            .map(|_| std::array::from_fn(|_| word(&mut rng)))
+            .collect();
+        for skip in 0..=3 {
+            let counters = &counters[skip..skip + n];
+            let expect: Vec<[u64; 4]> = (counters.iter())
+                .map(|c| reference(*c, philox.key()))
+                .collect();
+            let scalar: Vec<[u64; 4]> = counters.iter().map(|c| philox.block(*c)).collect();
+            assert_eq!(scalar, expect);
+
+            // The guards show that nothing is written past the end.
+            let mut blocks = vec![[7u64; 4]; n + 1];
+            philox.blocks_into(counters, &mut blocks[..n]);
+            assert_eq!(blocks[..n], expect, "blocks_into, n={n}");
+            assert_eq!(blocks[n], [7; 4]);
+
+            let mut words = vec![7u64; n + 1];
+            philox.first_words_into(counters, &mut words[..n]);
+            assert!(
+                words[..n].iter().eq(expect.iter().map(|b| &b[0])),
+                "first_words_into, n={n}"
+            );
+            assert_eq!(words[n], 7);
+        }
+    }
+}
+
+// ============================================================================
+// 35. Ordered 2-D Point Map (`mouklib::grid_map`)
+// ============================================================================
+
+/// Compares every reading operation of `map` with `reference`.
+fn check_grid_map(
+    map: &mut mouklib::grid_map::GridMap<u64>,
+    reference: &mut BTreeMap<(i32, i32), u64>,
+    probes: &[(i32, i32)],
+) {
+    assert_eq!(map.len(), reference.len());
+    assert_eq!(map.is_empty(), reference.is_empty());
+    assert_eq!(map.iter().len(), reference.len());
+    assert!(map.iter().eq(reference.iter().map(|(k, v)| (*k, v))));
+    assert!(map.keys().eq(reference.keys().copied()));
+    assert!(map.values().eq(reference.values()));
+    assert!(
+        map.iter_mut()
+            .eq(reference.iter_mut().map(|(k, v)| (*k, v)))
+    );
+    let mut out = vec![None; probes.len()];
+    map.get_batch_into(probes, &mut out);
+    for (key, batched) in probes.iter().zip(out) {
+        map.prefetch(*key);
+        map.prefetch_value(*key);
+        assert_eq!(map.get(*key), reference.get(key));
+        assert_eq!(batched, reference.get(key));
+        assert_eq!(map.contains_key(*key), reference.contains_key(key));
+        let after = reference.range(key..).map(|(k, v)| (*k, v));
+        assert_eq!(map.first_at_or_after(*key), after.clone().next());
+        assert!(map.iter_from(*key).take(40).eq(after.take(40)));
+    }
+}
+
+#[test]
+fn grid_map_matches_btree_map() {
+    use mouklib::grid_map::GridMap;
+
+    let ends = [i32::MIN, i32::MIN + 1, -17, -16, -1, 0, 15, 16, i32::MAX];
+    // From one full tile, over windows and a few clusters, to keys alone on the whole plane.
+    for (shape, spread) in [16, 40, 400, 6_000, i32::MAX].into_iter().enumerate() {
+        for clusters in [1, 3] {
+            let mut rng = Rng::new(0x9219_0001 + shape as u64);
+            let mut map = GridMap::new();
+            let mut reference = BTreeMap::new();
+            for step in 0..12_000u64 {
+                // All keys wander off with time, and at times most are removed.
+                let (drift, shrinking) = ((step / 500) as i32 * 9, step / 2_000 % 2 == 1);
+                let key = if rng.next_usize(200) == 0 {
+                    (ends[rng.next_usize(9)], ends[rng.next_usize(9)])
+                } else {
+                    let far = rng.next_usize(clusters) as i32 * 900_000_000;
+                    let mut near = || (rng.next_u32() as i32 % spread).wrapping_add(drift);
+                    (near().wrapping_add(far), near().wrapping_sub(far))
+                };
+                match rng.next_usize(10) {
+                    0..=3 => assert_eq!(map.insert(key, step), reference.insert(key, step)),
+                    4 => {
+                        *map.get_or_default(key) += step;
+                        *reference.entry(key).or_default() += step;
+                    }
+                    5 => {
+                        let old = map.get_or_insert_with(key, || step);
+                        assert_eq!(old, reference.entry(key).or_insert(step));
+                    }
+                    6 => assert_eq!(map.get_mut(key), reference.get_mut(&key)),
+                    _ => {
+                        assert_eq!(map.remove(key), reference.remove(&key));
+                        // Random keys seldom hit, so take some that are there.
+                        for _ in 0..if shrinking { 3 } else { 1 } {
+                            let next = map.first_at_or_after(key).map(|(k, _)| k);
+                            assert_eq!(next, reference.range(key..).next().map(|(k, _)| *k));
+                            if let Some(next) = next {
+                                assert_eq!(map.remove(next), reference.remove(&next));
+                            }
+                        }
+                    }
+                }
+                assert_eq!(map.len(), reference.len());
+                if step % 600 == 0 {
+                    let mut probes: Vec<_> = reference.keys().copied().step_by(7).collect();
+                    probes.extend(ends.iter().flat_map(|x| ends.map(|z| (*x, z))));
+                    probes.push((key.0, key.1.wrapping_add(1)));
+                    check_grid_map(&mut map, &mut reference, &probes);
+                }
+            }
+
+            let parity = |k: (i32, i32), v: u64| (k.0 ^ k.1) as u64 % 3 == v % 3;
+            let mut seen = Vec::new();
+            let taken = map.extract_if(|k, v| {
+                seen.push(k);
+                parity(k, *v)
+            });
+            assert!(seen.iter().eq(reference.keys()), "asked in key order");
+            let expect: Vec<_> = (reference.iter())
+                .filter(|(k, v)| parity(**k, **v))
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            assert_eq!(taken, expect);
+            reference.retain(|k, v| !parity(*k, *v));
+            check_grid_map(&mut map, &mut reference, &[(0, 0)]);
+            map.retain(|k, _| k.0 % 2 == 0);
+            reference.retain(|k, _| k.0 % 2 == 0);
+            check_grid_map(&mut map, &mut reference, &[(0, 0)]);
+
+            for value in map.values_mut() {
+                *value = value.wrapping_mul(3);
+            }
+            reference.values_mut().for_each(|v| *v = v.wrapping_mul(3));
+            assert!(map.clone().into_iter().eq(reference.clone()));
+            assert_eq!(format!("{map:?}"), format!("{reference:?}"));
+            for key in reference.keys() {
+                assert!(map.remove(*key).is_some());
+            }
+            assert!(map.is_empty() && map.iter().next().is_none());
+            assert_eq!(map, GridMap::default());
+        }
+    }
+}
+
+#[test]
+fn grid_map_does_not_show_its_history() {
+    use mouklib::grid_map::GridMap;
+
+    let mut rng = Rng::new(0x9219_0002);
+    for spread in [30u32, 3_000, u32::MAX] {
+        let mut entries: Vec<((i32, i32), u32)> = (0..700)
+            .map(|i| {
+                let mut at = || (rng.next_u32() % spread) as i32;
+                ((at(), at()), i)
+            })
+            .collect();
+        entries.sort_unstable();
+        entries.dedup_by_key(|(key, _)| *key);
+        let sorted: GridMap<u32> = entries.iter().copied().collect();
+
+        // Backwards, and with keys that come and go: some of them far away.
+        let mut other = GridMap::new();
+        for (i, (key, value)) in entries.iter().rev().enumerate() {
+            other.insert((key.0.wrapping_add(i as i32 * 5_000), !key.1), 0);
+            other.insert(*key, *value);
+        }
+        other.retain(|key, _| entries.binary_search_by_key(&key, |(k, _)| *k).is_ok());
+        assert_eq!(sorted, other);
+        assert!(sorted.iter().eq(other.iter()));
+
+        let (mut low, mut high) = (GridMap::new(), GridMap::new());
+        let (a, b) = entries.split_at(entries.len() / 3);
+        high.extend(b.iter().copied());
+        low.append(&mut high);
+        assert!(high.is_empty());
+        high.extend(a.iter().map(|(key, value)| (*key, value + 1)));
+        low.append(&mut high);
+        assert!(low != sorted, "values differ");
+        low.extend(a.iter().copied());
+        assert_eq!(low, sorted);
+    }
+}
+
+#[test]
+fn grid_map_drops_each_value_once() {
+    use mouklib::grid_map::GridMap;
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let count = || live.load(Ordering::Relaxed);
+    let mut rng = Rng::new(0x9219_0003);
+    for spread in [50, 100_000] {
+        let mut map = GridMap::new();
+        for id in 0..4_000 {
+            let mut at = || rng.next_u32() as i32 % spread;
+            let key = (at(), at());
+            if id % 3 == 0 {
+                let next = map.first_at_or_after(key).map(|(k, _)| k);
+                drop(next.and_then(|k| map.remove(k)));
+            } else {
+                map.insert(key, DropToken::new(id, &live));
+            }
+            assert_eq!(count(), map.len());
+        }
+        let copy = map.clone();
+        assert_eq!(count(), 2 * map.len());
+        let taken = map.extract_if(|_, token| token.id % 2 == 0);
+        assert_eq!(count(), copy.len() + map.len() + taken.len());
+        drop(taken);
+        let mut some = copy.into_iter();
+        drop(some.nth(100));
+        drop(some);
+        assert_eq!(count(), map.len());
+        map.clear();
+        assert_eq!(count(), 0);
+    }
+}
+
+// ============================================================================
+// 36. Hash Map with Ordered Iteration & Warming (`mouklib::f14::F14OrderedMap`)
+// ============================================================================
+
+/// Compares every reading operation of `map` with `reference`.
+fn check_ordered_map<S: BuildHasher>(
+    map: &mut mouklib::f14::F14OrderedMap<u64, String, S>,
+    reference: &mut BTreeMap<u64, String>,
+) {
+    assert_eq!(map.len(), reference.len());
+    assert_eq!(map.is_empty(), reference.is_empty());
+    assert_eq!(map.iter().len(), reference.len());
+    assert!(map.iter().eq(reference.iter()));
+    assert!(map.iter().rev().eq(reference.iter().rev()));
+    assert!(map.iter_mut().eq(reference.iter_mut()));
+    assert!(map.keys().eq(reference.keys()));
+    assert!(map.values().eq(reference.values()));
+    assert!(map.values_mut().eq(reference.values_mut()));
+    assert_eq!(format!("{map:?}"), format!("{reference:?}"));
+
+    // Of every length, so that full and partial groups are warmed.
+    for n in [0, 1, 2, 15, 16, 17, 100] {
+        let keys: Vec<u64> = (0..n).map(|i| i * 7 % 90).collect();
+        let mut warmed = Vec::new();
+        map.warm(&keys, |k, v| warmed.push((*k, v.clone())));
+        let expect: Vec<_> = (keys.iter())
+            .filter_map(|k| Some((*k, reference.get(k)?.clone())))
+            .collect();
+        assert_eq!(warmed, expect, "each present key once, in the order asked");
+        let mut out = vec![None; keys.len()];
+        map.get_batch_into(&keys, &mut out);
+        assert!(out.into_iter().eq(keys.iter().map(|k| reference.get(k))));
+    }
+}
+
+fn ordered_map_differential<S: BuildHasher + Default + Clone>(seed: u64, steps: usize) {
+    use mouklib::f14::F14OrderedMap;
+
+    let mut rng = Rng::new(seed);
+    let mut map: F14OrderedMap<u64, String, S> = F14OrderedMap::default();
+    let mut reference = BTreeMap::new();
+    check_ordered_map(&mut map, &mut reference);
+    for step in 0..steps {
+        // Few keys, so that they come and go; at times ascending ones, at times mostly removals.
+        let key = match step / 700 % 3 {
+            0 => rng.next_u64() % 90,
+            1 => step as u64,
+            _ => reference.keys().next_back().copied().unwrap_or(5),
+        };
+        let value = || format!("{step}");
+        match rng.next_usize(10) {
+            0..=3 => assert_eq!(map.insert(key, value()), reference.insert(key, value())),
+            4 => assert_eq!(
+                map.get_or_insert_with(key, value),
+                reference.entry(key).or_insert_with(value)
+            ),
+            5 => {
+                map.get_or_default(key).push('x');
+                reference.entry(key).or_default().push('x');
+            }
+            6 => assert_eq!(map.get_mut(&key), reference.get_mut(&key)),
+            _ => assert_eq!(map.remove_entry(&key), reference.remove_entry(&key)),
+        }
+        assert_eq!(map.get(&key), reference.get(&key));
+        assert_eq!(map.contains_key(&key), reference.contains_key(&key));
+        match step % 400 {
+            100 | 200 => check_ordered_map(&mut map, &mut reference),
+            300 => {
+                map.sort();
+                check_ordered_map(&mut map, &mut reference);
+            }
+            399 => {
+                let odd = rng.next_u64() % 5;
+                let mut asked = Vec::new();
+                map.retain(|k, v| {
+                    asked.push(*k);
+                    v.push('r');
+                    k % 5 != odd
+                });
+                assert!(asked.iter().eq(reference.keys()), "asked in key order");
+                reference.retain(|k, v| {
+                    v.push('r');
+                    k % 5 != odd
+                });
+                check_ordered_map(&mut map, &mut reference);
+            }
+            _ => {}
+        }
+    }
+    let other: F14OrderedMap<u64, String, S> = reference.clone().into_iter().rev().collect();
+    assert_eq!(map, other);
+    assert!(map.clone().into_iter().eq(reference.clone()));
+    assert!(other.into_iter().eq(reference));
+    map.clear();
+    check_ordered_map(&mut map, &mut BTreeMap::new());
+}
+
+#[test]
+fn f14_ordered_map_matches_btree_map() {
+    ordered_map_differential::<mouklib::hash::DefaultBuildHasher>(0x0D3E_0001, 40_000);
+    // Every key overflows from one chunk, so `warm` must fall back to the full search.
+    ordered_map_differential::<AdversarialZeroBuildHasher>(0x0D3E_0002, 8_000);
+}
+
+#[test]
+fn f14_ordered_map_order_is_free_of_hasher_and_history() {
+    use mouklib::f14::F14OrderedMap;
+
+    let mut rng = Rng::new(0x0D3E_0003);
+    let names: BTreeSet<String> = (0..3_000).map(|_| format!("{}", rng.next_u32())).collect();
+    let up: F14OrderedMap<String, usize> = names.iter().cloned().zip(0..).collect();
+    let mut down: F14OrderedMap<String, usize, std::hash::RandomState> = F14OrderedMap::default();
+    for (i, name) in names.iter().enumerate().rev() {
+        down.insert(format!("{name}?"), i);
+        down.insert(name.clone(), i);
+        down.remove(format!("{name}?").as_str());
+    }
+    assert!(up.iter().eq(down.iter()));
+    assert!(up.keys().eq(&names));
+    assert_eq!(up[names.first().unwrap().as_str()], 0);
+}
+
+#[test]
+fn f14_ordered_map_survives_a_panicking_comparison() {
+    use mouklib::f14::F14OrderedMap;
+    use std::cell::Cell;
+    use std::cmp::Ordering as Order;
+
+    thread_local!(static LEFT: Cell<usize> = const { Cell::new(usize::MAX) });
+    #[derive(PartialEq, Eq, Hash)]
+    struct Key(u64);
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Order> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> Order {
+            LEFT.set(LEFT.get().checked_sub(1).expect("out of comparisons"));
+            self.0.cmp(&other.0)
+        }
+    }
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let mut map = F14OrderedMap::new();
+    map.insert(Key(5), DropToken::new(5, &live));
+    LEFT.set(0);
+    let inserting = std::panic::AssertUnwindSafe(|| map.insert(Key(3), DropToken::new(3, &live)));
+    assert!(std::panic::catch_unwind(inserting).is_err());
+    LEFT.set(usize::MAX);
+    assert!(map.keys().map(|k| k.0).eq([3, 5]));
+    map.sort();
+    assert!(map.keys().map(|k| k.0).eq([3, 5]));
+    map.clear();
+
+    for id in (0..500).rev() {
+        map.insert(Key(id), DropToken::new(id, &live));
+    }
+    LEFT.set(300);
+    let sorting = std::panic::AssertUnwindSafe(|| map.sort());
+    assert!(std::panic::catch_unwind(sorting).is_err());
+    LEFT.set(usize::MAX);
+    // Whatever is left is consistent, and usable.
+    assert_eq!(map.iter().count(), map.len());
+    assert_eq!(live.load(Ordering::Relaxed), map.len());
+    for id in 0..100 {
+        map.insert(Key(id), DropToken::new(id, &live));
+        assert!(map.contains_key(&Key(id)));
+    }
+    drop(map);
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn f14_ordered_map_survives_a_panicking_hash() {
+    use mouklib::f14::F14OrderedMap;
+    use std::cell::Cell;
+    use std::hash::Hash;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    thread_local!(static FAIL: Cell<Option<u64>> = const { Cell::new(None) });
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Key(u64);
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            assert_ne!(FAIL.get(), Some(self.0));
+            self.0.hash(state);
+        }
+    }
+
+    let mut map: F14OrderedMap<_, _> = (0..30).rev().map(|i| (Key(i), i)).collect();
+    // Removing an interior entry also hashes the key at the end of the vector.
+    FAIL.set(Some(0));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.remove(&Key(5)))).is_err());
+    assert_eq!(map.len(), 30);
+    assert!(catch_unwind(AssertUnwindSafe(|| map.retain(|k, _| k.0 != 5))).is_err());
+    FAIL.set(None);
+    for i in 0..30 {
+        assert_eq!(map.get(&Key(i)), Some(&i));
+    }
+
+    FAIL.set(Some(17));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.sort())).is_err());
+    FAIL.set(None);
+    assert!(map.is_empty());
+    map.insert(Key(42), 42);
+    assert_eq!(map.get(&Key(42)), Some(&42));
+}
+
+#[test]
+fn f14_vector_map_survives_a_panicking_drop() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Value(bool);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            assert!(!self.0, "panicking drop");
+        }
+    }
+
+    let mut map = F14VectorMap::new();
+    map.insert(1, Value(true));
+    map.insert(2, Value(false));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.retain(|_, _| false))).is_err());
+    assert!(!map.contains_key(&1));
+    assert!(map.contains_key(&2));
+    map.insert(3, Value(true));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.clear())).is_err());
+    assert!(map.is_empty());
+    assert!(!map.contains_key(&2));
+    assert!(!map.contains_key(&3));
+}
+
+#[test]
+fn f14_warm_resolves_collisions_and_overflow_in_order() {
+    let mut map = F14VectorMap::with_hasher(AdversarialZeroBuildHasher);
+    for key in 0..30 {
+        map.insert(key, [key; 32]);
+    }
+    let mut seen = Vec::new();
+    map.warm(&[0, 2, 29, 30, 15, 2], |key, value| {
+        assert_eq!(value, &[*key; 32]);
+        seen.push(*key);
+    });
+    assert_eq!(seen, [0, 2, 29, 15, 2]);
+}

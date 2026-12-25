@@ -14,15 +14,33 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `micro_batcher::{MicroBatcher, Policy, Batch}`: groups items into batches per key and decides when each should go, from the cost of a flush instead of a delay. It learns from past arrivals, and costs at most 2.125× as much as a schedule that knows the future, plus four flushes and about one tick per item. The caller passes the time, so it fits any event loop.
 - `benches/storage`: comparison with CRoaring, `roaring`, `sux`, `prolly-map`, `redb`, and tokio's `DelayQueue`. Results are in the README.
 - `benches/postings`: `StrataBitmap` against sliced indexes, compressed tries, partitioned Elias-Fano, and Roaring on MS MARCO posting lists and queries.
+- `philox::Philox4x64`, a counter-based Philox4x64-10 generator that is bit-exact with Random123. `block` is a `const fn`; `blocks_into` and `first_words_into` compute many independent counters at once (AVX-512F with 24 interleaved blocks, or 2 interleaved scalar blocks) with the same bits.
+- `grid_map::GridMap<V>`, an ordered map keyed by 2-D integer points `(x, z)`: 16×16 tiles of one cache line each, lookups in two dependent loads, iteration in ascending key order that never depends on insertion history, `first_at_or_after`/`iter_from`, `extract_if`, `get_batch_into`, and `prefetch`/`prefetch_value` for overlapping lookups in different maps. Scattered keys fall back to a `BTreeMap` of tiles.
+- `f14::F14OrderedMap<K, V, S>`, a hash map that iterates in ascending key order whatever the hasher and history, with `sort` to make repeated iteration a slice scan.
+- `f14::F14VectorMap::warm` (also on `F14OrderedMap`), which fetches index chunks and entries of the keys that come next with overlapping waits, and hands each entry to a callback that can go on to what it points to.
+- `prefetch::prefetch_value`, which asks for the cache lines a value lies on.
 
 ### Changed
 
 - `ProllyTree::three_way_merge` walks all three trees at once and takes over subtrees that only one side changed, instead of applying their changes one by one: 6× to 390× faster on 1M entries. The result is the same.
 - `ProllyTree` stores keys of up to 22 bytes in place and prefetches nodes: `get` is 2× faster on 1M entries and about 10% faster on 50k, `insert` about 12% faster. A full `iter` takes about 0.6 ns more per entry.
+- Single lookups in `F14VectorMap` ask for both cache lines of an index chunk at once.
 
 ### Fixed
 
 - `PgmIndex::lower_bound` and `lower_bound_batch_into` read out of bounds in release builds if given an array of another length than the index was built over. They now panic.
+- `F14VectorMap` keeps its index consistent if hashing a moved key or dropping a removed entry panics.
+
+### Benchmarks (median, Ryzen 9 9900X Zen 5)
+
+| Workload | `mouklib` | Reference |
+| --- | ---: | ---: |
+| Philox4x64-10, one word per counter | `first_words_into` 2.11 ns | One block at a time 5.20 ns |
+| 4,096 maps of 21×21 points, cold lookup | `GridMap` 117 ns · prefetched 17.2 ns | `BTreeMap` 236 ns · `F14ValueMap` 130 ns |
+| Same, iteration in key order | `GridMap` 4.65 ns | `BTreeMap` 15.3 ns |
+| 1M scattered points, cold lookup | `GridMap` 398 ns | `BTreeMap` 234 ns |
+| 1M entries of 256 B, cold lookup | `F14OrderedMap` 145 ns · after `warm` 27.4 ns | `BTreeMap` 270 ns · `F14ValueMap` 126 ns |
+| Same, iteration in key order | `F14OrderedMap` 37.1 ns · after `sort` 1.40 ns | `BTreeMap` 17.5 ns |
 
 ## [0.5.0](https://github.com/ursidai/mouklib/compare/v0.4.0...v0.5.0) - 2026-12-17
 

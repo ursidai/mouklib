@@ -13,7 +13,7 @@
 //! | Module | Key Types | Where It Shines |
 //! |---|---|---|
 //! | [`amac`] | [`amac::AmacJob`], [`amac::run_amac`] | Zero-alloc **AMAC** (VLDB '15) hiding DRAM latency across 16 concurrent prefetched chains |
-//! | [`f14`] | [`f14::F14ValueMap`], [`f14::F14VectorMap`], [`f14::F14Set`] | **Split-Header F14**: zero tombstones (beats `hashbrown` on churn), dense vector scans, dTLB-friendly headers |
+//! | [`f14`] | [`f14::F14ValueMap`], [`f14::F14VectorMap`], [`f14::F14OrderedMap`], [`f14::F14Set`] | **Split-Header F14**: zero tombstones (beats `hashbrown` on churn), dense vector scans, dTLB-friendly headers; `F14OrderedMap` iterates in key order and is told which keys come next (`warm`) |
 //! | [`elastic`] | [`elastic::ElasticHashMap`] | **Elastic Hashing (Jan 2025)**: $O(1)$ amortized probes at **95%+ load** with zero element reordering |
 //! | [`concurrent`] | [`concurrent::ConcurrentF14U64Map`], [`concurrent::ShardedF14Map`] | **Zero-RMW Optimistic Seqlock F14**: flat multi-core read scaling (**3.65× faster than `scc::HashMap`** at 8 threads) |
 //! | [`cache`] | [`cache::SieveCache`], [`cache::WeightedSieveCache`], [`cache::S3FifoCache`], [`cache::WeightedS3FifoCache`], [`cache::KangarooCache`] | `Sync` **NSDI '24 SIEVE** + **SOSP '23 S3-FIFO** (count- and byte-weighted) + $O(1)$-indexed **SOSP '21 Kangaroo** |
@@ -60,7 +60,7 @@
 //! | [`ops`] | `filter_*`, `partition_u32`, `intersect_sorted_*`, `radix_sort_*`, `prefix_sum_*` | AVX-512 `VPCOMPRESSD/Q` (**34.7× faster filter at 51 GB/s**), 3-pass 11-11-10 radix sort (**beats `radsort`**), AVX-512 prefix scan |
 //! | [`merge`] | [`merge::LoserTree`], [`merge::PrefixLoserTree`], [`merge::merge_slices`] | **Branchless `cmov` Tree of Losers**: 1 comparison/level + parallel L1 loads + 16-byte prefix nodes for LSM $k$-way merges |
 //! | [`hash`] | [`hash::DefaultBuildHasher`], [`hash::FastHasher`], [`hash::mix64`] | **Zero-dep built-in default hasher**: single-`mum` integers + 4-lane parallel `mum` + runtime VAES/AES-NI (**75 GB/s**, beats `foldhash`, `rapidhash`, & `xxh3`) |
-//! | [`prefetch`] | [`prefetch::LeapPrefetcher`], [`prefetch::prefetch_read_l1`], [`prefetch::CacheAligned`] | **ATC '20 Leap** Boyer-Moore $O(1)$ strided WAN/NVMe prefetcher + software prefetching & 64-byte alignment |
+//! | [`prefetch`] | [`prefetch::LeapPrefetcher`], [`prefetch::prefetch_read_l1`], [`prefetch::prefetch_value`], [`prefetch::CacheAligned`] | **ATC '20 Leap** Boyer-Moore $O(1)$ strided WAN/NVMe prefetcher + software prefetching & 64-byte alignment |
 //!
 //! ### Procedural Worldgen, Spatial Indexing, Voxel Kernels & Simulation Calendars
 //! | Module | Key Types / Functions | Where It Shines |
@@ -71,11 +71,14 @@
 //! | [`spatial`] | [`spatial::Aabb3D`], [`spatial::AabbIndex3D`], [`spatial::Bvh3D`] | Branchless 2×16 AVX-512 dynamic SoA AABB index (**3.97× faster** `intersects_any` on 256 boxes) + static 16-ary SoA BVH (**43.5× faster** `query_overlaps` on 2,000 boxes) |
 //! | [`timing_wheel`] | [`timing_wheel::TimingWheel`] | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel**: $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-alloc cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `BTreeMap`) |
 //! | [`micro_batcher`] | [`micro_batcher::MicroBatcher`] | **Event-driven micro-batching per key**: learns when waiting for company pays, at most 2.125× the cost of a schedule that knows the future, no delay to tune, no clock or threads |
+//! | [`grid_map`] | [`grid_map::GridMap`] | **Ordered map from 2-D points** in 16×16 tiles of one cache line each: 2-load lookups, ascending `(x, z)` iteration independent of history, batched prefetch (**2.0×–2.8× faster** cold lookups than `BTreeMap`) |
+//! | [`philox`] | [`philox::Philox4x64`] | **Counter-based Philox4x64-10** (SC '11, bit-exact with Random123): stateless draws by counter, 24 interleaved AVX-512 blocks (**2.5× faster** than one at a time) |
 //!
 //! ## Choosing the Right Data Structure
 //! - **Hash Maps:** Use [`f14::F14ValueMap`] for high delete/insert churn or tight tail latency;
 //!   [`f14::F14VectorMap`] for large values or full scans; [`elastic::ElasticHashMap`] when you
-//!   need **95%+ load factor** with zero element movement; [`concurrent::ConcurrentF14U64Map`]
+//!   need **95%+ load factor** with zero element movement; [`f14::F14OrderedMap`] when hashed
+//!   lookups dominate but listings must come in key order; [`concurrent::ConcurrentF14U64Map`]
 //!   for read-heavy multi-core `u64` maps.
 //! - **Ordered / Prefix / Persistent / Merkle Indexes:** Use [`art::ArtMap`] for mutable LSM MemTables and
 //!   shared-prefix byte keys (4.4× faster reads and 1.7× faster writes than `std::BTreeMap`);
@@ -123,7 +126,9 @@
 //!   16-way native AVX-512); [`spatial::AabbIndex3D`] for dynamic/backtracking 3D AABB sets
 //!   (`N <= 512`) and [`spatial::Bvh3D`] for large static 3D broadphase (`N > 256`);
 //!   [`voxel`] kernels for dense sky-light sweeps, boundary seeding, Anvil nibble packing, and
-//!   3D Voronoi top-3; and [`timing_wheel::TimingWheel`] for $O(1)$ FIFO discrete-tick calendars.
+//!   3D Voronoi top-3; [`timing_wheel::TimingWheel`] for $O(1)$ FIFO discrete-tick calendars;
+//!   [`grid_map::GridMap`] for values at clustered 2-D points (chunk columns, map tiles); and
+//!   [`philox::Philox4x64`] for random draws named by *what they are for* instead of by call order.
 //! - **Batching Writes, Requests & Logs:** Use [`micro_batcher::MicroBatcher`] with the cost of a flush
 //!   to decide how long items should wait for each other.
 //!
@@ -180,6 +185,7 @@ pub mod exp_histogram;
 pub mod f14;
 pub mod filter;
 pub mod graph;
+pub mod grid_map;
 pub mod hash;
 pub mod heavy_hitters;
 pub mod image;
@@ -189,6 +195,7 @@ pub mod micro_batcher;
 pub mod noise;
 pub mod ops;
 pub mod pgm;
+pub mod philox;
 pub mod prefetch;
 pub mod prolly;
 pub mod range_filter;

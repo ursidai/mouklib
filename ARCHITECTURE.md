@@ -187,7 +187,27 @@ Implements Farach-Colton, Krapivin & Kuszmaul's non-reordering open addressing:
 
 ---
 
-## 14. Mapped Images & Transposed Elias-Fano (`image`, `strata`)
+## 14. Counter-Based Randomness, 2-D Point Maps & Ordered Hash Maps (`philox`, `grid_map`, `f14::ordered_map`)
+
+- **Batched Philox4x64-10 (`src/philox.rs`):**
+  - Round function, multipliers and Weyl key schedule are Random123's (`key` is bumped *between* rounds, so round `r` uses `key + r·W`). `block` is a `const fn` checked against the published known-answer vectors; the batched paths are checked against it at every length from 0 to 119.
+  - AVX-512F has no 64×64→128-bit multiplication. `mul_wide` adds four `vpmuludq` partial products in an order in which no sum can carry out of 64 bits, and takes the low half from the same products instead of from `vpmullq` (which would need AVX-512DQ).
+  - One group of 8 blocks is bound by latency, so 3 groups advance together. Two groups, then one, finish a batch; fewer than 8 blocks use the scalar path, which interleaves 2. An AVX2 path was measured and left out: 4.9 ns a block against 4.4 for interleaved scalar code.
+  - `first_words_into` drops one multiplication of the last round and three quarters of the output.
+- **Tiled `GridMap<V>` (`src/grid_map.rs`):**
+  - **Tile = one cache line:** `bits: [u64; 4]` (one per point of 16×16, in key order), `before: [u8; 4]` (bits set in earlier words, at most 192) and `Vec<V>` with the values in the same order. The place of a value is `before[w] + popcount(bits[w] & below)`. Keys are not stored: they follow from tile and bit.
+  - **Order without a list:** ascending `(x, z)` order is a property of the bitmaps, so nothing about insertion history is kept. A row of constant `x` runs through all tiles of a band, therefore iteration passes 16 times over the tiles of each band and takes up to 16 consecutive values from each.
+  - **Window or tree.** Tiles lie in a row-major array. Above 64 tiles, the window grows by at least a quarter and keeps its previous bounds, so alternating outliers can reuse the space on both sides. If growth would exceed four slots per occupied tile, a `BTreeMap` maps coordinates to `usize` tile indices. A dense window shrinks above eight slots per occupied tile. Sparse maps reconsider a window when the occupied count halves or doubles, or on removal at 64 tiles or fewer. Moving tiles costs $O(1)$ amortized per tile.
+  - **Alternatives measured:** an array of `u32` slot numbers per point with swap-removed entries has faster hits in L2 (1.3 against 2.8 ns in 3×3 neighbourhoods, with `popcnt`) and cheaper `insert`/`remove`, but needs 16 times the index memory and iterates cold maps 1.6× slower, because the values of neighbours do not lie together. A rank byte per point saves the population count, but adds 256 bytes to each tile and a second line to each cold lookup, which made that 7 % slower.
+  - **`unsafe`:** only `IterMut`, because a row takes values from several tiles and a tile gives values to several rows, which no safe split of the borrow expresses. It holds a raw pointer to the tiles and turns each run of set bits into a slice exactly once.
+- **`F14OrderedMap<K, V>` (`src/f14/ordered_map.rs`):**
+  - A wrapper over `F14VectorMap` without `unsafe`. It is a type of its own because order must be a guarantee: no method, `Debug` and the order of `retain`'s questions included, shows the order swap-removes leave behind.
+  - A flag records whether the dense entries happen to ascend. Appending greater keys and removing the greatest keep it, `sort()` restores it (sorting `u32` places, then moving each entry about once). While it holds, iteration is a slice scan; otherwise it sorts references.
+- **`F14VectorMap::warm`** goes over 16 keys in three passes: ask for both lines of each index chunk, match tags and ask for all lines of the entry (up to 8), then verify and hand the entry to the caller, who can ask for what it points to. Groups shorter than 16 overlap as well. For the same reason single lookups in `F14VectorMap` now ask for the second line of the 80-byte chunk before reading the first (**6 % faster** at 1M entries of 256 B).
+
+---
+
+## 15. Mapped Images & Transposed Elias-Fano (`image`, `strata`)
 
 - **Images (`src/image.rs`):**
   - The heap layout and the file layout are the same bytes: a 64-byte header (kind, format version, four words for the structure, checksums), then the arrays, each 64-byte aligned. Opening checks the header and section sizes in $O(1)$ and points into the mapping.
