@@ -611,14 +611,30 @@ fn parse_catalog_value(v: &[u8]) -> io::Result<(u64, Option<Pointer>)> {
     Ok((u64::from_le_bytes(*mask), Pointer::from_bytes(root)))
 }
 
+/// Bind the lock and every later rename to the same absolute target. A new store
+/// has no file to canonicalize yet, but its parent must already exist.
+fn store_path(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    match path.symlink_metadata() {
+        Ok(_) => path.canonicalize(), // Also reject dangling links instead of replacing them.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(e);
+            };
+            Ok(parent.canonicalize()?.join(name))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl<V: ProllyStored> ProllyStore<V> {
     /// Open the store at `path`, creating it if there is no such file.
     ///
-    /// A store has one writer: while it is open, opening it again fails with
-    /// [`io::ErrorKind::WouldBlock`], also from other processes. The lock is taken on an empty
-    /// file next to the store, named like it with `.lock` appended.
+    /// A store has one writer. Opening it again fails with [`io::ErrorKind::WouldBlock`],
+    /// even from another process. Symbolic links are resolved at open time and the lock
+    /// file sits beside the resolved target with `.lock` appended. Dangling links are rejected.
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        let path = path.as_ref().to_path_buf();
+        let path = store_path(path.as_ref())?;
         let mut lock_path = path.clone().into_os_string();
         lock_path.push(".lock");
         let lock = File::options().create(true).truncate(false).write(true).open(lock_path)?;
@@ -905,6 +921,8 @@ impl<V: ProllyStored> ProllyStore<V> {
     }
 
     fn compact_into(&self, shared: Arc<Shared>) -> io::Result<(Arc<Shared>, Superblock)> {
+        // Reserve both full slots even when there are no nodes to write after them.
+        shared.file.set_len(DATA_START)?;
         let mut out = Appender::new(&shared, DATA_START);
         let mut moved = HashMap::new();
         let mut entries = Vec::new();

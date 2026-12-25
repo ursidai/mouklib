@@ -288,6 +288,52 @@ fn trees_outlive_compaction_and_the_store() {
 }
 
 #[test]
+fn compact_empty_store_reopens() {
+    let dir = Dir::new("compact-empty");
+    let mut s = ProllyStore::<u64>::open(dir.file()).unwrap();
+    for after_delete in [false, true] {
+        if after_delete {
+            s.commit("v", &ProllyTree::new()).unwrap();
+            assert!(s.delete("v").unwrap());
+        }
+        s.compact().unwrap();
+        drop(s);
+        s = ProllyStore::open(dir.file()).unwrap();
+        assert!(!s.rolled_back());
+        assert_eq!(s.file_len(), DATA_START);
+        assert!(s.versions().unwrap().is_empty());
+        s.verify().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_through_symlink_uses_the_target_and_its_lock() {
+    let dir = Dir::new("compact-symlink");
+    let alias = dir.0.join("alias");
+    std::os::unix::fs::symlink("s", &alias).unwrap();
+    assert_eq!(ProllyStore::<u64>::open(&alias).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(alias.is_symlink());
+    let s = ProllyStore::<u64>::open(dir.file()).unwrap();
+    let locked = |path: &Path| {
+        let err = ProllyStore::<u64>::open(path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    };
+    locked(&alias);
+    drop(s);
+
+    let mut s = ProllyStore::<u64>::open(&alias).unwrap();
+    locked(&dir.file());
+    s.compact().unwrap();
+    assert!(alias.is_symlink());
+    locked(&dir.file());
+    s.commit("next", &ProllyTree::new()).unwrap();
+    drop(s);
+    let s = ProllyStore::<u64>::open(dir.file()).unwrap();
+    assert!(s.checkout("next").unwrap().is_some());
+}
+
+#[test]
 fn a_second_writer_and_foreign_files_are_refused() {
     let dir = Dir::new("refuse");
     let s = ProllyStore::<u64>::open(dir.file()).unwrap();
