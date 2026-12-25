@@ -580,6 +580,8 @@ cargo bench --bench sota
 (cd benches/postings && ./fetch.sh DIR && export POSTINGS_DIR=DIR && cargo run --release --bin index && cargo run --release -- natural)
 ```
 
+The [experimental sets and filters](benches/storage/COMPACT.md) benchmark compares cache-line bins with `FrozenSetU64` and a ZOR-inspired filter with `BinaryFuse8`.
+
 See [ARCHITECTURE.md](ARCHITECTURE.md) for deep algorithmic invariants, memory-ordering proofs, and SIMD micro-architecture notes.
 
 ## License
