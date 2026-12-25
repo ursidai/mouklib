@@ -7,6 +7,10 @@
 //! - **$O(1)$ expected-time [`EliasFano::next_geq`]** (forward skip / successor search directly
 //!   on compressed bits without decompressing!) via sampled `select0` + `tzcnt` scanning.
 //! - Zero external dependencies, handles duplicates, all-zero sequences, and values up to `u64::MAX`.
+//! - **Zero-copy images:** as a [`Mappable`], it can be queried in a
+//!   memory-mapped file in place, with the select samples included. See [`crate::image`].
+
+use crate::image::{ImageError, Load, Mappable, SharedSlice, Store};
 
 /// Sampling interval for `select1` and `select0` acceleration pointers (every 256 bits).
 const SELECT_SAMPLE_SHIFT: usize = 8;
@@ -36,14 +40,58 @@ pub struct EliasFano {
     min_val: u64,
     max_val: u64,
     /// Tightly bit-packed lower `lower_bits` of each element (+1 zero padding word).
-    lower: Box<[u64]>,
+    lower: SharedSlice<u64>,
     /// Unary-coded upper bits: `len` ones and `(max_val >> lower_bits)` zeros (+1 padding word).
-    upper: Box<[u64]>,
+    upper: SharedSlice<u64>,
     /// Bit position of every `SELECT_SAMPLE_RATE`-th `1`-bit in `upper`.
-    select1_samples: Box<[u64]>,
+    select1_samples: SharedSlice<u64>,
     /// Bit position of every `SELECT_SAMPLE_RATE`-th `0`-bit in `upper`.
-    select0_samples: Box<[u64]>,
+    select0_samples: SharedSlice<u64>,
     use_bmi2: bool,
+}
+
+impl Mappable for EliasFano {
+    const KIND: [u8; 4] = *b"ELFA";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        for word in [
+            self.len as u64,
+            self.lower_bits as u64,
+            self.min_val,
+            self.max_val,
+        ] {
+            out.word(word);
+        }
+        for slice in [
+            &self.lower,
+            &self.upper,
+            &self.select1_samples,
+            &self.select0_samples,
+        ] {
+            out.slice(slice);
+        }
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let [len, lower_bits, min_val, max_val] =
+            [from.word()?, from.word()?, from.word()?, from.word()?];
+        let sizes = Self::section_words(len, lower_bits, max_val).ok_or(ImageError::BadHeader)?;
+        if min_val > max_val {
+            return Err(ImageError::BadHeader);
+        }
+        Ok(Self {
+            len: len as usize,
+            lower_bits: lower_bits as u32,
+            lower_mask: (1u64 << lower_bits) - 1,
+            min_val,
+            max_val,
+            lower: from.slice(sizes[0])?,
+            upper: from.slice(sizes[1])?,
+            select1_samples: from.slice(sizes[2])?,
+            select0_samples: from.slice(sizes[3])?,
+            use_bmi2: detect_bmi2(),
+        })
+    }
 }
 
 impl EliasFano {
@@ -53,10 +101,7 @@ impl EliasFano {
     /// Panics if `sorted` is not sorted in non-decreasing order.
     pub fn from_sorted(sorted: &[u64]) -> Self {
         let len = sorted.len();
-        #[cfg(target_arch = "x86_64")]
-        let use_bmi2 = std::arch::is_x86_feature_detected!("bmi2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_bmi2 = false;
+        let use_bmi2 = detect_bmi2();
 
         if len == 0 {
             return Self {
@@ -65,10 +110,10 @@ impl EliasFano {
                 lower_mask: 0,
                 min_val: 0,
                 max_val: 0,
-                lower: Box::new([]),
-                upper: Box::new([]),
-                select1_samples: Box::new([]),
-                select0_samples: Box::new([]),
+                lower: SharedSlice::empty(),
+                upper: SharedSlice::empty(),
+                select1_samples: SharedSlice::empty(),
+                select0_samples: SharedSlice::empty(),
                 use_bmi2,
             };
         }
@@ -161,10 +206,10 @@ impl EliasFano {
             lower_mask,
             min_val,
             max_val,
-            lower: lower.into_boxed_slice(),
-            upper: upper.into_boxed_slice(),
-            select1_samples: select1_samples.into_boxed_slice(),
-            select0_samples: select0_samples.into_boxed_slice(),
+            lower: lower.into(),
+            upper: upper.into(),
+            select1_samples: select1_samples.into(),
+            select0_samples: select0_samples.into(),
             use_bmi2,
         }
     }
@@ -179,7 +224,8 @@ impl EliasFano {
         self.len == 0
     }
 
-    /// Total heap memory footprint in bytes (lower bits + upper unary bits + select indexes).
+    /// Total footprint in bytes, on the heap or mapped (lower bits + upper unary bits + select
+    /// indexes).
     pub fn memory_bytes(&self) -> usize {
         (self.lower.len()
             + self.upper.len()
@@ -204,7 +250,8 @@ impl EliasFano {
             return None;
         }
         let pos = self.select1(index);
-        let hi = (pos - index) as u64;
+        // Wrapping, here and below, matters only for a damaged image.
+        let hi = pos.wrapping_sub(index) as u64;
         let lo = self.get_lower(index);
         Some((hi << self.lower_bits) | lo)
     }
@@ -227,21 +274,24 @@ impl EliasFano {
         let (mut pos, mut idx) = if hi_target == 0 {
             (0usize, 0usize)
         } else {
-            let p = self.select0(hi_target - 1) + 1;
-            (p, p - hi_target)
+            let p = self.select0(hi_target - 1).wrapping_add(1);
+            (p, p.wrapping_sub(hi_target))
         };
 
         // Scan forward through `1`-bits in `upper`.
         loop {
+            // Never taken on sound data: `target <= max_val`, so some element qualifies.
+            if idx >= self.len {
+                return None;
+            }
             pos = self.next_one_from(pos);
-            let hi = pos - idx;
+            let hi = pos.wrapping_sub(idx);
             let lo = self.get_lower(idx);
             if hi > hi_target || lo >= lo_target {
                 return Some((idx, ((hi as u64) << self.lower_bits) | lo));
             }
             idx += 1;
             pos += 1;
-            debug_assert!(idx < self.len);
         }
     }
 
@@ -263,7 +313,8 @@ impl EliasFano {
         let bit_pos = index * (self.lower_bits as usize);
         let w = bit_pos >> 6;
         let off = (bit_pos & 63) as u32;
-        // SAFETY: `lower` has +1 trailing padding word, so `w + 1 < lower.len()`.
+        // SAFETY: every caller checked `index < len`, and `lower` has +1 trailing padding word
+        // (`load` checks its size), so `w + 1 < lower.len()`.
         let mut v = unsafe { *self.lower.get_unchecked(w) } >> off;
         if off + self.lower_bits > 64 {
             v |= unsafe { *self.lower.get_unchecked(w + 1) } << (64 - off);
@@ -281,6 +332,29 @@ impl EliasFano {
         select_in_word_broadword(word, rank)
     }
 
+    /// Words in each section of a sequence with this header, or `None` if it cannot exist.
+    fn section_words(len: u64, lower_bits: u64, max_val: u64) -> Option<[usize; 4]> {
+        if len == 0 {
+            return (lower_bits == 0 && max_val == 0).then_some([0; 4]);
+        }
+        if lower_bits > 63 {
+            return None;
+        }
+        let zeros = (max_val >> lower_bits).checked_add(1)?;
+        let rate = SELECT_SAMPLE_RATE as u64;
+        let words = [
+            len.checked_mul(lower_bits)?.div_ceil(64) + 1,
+            len.checked_add(zeros)?.div_ceil(64) + 1,
+            len.div_ceil(rate),
+            zeros.div_ceil(rate),
+        ];
+        // Also keeps every bit position within `usize`.
+        words
+            .iter()
+            .all(|&w| w <= usize::MAX as u64 / 64)
+            .then(|| words.map(|w| w as usize))
+    }
+
     /// Return the bit position of the `rank`-th `1`-bit (0-indexed) in `self.upper`.
     #[inline]
     fn select1(&self, rank: usize) -> usize {
@@ -293,7 +367,7 @@ impl EliasFano {
         let mut w_idx = start_bit >> 6;
         let bit_off = start_bit & 63;
         // Mask out bits strictly before `start_bit` so `start_bit` is rank 0 in this window.
-        let mut word = unsafe { *self.upper.get_unchecked(w_idx) } & (!0u64 << bit_off);
+        let mut word = self.upper[w_idx] & (!0u64 << bit_off);
         loop {
             let pop = word.count_ones() as usize;
             if rem < pop {
@@ -301,7 +375,7 @@ impl EliasFano {
             }
             rem -= pop;
             w_idx += 1;
-            word = unsafe { *self.upper.get_unchecked(w_idx) };
+            word = self.upper[w_idx];
         }
     }
 
@@ -316,7 +390,7 @@ impl EliasFano {
         }
         let mut w_idx = start_bit >> 6;
         let bit_off = start_bit & 63;
-        let mut inv = (!unsafe { *self.upper.get_unchecked(w_idx) }) & (!0u64 << bit_off);
+        let mut inv = (!self.upper[w_idx]) & (!0u64 << bit_off);
         loop {
             let pop = inv.count_ones() as usize;
             if rem < pop {
@@ -324,7 +398,7 @@ impl EliasFano {
             }
             rem -= pop;
             w_idx += 1;
-            inv = !unsafe { *self.upper.get_unchecked(w_idx) };
+            inv = !self.upper[w_idx];
         }
     }
 
@@ -333,13 +407,21 @@ impl EliasFano {
     fn next_one_from(&self, pos: usize) -> usize {
         let mut w_idx = pos >> 6;
         let bit_off = pos & 63;
-        let mut word = unsafe { *self.upper.get_unchecked(w_idx) } & (!0u64 << bit_off);
+        let mut word = self.upper[w_idx] & (!0u64 << bit_off);
         while word == 0 {
             w_idx += 1;
-            word = unsafe { *self.upper.get_unchecked(w_idx) };
+            word = self.upper[w_idx];
         }
         (w_idx << 6) + word.trailing_zeros() as usize
     }
+}
+
+#[inline]
+fn detect_bmi2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("bmi2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 /// Streaming forward iterator over an [`EliasFano`] sequence.
@@ -358,7 +440,7 @@ impl Iterator for Iter<'_> {
             return None;
         }
         let p = self.ef.next_one_from(self.pos);
-        let hi = (p - self.idx) as u64;
+        let hi = p.wrapping_sub(self.idx) as u64;
         let lo = self.ef.get_lower(self.idx);
         self.idx += 1;
         self.pos = p + 1;

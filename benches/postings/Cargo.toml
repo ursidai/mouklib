@@ -1,0 +1,28 @@
+# A package of its own: it needs a C++ compiler, Boost, and code and data fetched by `fetch.sh`.
+#
+#     ./fetch.sh DIR
+#     export POSTINGS_DIR=DIR
+#     cargo run --release --bin index      # tokenize, invert, reorder: about 10 GB of memory
+#     cargo run --release -- natural       # or: clustered
+[package]
+name = "mouklib-postings-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+default-run = "mouklib-postings-bench"
+
+[workspace]
+
+[dependencies]
+mouklib = { path = "../.." }
+croaring = "2.9.1"
+croaring-sys = "5"
+roaring = "0.12.0"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

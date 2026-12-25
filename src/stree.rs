@@ -14,8 +14,12 @@
 //!   (`vmovdqa32` + `vpcmpud` + `popcnt`) with **zero branches**.
 //! - Handles ALL edge cases natively: empty trees, duplicates, `u32::MAX` / `u64::MAX`,
 //!   and out-of-range queries (`lower_bound` matches `slice::partition_point(|&k| k < target)`).
+//! - [`STreeU32`] and [`STreeU64`] can be written as [images](crate::image) and queried in place
+//!   from a memory-mapped file. [`STreeMapU32`] holds arbitrary Rust values and stays on the heap;
+//!   to map one, store the values in your own file, indexed by [`STreeU32::lower_bound`].
 
 use crate::amac::{AmacJob, DEFAULT_LANES, Step, run_amac_into};
+use crate::image::{ImageError, Load, Mappable, Pod, SharedSlice, Store};
 use crate::prefetch::prefetch_read_l1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +45,69 @@ fn detect_backend() -> SimdBackend {
     SimdBackend::Scalar
 }
 
+/// First block of every level, root first, and the total number of blocks.
+fn levels(len: usize, width: usize) -> (Vec<usize>, usize) {
+    let mut counts = Vec::new();
+    let mut n = len;
+    while n > 0 {
+        n = n.div_ceil(width);
+        counts.push(n);
+        if n == 1 {
+            break;
+        }
+    }
+    let mut total = 0;
+    let offsets = counts.iter().rev().map(|c| (total, total += c).0).collect();
+    (offsets, total)
+}
+
+/// Block `i` of a descent. A heap-built tree routes every key to an existing block, so the check is
+/// skipped; the routing keys of an image may be damaged, so there it is made (`CHECK`).
+///
+/// # Safety
+/// Without `CHECK`, `i` must be in bounds.
+#[inline(always)]
+unsafe fn block<const CHECK: bool, T>(blocks: &[T], i: usize) -> &T {
+    // SAFETY: guaranteed by the caller.
+    if CHECK {
+        &blocks[i]
+    } else {
+        unsafe { blocks.get_unchecked(i) }
+    }
+}
+
+macro_rules! impl_mappable {
+    ($tree:ident, $width:expr, $kind:expr) => {
+        impl Mappable for $tree {
+            const KIND: [u8; 4] = *$kind;
+
+            fn store<'a>(&'a self, out: &mut Store<'a>) {
+                out.word(self.len as u64);
+                out.slice(&self.blocks);
+            }
+
+            fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+                let len = from.size()?;
+                // Rules out lengths whose size in bytes would overflow.
+                if len > isize::MAX as usize / 16 {
+                    return Err(ImageError::BadHeader);
+                }
+                let (level_offsets, count) = levels(len, $width);
+                let blocks = from.slice(count)?;
+                Ok(Self {
+                    blocks,
+                    level_offsets,
+                    len,
+                    backend: detect_backend(),
+                    mapped: true,
+                })
+            }
+        }
+    };
+}
+impl_mappable!(STreeU32, B32, b"ST32");
+impl_mappable!(STreeU64, B64, b"ST64");
+
 // ============================================================================
 // STreeU32: 16-way 64-byte Cache-Line SIMD Static B+ Tree
 // ============================================================================
@@ -50,6 +117,8 @@ const B32: usize = 16;
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct BlockU32([u32; B32]);
+// SAFETY: integers filling the whole 64 bytes, so there is no padding.
+unsafe impl Pod for BlockU32 {}
 
 /// Cache-line-aligned 16-way SIMD Static B+ Tree over sorted `u32` keys.
 ///
@@ -70,10 +139,12 @@ struct BlockU32([u32; B32]);
 /// ```
 #[derive(Clone)]
 pub struct STreeU32 {
-    blocks: Box<[BlockU32]>,
+    blocks: SharedSlice<BlockU32>,
     level_offsets: Vec<usize>,
     len: usize,
     backend: SimdBackend,
+    /// Whether the blocks come from an image, so that they may be damaged.
+    mapped: bool,
 }
 
 impl STreeU32 {
@@ -90,37 +161,26 @@ impl STreeU32 {
         let backend = detect_backend();
         if len == 0 {
             return Self {
-                blocks: Box::new([]),
+                blocks: SharedSlice::empty(),
                 level_offsets: Vec::new(),
                 len: 0,
                 backend,
+                mapped: false,
             };
         }
 
-        // Compute block counts bottom-up: leaf level first, stopping at single root block.
-        let mut counts_bottom_up = Vec::new();
-        let mut n = len.div_ceil(B32);
-        counts_bottom_up.push(n);
-        while n > 1 {
-            n = n.div_ceil(B32);
-            counts_bottom_up.push(n);
-        }
+        // Root first, so that the hottest levels share the front of the allocation.
+        let (level_offsets, total_blocks) = levels(len, B32);
+        let height = level_offsets.len();
+        let count = |lvl: usize| {
+            level_offsets.get(lvl + 1).copied().unwrap_or(total_blocks) - level_offsets[lvl]
+        };
 
-        // Reverse for top-down layout (root at index 0 -> hottest in L1 cache).
-        counts_bottom_up.reverse();
-        let height = counts_bottom_up.len();
-        let mut level_offsets = Vec::with_capacity(height);
-        let mut total_blocks = 0usize;
-        for &c in &counts_bottom_up {
-            level_offsets.push(total_blocks);
-            total_blocks += c;
-        }
-
-        let mut blocks = vec![BlockU32([u32::MAX; B32]); total_blocks].into_boxed_slice();
+        let mut blocks = vec![BlockU32([u32::MAX; B32]); total_blocks];
 
         // Populate leaf level.
         let leaf_offset = level_offsets[height - 1];
-        let leaf_count = counts_bottom_up[height - 1];
+        let leaf_count = count(height - 1);
         let mut child_maxes = Vec::with_capacity(leaf_count);
         for b in 0..leaf_count {
             let start = b * B32;
@@ -135,8 +195,8 @@ impl STreeU32 {
         // `count(r_j < x)` is strictly in `0..B32` at every internal node visited!
         for lvl in (0..height - 1).rev() {
             let parent_offset = level_offsets[lvl];
-            let parent_count = counts_bottom_up[lvl];
-            let child_count = counts_bottom_up[lvl + 1];
+            let parent_count = count(lvl);
+            let child_count = count(lvl + 1);
             let mut next_maxes = Vec::with_capacity(parent_count);
 
             for p in 0..parent_count {
@@ -157,10 +217,11 @@ impl STreeU32 {
         }
 
         Self {
-            blocks,
+            blocks: blocks.into(),
             level_offsets,
             len,
             backend,
+            mapped: false,
         }
     }
 
@@ -201,12 +262,25 @@ impl STreeU32 {
         if self.len == 0 {
             return 0;
         }
+        // SAFETY: `detect_backend` checked the CPU, and only heap-built trees skip `CHECK`.
         match self.backend {
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx512 => unsafe { self.lower_bound_avx512(target) },
+            SimdBackend::Avx512 => unsafe {
+                if !self.mapped {
+                    self.lower_bound_avx512::<false>(target)
+                } else {
+                    self.lower_bound_avx512::<true>(target)
+                }
+            },
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx2 => unsafe { self.lower_bound_avx2(target) },
-            SimdBackend::Scalar => self.lower_bound_scalar(target),
+            SimdBackend::Avx2 => unsafe {
+                if !self.mapped {
+                    self.lower_bound_avx2::<false>(target)
+                } else {
+                    self.lower_bound_avx2::<true>(target)
+                }
+            },
+            SimdBackend::Scalar => unsafe { self.lower_bound_scalar::<true>(target) },
         }
     }
 
@@ -225,12 +299,25 @@ impl STreeU32 {
             out.fill(0);
             return;
         }
+        // SAFETY: `detect_backend` checked the CPU, and only heap-built trees skip `CHECK`.
         match self.backend {
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx512 => unsafe { self.batch_avx512(queries, out) },
+            SimdBackend::Avx512 => unsafe {
+                if !self.mapped {
+                    self.batch_avx512::<false>(queries, out)
+                } else {
+                    self.batch_avx512::<true>(queries, out)
+                }
+            },
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx2 => unsafe { self.batch_avx2(queries, out) },
-            SimdBackend::Scalar => self.batch_scalar(queries, out),
+            SimdBackend::Avx2 => unsafe {
+                if !self.mapped {
+                    self.batch_avx2::<false>(queries, out)
+                } else {
+                    self.batch_avx2::<true>(queries, out)
+                }
+            },
+            SimdBackend::Scalar => unsafe { self.batch_scalar::<true>(queries, out) },
         }
     }
 
@@ -242,56 +329,54 @@ impl STreeU32 {
     }
 
     #[inline]
-    fn lower_bound_scalar(&self, target: u32) -> usize {
+    unsafe fn lower_bound_scalar<const CHECK: bool>(&self, target: u32) -> usize {
         let height = self.level_offsets.len();
         let mut k = 0usize;
         for &off in &self.level_offsets[..height - 1] {
-            // SAFETY: `off + k < self.blocks.len()` by tree invariant.
-            let blk = unsafe { self.blocks.get_unchecked(off + k) };
+            let blk = unsafe { block::<CHECK, _>(&self.blocks, off + k) };
             let c = count_lt_u32_scalar(&blk.0, target);
             k = (k << 4) + c;
         }
         let leaf_off = self.level_offsets[height - 1];
-        // SAFETY: `leaf_off + k < self.blocks.len()`.
-        let leaf = unsafe { self.blocks.get_unchecked(leaf_off + k) };
+        let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + k) };
         let c = count_lt_u32_scalar(&leaf.0, target);
         ((k << 4) + c).min(self.len)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn lower_bound_avx2(&self, target: u32) -> usize {
+    unsafe fn lower_bound_avx2<const CHECK: bool>(&self, target: u32) -> usize {
         let height = self.level_offsets.len();
         let mut k = 0usize;
         for &off in &self.level_offsets[..height - 1] {
-            let blk = unsafe { self.blocks.get_unchecked(off + k) };
+            let blk = unsafe { block::<CHECK, _>(&self.blocks, off + k) };
             let c = unsafe { count_lt_u32_avx2(&blk.0, target) };
             k = (k << 4) + c;
         }
         let leaf_off = self.level_offsets[height - 1];
-        let leaf = unsafe { self.blocks.get_unchecked(leaf_off + k) };
+        let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + k) };
         let c = unsafe { count_lt_u32_avx2(&leaf.0, target) };
         ((k << 4) + c).min(self.len)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
-    unsafe fn lower_bound_avx512(&self, target: u32) -> usize {
+    unsafe fn lower_bound_avx512<const CHECK: bool>(&self, target: u32) -> usize {
         let height = self.level_offsets.len();
         let mut k = 0usize;
         for &off in &self.level_offsets[..height - 1] {
-            let blk = unsafe { self.blocks.get_unchecked(off + k) };
+            let blk = unsafe { block::<CHECK, _>(&self.blocks, off + k) };
             let c = unsafe { count_lt_u32_avx512(&blk.0, target) };
             k = (k << 4) + c;
         }
         let leaf_off = self.level_offsets[height - 1];
-        let leaf = unsafe { self.blocks.get_unchecked(leaf_off + k) };
+        let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + k) };
         let c = unsafe { count_lt_u32_avx512(&leaf.0, target) };
         ((k << 4) + c).min(self.len)
     }
 
-    fn batch_scalar(&self, queries: &[u32], out: &mut [usize]) {
-        run_amac_into::<DEFAULT_LANES, _, _, _>(queries, out, |&q| STree32AmacJob {
+    unsafe fn batch_scalar<const CHECK: bool>(&self, queries: &[u32], out: &mut [usize]) {
+        run_amac_into::<DEFAULT_LANES, _, _, _>(queries, out, |&q| STree32AmacJob::<CHECK, _> {
             blocks: &self.blocks,
             offsets: &self.level_offsets,
             len: self.len,
@@ -304,12 +389,12 @@ impl STreeU32 {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn batch_avx2(&self, queries: &[u32], out: &mut [usize]) {
+    unsafe fn batch_avx2<const CHECK: bool>(&self, queries: &[u32], out: &mut [usize]) {
         #[inline(always)]
         fn wrapper(arr: &[u32; B32], target: u32) -> usize {
             unsafe { count_lt_u32_avx2(arr, target) }
         }
-        run_amac_into::<DEFAULT_LANES, _, _, _>(queries, out, |&q| STree32AmacJob {
+        run_amac_into::<DEFAULT_LANES, _, _, _>(queries, out, |&q| STree32AmacJob::<CHECK, _> {
             blocks: &self.blocks,
             offsets: &self.level_offsets,
             len: self.len,
@@ -322,7 +407,7 @@ impl STreeU32 {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
-    unsafe fn batch_avx512(&self, queries: &[u32], out: &mut [usize]) {
+    unsafe fn batch_avx512<const CHECK: bool>(&self, queries: &[u32], out: &mut [usize]) {
         // Direct specialized 16-lane interleaved descent compiled with native AVX-512!
         let height = self.level_offsets.len();
         if height <= 1 {
@@ -342,29 +427,30 @@ impl STreeU32 {
                 let off = self.level_offsets[lvl];
                 let next_off = self.level_offsets[lvl + 1];
                 for j in 0..W {
-                    let blk = unsafe { self.blocks.get_unchecked(off + ks[j]) };
+                    let blk = unsafe { block::<CHECK, _>(&self.blocks, off + ks[j]) };
                     let c = unsafe { count_lt_u32_avx512(&blk.0, qs[j]) };
                     let next_k = (ks[j] << 4) + c;
                     ks[j] = next_k;
-                    prefetch_read_l1(unsafe { self.blocks.as_ptr().add(next_off + next_k) });
+                    prefetch_read_l1(self.blocks.as_ptr().wrapping_add(next_off + next_k));
                 }
             }
             let leaf_off = self.level_offsets[height - 1];
             for j in 0..W {
-                let leaf = unsafe { self.blocks.get_unchecked(leaf_off + ks[j]) };
+                let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + ks[j]) };
                 let c = unsafe { count_lt_u32_avx512(&leaf.0, qs[j]) };
                 out[i + j] = ((ks[j] << 4) + c).min(self.len);
             }
             i += W;
         }
         while i < n {
-            out[i] = unsafe { self.lower_bound_avx512(queries[i]) };
+            out[i] = unsafe { self.lower_bound_avx512::<CHECK>(queries[i]) };
             i += 1;
         }
     }
 }
 
-struct STree32AmacJob<'a, F: Fn(&[u32; B32], u32) -> usize> {
+/// Without `CHECK`, `blocks` must be a heap-built tree.
+struct STree32AmacJob<'a, const CHECK: bool, F: Fn(&[u32; B32], u32) -> usize> {
     blocks: &'a [BlockU32],
     offsets: &'a [usize],
     len: usize,
@@ -374,14 +460,14 @@ struct STree32AmacJob<'a, F: Fn(&[u32; B32], u32) -> usize> {
     count_fn: F,
 }
 
-impl<F: Fn(&[u32; B32], u32) -> usize> AmacJob for STree32AmacJob<'_, F> {
+impl<const CHECK: bool, F: Fn(&[u32; B32], u32) -> usize> AmacJob for STree32AmacJob<'_, CHECK, F> {
     type Output = usize;
 
     #[inline(always)]
     fn step(&mut self) -> Step<usize> {
         let height = self.offsets.len();
         let off = self.offsets[self.lvl];
-        let blk = unsafe { self.blocks.get_unchecked(off + self.k) };
+        let blk = unsafe { block::<CHECK, _>(self.blocks, off + self.k) };
         let c = (self.count_fn)(&blk.0, self.target);
         let next_k = (self.k << 4) + c;
         if self.lvl + 1 == height {
@@ -390,7 +476,7 @@ impl<F: Fn(&[u32; B32], u32) -> usize> AmacJob for STree32AmacJob<'_, F> {
         self.lvl += 1;
         self.k = next_k;
         let next_off = self.offsets[self.lvl];
-        prefetch_read_l1(unsafe { self.blocks.as_ptr().add(next_off + self.k) });
+        prefetch_read_l1(self.blocks.as_ptr().wrapping_add(next_off + self.k));
         Step::Pending
     }
 }
@@ -448,14 +534,18 @@ const B64: usize = 8;
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct BlockU64([u64; B64]);
+// SAFETY: integers filling the whole 64 bytes, so there is no padding.
+unsafe impl Pod for BlockU64 {}
 
 /// Cache-line-aligned 8-way SIMD Static B+ Tree over sorted `u64` keys.
 #[derive(Clone)]
 pub struct STreeU64 {
-    blocks: Box<[BlockU64]>,
+    blocks: SharedSlice<BlockU64>,
     level_offsets: Vec<usize>,
     len: usize,
     backend: SimdBackend,
+    /// Whether the blocks come from an image, so that they may be damaged.
+    mapped: bool,
 }
 
 impl STreeU64 {
@@ -469,34 +559,25 @@ impl STreeU64 {
         let backend = detect_backend();
         if len == 0 {
             return Self {
-                blocks: Box::new([]),
+                blocks: SharedSlice::empty(),
                 level_offsets: Vec::new(),
                 len: 0,
                 backend,
+                mapped: false,
             };
         }
 
-        let mut counts_bottom_up = Vec::new();
-        let mut n = len.div_ceil(B64);
-        counts_bottom_up.push(n);
-        while n > 1 {
-            n = n.div_ceil(B64);
-            counts_bottom_up.push(n);
-        }
+        // Root first, so that the hottest levels share the front of the allocation.
+        let (level_offsets, total_blocks) = levels(len, B64);
+        let height = level_offsets.len();
+        let count = |lvl: usize| {
+            level_offsets.get(lvl + 1).copied().unwrap_or(total_blocks) - level_offsets[lvl]
+        };
 
-        counts_bottom_up.reverse();
-        let height = counts_bottom_up.len();
-        let mut level_offsets = Vec::with_capacity(height);
-        let mut total_blocks = 0usize;
-        for &c in &counts_bottom_up {
-            level_offsets.push(total_blocks);
-            total_blocks += c;
-        }
-
-        let mut blocks = vec![BlockU64([u64::MAX; B64]); total_blocks].into_boxed_slice();
+        let mut blocks = vec![BlockU64([u64::MAX; B64]); total_blocks];
 
         let leaf_offset = level_offsets[height - 1];
-        let leaf_count = counts_bottom_up[height - 1];
+        let leaf_count = count(height - 1);
         let mut child_maxes = Vec::with_capacity(leaf_count);
         for b in 0..leaf_count {
             let start = b * B64;
@@ -508,8 +589,8 @@ impl STreeU64 {
 
         for lvl in (0..height - 1).rev() {
             let parent_offset = level_offsets[lvl];
-            let parent_count = counts_bottom_up[lvl];
-            let child_count = counts_bottom_up[lvl + 1];
+            let parent_count = count(lvl);
+            let child_count = count(lvl + 1);
             let mut next_maxes = Vec::with_capacity(parent_count);
 
             for p in 0..parent_count {
@@ -530,10 +611,11 @@ impl STreeU64 {
         }
 
         Self {
-            blocks,
+            blocks: blocks.into(),
             level_offsets,
             len,
             backend,
+            mapped: false,
         }
     }
 
@@ -566,12 +648,25 @@ impl STreeU64 {
         if self.len == 0 {
             return 0;
         }
+        // SAFETY: `detect_backend` checked the CPU, and only heap-built trees skip `CHECK`.
         match self.backend {
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx512 => unsafe { self.lower_bound_avx512(target) },
+            SimdBackend::Avx512 => unsafe {
+                if !self.mapped {
+                    self.lower_bound_avx512::<false>(target)
+                } else {
+                    self.lower_bound_avx512::<true>(target)
+                }
+            },
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx2 => unsafe { self.lower_bound_avx2(target) },
-            SimdBackend::Scalar => self.lower_bound_scalar(target),
+            SimdBackend::Avx2 => unsafe {
+                if !self.mapped {
+                    self.lower_bound_avx2::<false>(target)
+                } else {
+                    self.lower_bound_avx2::<true>(target)
+                }
+            },
+            SimdBackend::Scalar => unsafe { self.lower_bound_scalar::<true>(target) },
         }
     }
 
@@ -587,14 +682,27 @@ impl STreeU64 {
             out.fill(0);
             return;
         }
+        // SAFETY: `detect_backend` checked the CPU, and only heap-built trees skip `CHECK`.
         match self.backend {
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx512 => unsafe { self.batch_avx512(queries, out) },
+            SimdBackend::Avx512 => unsafe {
+                if !self.mapped {
+                    self.batch_avx512::<false>(queries, out)
+                } else {
+                    self.batch_avx512::<true>(queries, out)
+                }
+            },
             #[cfg(target_arch = "x86_64")]
-            SimdBackend::Avx2 => unsafe { self.batch_avx2(queries, out) },
+            SimdBackend::Avx2 => unsafe {
+                if !self.mapped {
+                    self.batch_avx2::<false>(queries, out)
+                } else {
+                    self.batch_avx2::<true>(queries, out)
+                }
+            },
             SimdBackend::Scalar => {
                 for (q, o) in queries.iter().zip(out.iter_mut()) {
-                    *o = self.lower_bound_scalar(*q);
+                    *o = unsafe { self.lower_bound_scalar::<true>(*q) };
                 }
             }
         }
@@ -607,55 +715,55 @@ impl STreeU64 {
     }
 
     #[inline]
-    fn lower_bound_scalar(&self, target: u64) -> usize {
+    unsafe fn lower_bound_scalar<const CHECK: bool>(&self, target: u64) -> usize {
         let height = self.level_offsets.len();
         let mut k = 0usize;
         for &off in &self.level_offsets[..height - 1] {
-            let blk = unsafe { self.blocks.get_unchecked(off + k) };
+            let blk = unsafe { block::<CHECK, _>(&self.blocks, off + k) };
             let c = count_lt_u64_scalar(&blk.0, target);
             k = (k << 3) + c;
         }
         let leaf_off = self.level_offsets[height - 1];
-        let leaf = unsafe { self.blocks.get_unchecked(leaf_off + k) };
+        let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + k) };
         let c = count_lt_u64_scalar(&leaf.0, target);
         ((k << 3) + c).min(self.len)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn lower_bound_avx2(&self, target: u64) -> usize {
+    unsafe fn lower_bound_avx2<const CHECK: bool>(&self, target: u64) -> usize {
         let height = self.level_offsets.len();
         let mut k = 0usize;
         for &off in &self.level_offsets[..height - 1] {
-            let blk = unsafe { self.blocks.get_unchecked(off + k) };
+            let blk = unsafe { block::<CHECK, _>(&self.blocks, off + k) };
             let c = unsafe { count_lt_u64_avx2(&blk.0, target) };
             k = (k << 3) + c;
         }
         let leaf_off = self.level_offsets[height - 1];
-        let leaf = unsafe { self.blocks.get_unchecked(leaf_off + k) };
+        let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + k) };
         let c = unsafe { count_lt_u64_avx2(&leaf.0, target) };
         ((k << 3) + c).min(self.len)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
-    unsafe fn lower_bound_avx512(&self, target: u64) -> usize {
+    unsafe fn lower_bound_avx512<const CHECK: bool>(&self, target: u64) -> usize {
         let height = self.level_offsets.len();
         let mut k = 0usize;
         for &off in &self.level_offsets[..height - 1] {
-            let blk = unsafe { self.blocks.get_unchecked(off + k) };
+            let blk = unsafe { block::<CHECK, _>(&self.blocks, off + k) };
             let c = unsafe { count_lt_u64_avx512(&blk.0, target) };
             k = (k << 3) + c;
         }
         let leaf_off = self.level_offsets[height - 1];
-        let leaf = unsafe { self.blocks.get_unchecked(leaf_off + k) };
+        let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + k) };
         let c = unsafe { count_lt_u64_avx512(&leaf.0, target) };
         ((k << 3) + c).min(self.len)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn batch_avx2(&self, queries: &[u64], out: &mut [usize]) {
+    unsafe fn batch_avx2<const CHECK: bool>(&self, queries: &[u64], out: &mut [usize]) {
         let height = self.level_offsets.len();
         let n = queries.len();
         let mut i = 0usize;
@@ -667,30 +775,30 @@ impl STreeU64 {
                 let off = self.level_offsets[lvl];
                 let next_off = self.level_offsets[lvl + 1];
                 for j in 0..W {
-                    let blk = unsafe { self.blocks.get_unchecked(off + ks[j]) };
+                    let blk = unsafe { block::<CHECK, _>(&self.blocks, off + ks[j]) };
                     let c = unsafe { count_lt_u64_avx2(&blk.0, qs[j]) };
                     let next_k = (ks[j] << 3) + c;
                     ks[j] = next_k;
-                    prefetch_read_l1(unsafe { self.blocks.as_ptr().add(next_off + next_k) });
+                    prefetch_read_l1(self.blocks.as_ptr().wrapping_add(next_off + next_k));
                 }
             }
             let leaf_off = self.level_offsets[height - 1];
             for j in 0..W {
-                let leaf = unsafe { self.blocks.get_unchecked(leaf_off + ks[j]) };
+                let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + ks[j]) };
                 let c = unsafe { count_lt_u64_avx2(&leaf.0, qs[j]) };
                 out[i + j] = ((ks[j] << 3) + c).min(self.len);
             }
             i += W;
         }
         while i < n {
-            out[i] = unsafe { self.lower_bound_avx2(queries[i]) };
+            out[i] = unsafe { self.lower_bound_avx2::<CHECK>(queries[i]) };
             i += 1;
         }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f")]
-    unsafe fn batch_avx512(&self, queries: &[u64], out: &mut [usize]) {
+    unsafe fn batch_avx512<const CHECK: bool>(&self, queries: &[u64], out: &mut [usize]) {
         let height = self.level_offsets.len();
         let n = queries.len();
         let mut i = 0usize;
@@ -702,23 +810,23 @@ impl STreeU64 {
                 let off = self.level_offsets[lvl];
                 let next_off = self.level_offsets[lvl + 1];
                 for j in 0..W {
-                    let blk = unsafe { self.blocks.get_unchecked(off + ks[j]) };
+                    let blk = unsafe { block::<CHECK, _>(&self.blocks, off + ks[j]) };
                     let c = unsafe { count_lt_u64_avx512(&blk.0, qs[j]) };
                     let next_k = (ks[j] << 3) + c;
                     ks[j] = next_k;
-                    prefetch_read_l1(unsafe { self.blocks.as_ptr().add(next_off + next_k) });
+                    prefetch_read_l1(self.blocks.as_ptr().wrapping_add(next_off + next_k));
                 }
             }
             let leaf_off = self.level_offsets[height - 1];
             for j in 0..W {
-                let leaf = unsafe { self.blocks.get_unchecked(leaf_off + ks[j]) };
+                let leaf = unsafe { block::<CHECK, _>(&self.blocks, leaf_off + ks[j]) };
                 let c = unsafe { count_lt_u64_avx512(&leaf.0, qs[j]) };
                 out[i + j] = ((ks[j] << 3) + c).min(self.len);
             }
             i += W;
         }
         while i < n {
-            out[i] = unsafe { self.lower_bound_avx512(queries[i]) };
+            out[i] = unsafe { self.lower_bound_avx512::<CHECK>(queries[i]) };
             i += 1;
         }
     }

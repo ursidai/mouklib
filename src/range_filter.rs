@@ -46,6 +46,7 @@
 use crate::elias_fano::EliasFano;
 use crate::f14::F14ValueMap;
 use crate::hash::mix64;
+use crate::image::{ImageError, Load, Mappable, Store};
 
 /// Pack the first up to 8 bytes of a byte slice into a big-endian order-preserving `u64`
 /// for range-filtering string/path prefixes (`ListObjectsV2`, POSIX `readdir`).
@@ -105,6 +106,34 @@ pub struct GrafiteFilter {
     seed: u64,
     num_keys: usize,
     bits_per_key_target: u32,
+}
+
+impl Mappable for GrafiteFilter {
+    const KIND: [u8; 4] = *b"GRAF";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        out.word(self.num_keys as u64);
+        out.word(self.seed);
+        out.word(self.universe_bits as u64 | (self.bits_per_key_target as u64) << 32);
+        out.nested(&self.ef);
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let (num_keys, seed, bits) = (from.size()?, from.word()?, from.word()?);
+        let (universe_bits, bits_per_key_target) = (bits as u32, (bits >> 32) as u32);
+        if universe_bits > 63 {
+            return Err(ImageError::BadHeader);
+        }
+        let mask = (1 << universe_bits) - 1;
+        Ok(Self {
+            ef: from.nested()?,
+            universe_bits,
+            mask,
+            seed,
+            num_keys,
+            bits_per_key_target,
+        })
+    }
 }
 
 impl GrafiteFilter {

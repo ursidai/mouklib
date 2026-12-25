@@ -26,6 +26,8 @@
 //! assert!(counts[2] > 6_500 && counts[2] < 7_500);
 //! ```
 
+use crate::image::{ImageError, Load, Mappable, Pod, SharedSlice, Store};
+
 /// Compact 8-byte fused alias slot (2× smaller than separate `(f64, usize)` arrays!).
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -37,6 +39,8 @@ struct AliasSlot {
 }
 
 const _: () = assert!(core::mem::size_of::<AliasSlot>() == 8);
+// SAFETY: two `u32`s without padding.
+unsafe impl Pod for AliasSlot {}
 
 /// Walker–Vose exact discrete weighted sampler ($O(n)$ build, branchless $O(1)$ sample).
 ///
@@ -46,7 +50,27 @@ const _: () = assert!(core::mem::size_of::<AliasSlot>() == 8);
 ///   than CDF binary search)** independent of the number of outcomes $n$.
 #[derive(Clone, Debug)]
 pub struct AliasTable {
-    slots: Box<[AliasSlot]>,
+    slots: SharedSlice<AliasSlot>,
+}
+
+impl Mappable for AliasTable {
+    const KIND: [u8; 4] = *b"ALIA";
+
+    fn store<'a>(&'a self, out: &mut Store<'a>) {
+        out.word(self.slots.len() as u64);
+        out.slice(&self.slots);
+    }
+
+    fn load(from: &mut Load<'_>) -> Result<Self, ImageError> {
+        let len = from.size()?;
+        // `sample_u64` relies on both bounds.
+        if len == 0 || len > u32::MAX as usize {
+            return Err(ImageError::BadHeader);
+        }
+        Ok(Self {
+            slots: from.slice(len)?,
+        })
+    }
 }
 
 impl AliasTable {
@@ -117,7 +141,7 @@ impl AliasTable {
         }
 
         Self {
-            slots: slots.into_boxed_slice(),
+            slots: slots.into(),
         }
     }
 
