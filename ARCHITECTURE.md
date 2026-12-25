@@ -193,3 +193,19 @@ Implements Farach-Colton, Krapivin & Kuszmaul's non-reordering open addressing:
   - A wrapper over `F14VectorMap` without `unsafe`. It is a type of its own because order must be a guarantee: no method, `Debug` and the order of `retain`'s questions included, shows the order swap-removes leave behind.
   - A flag records whether the dense entries happen to ascend. Appending greater keys and removing the greatest keep it, `sort()` restores it (sorting `u32` places, then moving each entry about once). While it holds, iteration is a slice scan; otherwise it sorts references.
 - **`F14VectorMap::warm`** goes over 16 keys in three passes: ask for both lines of each index chunk, match tags and ask for all lines of the entry (up to 8), then verify and hand the entry to the caller, who can ask for what it points to. Groups shorter than 16 overlap as well. For the same reason single lookups in `F14VectorMap` now ask for the second line of the 80-byte chunk before reading the first (**6 % faster** at 1M entries of 256 B).
+
+---
+
+## 15. Visibility & Closeness Levels in Crowds (`crowd`, provisional)
+
+- **Numbers that every CPU agrees on:** positions are rounded once to a lattice of 1/64; everything after that is integer arithmetic. Someone is ranked by the key `distance² << 32 | slot`, which is unique, so "the `k` nearest" is one set and one order whatever finds it. A coordinate that is not finite makes the slot absent.
+- **Scan in slot order (`kernels::scan`):**
+  - Coordinates are kept modulo 2^16 as `[x, z]` and `[y, 0]` pairs: `vpsubw`, `vpmaddwd` and one addition give 16 squared distances from two cache lines. A difference that wraps comes out beyond every radius as long as everyone lies within 768 units of each other (`MAX_FLAT`); if not, the blocks below are used.
+  - Comparisons against `show` and `keep` are the bitmap, `show | keep & seen`. No list is made of those in range, which in a dense crowd is nearly everyone.
+  - The masks go to memory as `u16` and come back as whole lines, 8 lines later: a load that covers several stores still in the store buffer has to wait for them.
+  - The third comparison writes out keys below a *hint*, 1.5 times the squared distance of the farthest ranked slot at the last look. Too few keys mean that the visible slots are measured again. The hint decides the time only.
+- **Blocks (`Crowd::lay_blocks`):** those present, sorted along a Hilbert curve and cut into runs of 16 with bounding boxes. A look tests 16 boxes at a time and measures the blocks in reach. That finds the same keys in another order, so the ranking step hides the difference. Used with a limit on the number visible, and without one when few are in reach; a dense crowd without a limit is several times faster to scan.
+- **Ranking (`split`, `sort`):** quickselect with `vpcompressq` partitions, and pivots interpolated from the wanted rank, because squared distances in an evenly crowded plane are evenly spread. After six rounds the standard library's selection takes over. Runs of up to 32 keys are sorted by counting the smaller ones. AVX2 and portable code use the standard library throughout.
+- **One bitmap and a list per viewer (`Sight`):** levels follow from the place in the list of the nearest, so only the last level needs a bitmap. With one bitmap per level instead, 2,500 viewers of 10,000 slots take 19 MB, which no L2 holds.
+- **Alternatives measured:** a point grid with exact distances, selection and sorted lists; columns, full sorts and bitmaps; pairs and hash sets; and for ranks alone a histogram over distances and a radix sort. All are in `benches/crowd.rs`.
+- **`unsafe`:** calls into `#[target_feature]` code, whose only key is a `Cpu` made by detection; unaligned loads and stores of whole arrays; and the view of 64-byte aligned lines as `u64` words. No index into a buffer is unchecked.

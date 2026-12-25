@@ -2,7 +2,7 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **38 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **39 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + AVX-512 VBMI + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
 - **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` / `# Where to Use What` guidance, a crate-root decision matrix, runnable doctests, exhaustive differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
@@ -78,6 +78,7 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::timing_wheel` | `TimingWheel` | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel** (Varghese–Lauck '97): $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-allocation cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `std::BTreeMap`) |
 | `mouklib::grid_map` | `GridMap` | **Ordered map from 2-D points `(x, z)`** in 16×16 tiles of one cache line each (bitmap + rank + packed values): lookups in 2 dependent loads, ascending iteration that never depends on history, `BTreeMap` of tiles when keys scatter (**2.0×–2.8× faster** cold lookups and **3.3× faster** cold iteration than `std::BTreeMap`) |
 | `mouklib::philox` | `Philox4x64` | **Counter-based Philox4x64-10** (Salmon et al., SC '11), bit-exact with Random123 on every path: 24 interleaved blocks per AVX-512 step (**2.5× faster** than one block at a time), interleaved scalar elsewhere |
+| `mouklib::crowd` | `Crowd`, `Sight`, `Rule` | **Provisional.** Who sees whom among thousands of moving points: visible sets with hysteresis, who came and went, and levels by closeness rank, in one AVX-512 pass per viewer (**16×–48× faster** than the best simple alternative at 2,000–10,000 points in a dense crowd, 6×–14× if cut to the 512 nearest) and bit-identical on every CPU |
 
 ---
 
@@ -246,6 +247,28 @@ Nanoseconds per item, median. "Cold" tables are larger than L3 (140–260 MiB) a
 
 `GridMap` counts bits on every lookup. These figures are for default target flags; with `-C target-cpu=x86-64-v2` or later, which has `popcnt`, lookups in L2 take 6.75 (in turn) and 2.77 (3×3).
 
+### 15. Who Sees Whom in a Crowd (provisional)
+One tick: `n` positions laid out anew, then visible set, changes and six closeness levels for each of `n / 4` viewers, on one core. Median, `cargo bench --bench crowd`. "Disc" is a dense crowd of radius 12, "even" is spread 2 units apart; "near" sees within 8 and keeps within 11, "all" 48 and 56, "top 512" is "all" cut to the 512 nearest, 576 once visible. The grid keeps exact distances, selects, sorts what is ranked and compares sorted lists; the columns are compared by autovectorized code, sorted in full and kept as bitmaps.
+
+| Tick of 1,000 / 2,000 / 4,000 / 10,000 points, ms | `Crowd::look` | Same, AVX2 · portable, at 10,000 | Grid + selection | Columns + sort | Pairs + hash sets, at 10,000 |
+|---|---:|---:|---:|---:|---:|
+| **Disc, near** | **0.19 / 0.44 / 1.12 / 4.29** | 11.6 · 16.7 | 1.92 / 7.56 / 29.5 / 178 | 1.62 / 6.91 / 28.4 / 180 | 473 |
+| **Disc, all** | **0.19 / 0.45 / 1.10 / 4.25** | 11.5 · 16.3 | 2.44 / 9.56 / 38.4 / 247 | 1.77 / 7.40 / 30.7 / 203 | 741 |
+| **Disc, top 512** | **0.58 / 1.17 / 2.53 / 7.42** | 13.5 · 14.7 | 2.41 / 6.71 / 20.7 / 106 | 1.83 / 7.71 / 32.0 / 209 | 523 |
+| **Even, near** | **0.083 / 0.21 / 0.56 / 1.72** | 3.52 · 5.28 | 0.36 / 0.79 / 1.60 / 4.16 | 0.31 / 0.96 / 2.93 / 14.3 | 24.9 |
+| **Even, all** | **0.18 / 0.43 / 1.09 / 4.26** | 11.5 · 16.4 | 2.50 / 7.50 / 19.0 / 56.5 | 1.74 / 7.06 / 23.2 / 76.3 | 198 |
+| **Even, top 512** | **0.56 / 1.12 / 2.32 / 6.37** | 12.3 · 13.5 | 2.35 / 5.75 / 13.2 / 37.2 | 1.79 / 7.22 / 23.8 / 77.0 | 168 |
+
+| Part | `mouklib` | Baselines | Result |
+|---|---:|---:|---|
+| Disc, near, by Hilbert blocks instead of the scan, 10,000 | 20.3 ms | scan **4.37 ms** | **an index loses** where most are in range |
+| Even, near, the same | **1.57 ms** | scan 2.98 ms | and wins where few are |
+| Disc, top 512, one slot in 16 exempt from the limit, 10,000 | 15.6 ms | without exemptions **7.42 ms** | **2.1× slower**: exempt slots rule the index out |
+| Every fourth viewer looks and all walk who is due (disc, near), 2,000 / 10,000 | 0.256 / **2.90 ms** | a bitmap per level: **0.238** / 3.21 ms | **bitmaps per level win slightly in small crowds** |
+| Walking alone (disc, all), 2,000 / 10,000 | 124 / 895 µs | a bitmap per level: **89** / 945 µs | the list costs 1.2×–1.8× up to 4,000 slots |
+| 128 lowest of 192 / 2,000 / 10,000 keys, sorted (`lowest_sorted`) | 0.53 / **0.98 / 3.85 µs** | `select_nth_unstable` + sort 0.54 / 1.99 / 7.41 · histogram 1.55 / 8.18 / 33.9 · radix sort 1.12 / 9.72 / 69.0 | up to 2× faster, **no gain for few keys** |
+| Changes between two sets of 512 / 5,000 out of 10,000 (`changes`) | **0.52 / 2.42 µs** | sorted lists 1.96 / 24.5 · hash sets 4.36 / 40.2 | 4×–10× faster |
+
 ---
 
 ## Where to Use What (Quick Selection Guide)
@@ -266,6 +289,7 @@ Nanoseconds per item, median. "Cold" tables are larger than L3 (140–260 MiB) a
 | Values at clustered 2-D integer points (chunk columns, map tiles), read by point and listed in order | `mouklib::grid_map::GridMap` | One cache line of index per 16×16 points, ordered iteration, `prefetch` across many maps. Use `F14ValueMap` when order does not matter and keys come and go constantly, `std::BTreeMap` when most points are alone in their tile. |
 | Hash-speed lookups, but listings must be reproducible (deterministic simulations, stable logs) | `mouklib::f14::F14OrderedMap` | Iterates in key order whatever the hasher or history, and `warm(keys)` overlaps the DRAM waits of lookups that are known in advance. Use `BTreeMap` if you list after every change. |
 | Random numbers that must not depend on call order, thread count or replay position | `mouklib::philox::Philox4x64` | Pure function from counter to bits, compatible with Random123. A sequential generator is cheaper when a stream is all you need. |
+| Who sees whom, and how closely, among up to 65,536 moving points, most of them in range of each other | `mouklib::crowd::Crowd` (provisional) | One pass over 16-bit coordinates yields bitmap, changes and closeness ranks. Without AVX-512 it is 2–4× slower. Use `spatial` for boxes, and a grid if viewers see few out of very many. |
 
 ---
 

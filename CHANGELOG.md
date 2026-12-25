@@ -11,6 +11,7 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `f14::F14OrderedMap<K, V, S>`, a hash map that iterates in ascending key order whatever the hasher and history, with `sort` to make repeated iteration a slice scan.
 - `f14::F14VectorMap::warm` (also on `F14OrderedMap`), which fetches index chunks and entries of the keys that come next with overlapping waits, and hands each entry to a callback that can go on to what it points to.
 - `prefetch::prefetch_value`, which asks for the cache lines a value lies on.
+- `crowd::{Crowd, Sight, Rule, Scratch, Changes, level_of_rank, lowest_sorted, changes}`, **provisional**: who sees whom among up to 65,536 moving points. One look gives a viewer's visible set with hysteresis in radius and rank, who entered and left, and levels by closeness rank. Positions are rounded to 1/64, so AVX-512, AVX2 and portable code return the same bits.
 
 ### Changed
 
@@ -26,6 +27,9 @@ Dates use UTC. Benchmark results come from each version’s README.
 | 1M scattered points, cold lookup | `GridMap` 398 ns | `BTreeMap` 234 ns |
 | 1M entries of 256 B, cold lookup | `F14OrderedMap` 145 ns · after `warm` 27.4 ns | `BTreeMap` 270 ns · `F14ValueMap` 126 ns |
 | Same, iteration in key order | `F14OrderedMap` 37.1 ns · after `sort` 1.40 ns | `BTreeMap` 17.5 ns |
+| Dense crowd, visible sets, changes and levels, 2,000 / 10,000 points, a quarter viewers | `Crowd::look` 0.44 / 4.29 ms | Grid + selection 7.56 / 178 ms |
+| Same, 512 nearest only | `Crowd::look` 1.17 / 7.42 ms · AVX2 2.21 / 13.5 ms | Grid + selection 6.71 / 106 ms |
+| 128 lowest of 10,000 keys, sorted | `lowest_sorted` 3.85 µs · without AVX-512 7.49 µs | `select_nth_unstable` + sort 7.41 µs |
 
 ## [0.5.0](https://github.com/ursidai/mouklib/compare/v0.4.0...v0.5.0) - 2026-12-17
 

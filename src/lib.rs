@@ -7,7 +7,7 @@
 //! Automatic runtime **AVX-512F + AVX-512BW + AVX-512 VBMI → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (38 High-Performance Modules)
+//! ## Complete Module Guide (39 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -70,6 +70,7 @@
 //! | [`timing_wheel`] | [`timing_wheel::TimingWheel`] | **4-Level 64-Ary XOR-Prefix Bitmask Timing Wheel**: $O(1)$ `push`, 1-cycle `tzcnt` `next_due`, zero-alloc cascades, exact per-tick FIFO (**2.36× faster** than 128-ring+BTreeMap, **4.09× faster** than `BTreeMap`) |
 //! | [`grid_map`] | [`grid_map::GridMap`] | **Ordered map from 2-D points** in 16×16 tiles of one cache line each: 2-load lookups, ascending `(x, z)` iteration independent of history, batched prefetch (**2.0×–2.8× faster** cold lookups than `BTreeMap`) |
 //! | [`philox`] | [`philox::Philox4x64`] | **Counter-based Philox4x64-10** (SC '11, bit-exact with Random123): stateless draws by counter, 24 interleaved AVX-512 blocks (**2.5× faster** than one at a time) |
+//! | [`crowd`] | [`crowd::Crowd`], [`crowd::Sight`], [`crowd::Rule`] | **Provisional.** Who sees whom among thousands of moving points: visible sets with hysteresis, changes and closeness levels in one AVX-512 pass (**16×–48× faster** than the best simple alternative at 2,000–10,000 points in a dense crowd), bit-identical on every CPU |
 //!
 //! ## Choosing the Right Data Structure
 //! - **Hash Maps:** Use [`f14::F14ValueMap`] for high delete/insert churn or tight tail latency;
@@ -122,8 +123,9 @@
 //!   (`N <= 512`) and [`spatial::Bvh3D`] for large static 3D broadphase (`N > 256`);
 //!   [`voxel`] kernels for dense sky-light sweeps, boundary seeding, Anvil nibble packing, and
 //!   3D Voronoi top-3; [`timing_wheel::TimingWheel`] for $O(1)$ FIFO discrete-tick calendars;
-//!   [`grid_map::GridMap`] for values at clustered 2-D points (chunk columns, map tiles); and
-//!   [`philox::Philox4x64`] for random draws named by *what they are for* instead of by call order.
+//!   [`grid_map::GridMap`] for values at clustered 2-D points (chunk columns, map tiles);
+//!   [`philox::Philox4x64`] for random draws named by *what they are for* instead of by call
+//!   order; and, provisionally, [`crowd::Crowd`] for who sees whom among up to 65,536 moving points.
 //!
 //! ## Optional Cargo Features
 //! - **Default (`[]`):** **Zero runtime dependencies** (includes portable spec-exact BLAKE3-256).
