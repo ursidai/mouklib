@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use mouklib::alias_table::AliasTable;
+use mouklib::dictionary::LoudsDictionary;
 use mouklib::elias_fano::EliasFano;
 use mouklib::filter::{BinaryFuse8, BinaryFuse16};
 use mouklib::frozen::{FrozenMapU64, FrozenSetU64, MphfU64};
@@ -319,6 +320,24 @@ fn cases() -> Vec<Case> {
                 a.extend(all(&positions, |&i| s.rank1(i) as u64));
                 a.extend(all(&positions, |&i| s.select1(i).map_or(!0, |x| x as u64)));
                 a.extend(all(&positions, |&i| s.select0(i).map_or(!0, |x| x as u64)));
+                a
+            },
+        ));
+        let names: Vec<_> = v.iter().map(|x| x.to_be_bytes()).collect();
+        let key = names.get(n / 2).copied().unwrap_or_default();
+        out.push(case(
+            name("LoudsDictionary"),
+            LoudsDictionary::from_keys(&names),
+            move |s| {
+                let mut a = all([0, 2, 8], |i| s.get(&key[..i]).map_or(!0, u64::from));
+                a.extend(all([0, 3, 8], |i| {
+                    let r = s.prefix_range(&key[..i]);
+                    u64::from(r.start) << 32 | u64::from(r.end)
+                }));
+                a.extend(all([0, s.len() as u32 / 2], |i| {
+                    s.key(i)
+                        .map_or(!0, |v| u64::from_be_bytes(v.try_into().unwrap()))
+                }));
                 a
             },
         ));

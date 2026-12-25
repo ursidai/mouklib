@@ -12,6 +12,7 @@ Dates use UTC. Benchmark results come from each version’s README.
 - `count_min::AdaptiveCountMin` estimates frequencies with short counters and optional growth up to a specified table budget. The `frequency` benchmark compares its error with `CountMinCu`.
 - `wavelet::WaveletMatrixU32` combines hybrid bit vectors for exact access, rank, select, range counts and order statistics. `wavelet::TimeSeriesU32` adds Elias–Fano timestamps. Both open from images and bundles.
 - The `request_latency` example links a frozen request-ID map to a time series. The `wavelet` storage benchmark compares exact window counts and p95 with plain arrays.
+- `dictionary::LoudsDictionary` maps arbitrary byte strings to sorted IDs. It supports bulk encoding, prefix ranges, ordered scans and reverse lookup on owned or mapped data. The `path_events` example joins it to `TimeSeriesU32` and `FrozenMapU64`. The `dictionary` storage benchmark compares lookups and time-window queries.
 
 ## [0.6.0](https://github.com/ursidai/mouklib/compare/v0.5.0...v0.6.0) - 2026-12-25
 

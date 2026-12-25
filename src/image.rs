@@ -8,6 +8,7 @@
 //!
 //! | Structure | Use |
 //! |---|---|
+//! | [`LoudsDictionary`](crate::dictionary::LoudsDictionary) | compressed byte strings with exact lookup and sorted prefix ranges |
 //! | [`WaveletMatrixU32`](crate::wavelet::WaveletMatrixU32), [`TimeSeriesU32`](crate::wavelet::TimeSeriesU32) | exact counts and order statistics in row or time ranges |
 //! | [`HybridBitVec`](crate::hybrid::HybridBitVec) | compressed masks with zero and one rank and select |
 //! | [`EliasFano`](crate::elias_fano::EliasFano), [`StrataBitmap`](crate::strata::StrataBitmap) | compressed sorted lists and sets |
