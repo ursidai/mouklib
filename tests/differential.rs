@@ -4664,6 +4664,16 @@ fn f14_ordered_map_survives_a_panicking_comparison() {
 
     let live = Arc::new(AtomicUsize::new(0));
     let mut map = F14OrderedMap::new();
+    map.insert(Key(5), DropToken::new(5, &live));
+    LEFT.set(0);
+    let inserting = std::panic::AssertUnwindSafe(|| map.insert(Key(3), DropToken::new(3, &live)));
+    assert!(std::panic::catch_unwind(inserting).is_err());
+    LEFT.set(usize::MAX);
+    assert!(map.keys().map(|k| k.0).eq([3, 5]));
+    map.sort();
+    assert!(map.keys().map(|k| k.0).eq([3, 5]));
+    map.clear();
+
     for id in (0..500).rev() {
         map.insert(Key(id), DropToken::new(id, &live));
     }
@@ -4680,4 +4690,78 @@ fn f14_ordered_map_survives_a_panicking_comparison() {
     }
     drop(map);
     assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn f14_ordered_map_survives_a_panicking_hash() {
+    use mouklib::f14::F14OrderedMap;
+    use std::cell::Cell;
+    use std::hash::Hash;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    thread_local!(static FAIL: Cell<Option<u64>> = const { Cell::new(None) });
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct Key(u64);
+    impl Hash for Key {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            assert_ne!(FAIL.get(), Some(self.0));
+            self.0.hash(state);
+        }
+    }
+
+    let mut map: F14OrderedMap<_, _> = (0..30).rev().map(|i| (Key(i), i)).collect();
+    // Removing an interior entry also hashes the key at the end of the vector.
+    FAIL.set(Some(0));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.remove(&Key(5)))).is_err());
+    assert_eq!(map.len(), 30);
+    assert!(catch_unwind(AssertUnwindSafe(|| map.retain(|k, _| k.0 != 5))).is_err());
+    FAIL.set(None);
+    for i in 0..30 {
+        assert_eq!(map.get(&Key(i)), Some(&i));
+    }
+
+    FAIL.set(Some(17));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.sort())).is_err());
+    FAIL.set(None);
+    assert!(map.is_empty());
+    map.insert(Key(42), 42);
+    assert_eq!(map.get(&Key(42)), Some(&42));
+}
+
+#[test]
+fn f14_vector_map_survives_a_panicking_drop() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct Value(bool);
+    impl Drop for Value {
+        fn drop(&mut self) {
+            assert!(!self.0, "panicking drop");
+        }
+    }
+
+    let mut map = F14VectorMap::new();
+    map.insert(1, Value(true));
+    map.insert(2, Value(false));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.retain(|_, _| false))).is_err());
+    assert!(!map.contains_key(&1));
+    assert!(map.contains_key(&2));
+    map.insert(3, Value(true));
+    assert!(catch_unwind(AssertUnwindSafe(|| map.clear())).is_err());
+    assert!(map.is_empty());
+    assert!(!map.contains_key(&2));
+    assert!(!map.contains_key(&3));
+}
+
+#[test]
+fn f14_warm_resolves_collisions_and_overflow_in_order() {
+    let mut map = F14VectorMap::with_hasher(AdversarialZeroBuildHasher);
+    for key in 0..30 {
+        map.insert(key, [key; 32]);
+    }
+    let mut seen = Vec::new();
+    map.warm(&[0, 2, 29, 30, 15, 2], |key, value| {
+        assert_eq!(value, &[*key; 32]);
+        seen.push(*key);
+    });
+    assert_eq!(seen, [0, 2, 29, 15, 2]);
 }

@@ -221,6 +221,8 @@ impl<K: Ord + Hash, V, S: BuildHasher> F14OrderedMap<K, V, S> {
             && let [.., last, new] = self.map.as_slice()
             && self.map.len() > before
         {
+            // The append has committed even if the comparison unwinds.
+            self.sorted = false;
             self.sorted = last.0 < new.0;
         }
         old
@@ -302,6 +304,8 @@ impl<K: Ord + Hash, V, S: BuildHasher> F14OrderedMap<K, V, S> {
 
     /// Bring the entries into ascending order in place, so that iteration is a scan of a slice
     /// until an insertion or removal disturbs it. Changes no answer.
+    ///
+    /// If comparing or hashing a key panics during the sort, the map is left empty.
     pub fn sort(&mut self) {
         if !self.sorted {
             self.map.reorder(sort_entries);

@@ -4732,8 +4732,9 @@ mod grid_map_points {
     }
     impl Ordered for GridMap<Val> {
         fn sum(&self) -> u64 {
-            self.iter()
-                .fold(0, |sum, ((x, _), v)| sum + v[0] + x as u64)
+            self.iter().fold(0u64, |sum, ((x, _), v)| {
+                sum.wrapping_add(v[0]).wrapping_add(x as u64)
+            })
         }
     }
     impl PointMap for BTreeMap<Point, Val> {
@@ -4749,8 +4750,9 @@ mod grid_map_points {
     }
     impl Ordered for BTreeMap<Point, Val> {
         fn sum(&self) -> u64 {
-            self.iter()
-                .fold(0, |sum, ((x, _), v)| sum + v[0] + *x as u64)
+            self.iter().fold(0u64, |sum, ((x, _), v)| {
+                sum.wrapping_add(v[0]).wrapping_add(*x as u64)
+            })
         }
     }
     impl PointMap for F14ValueMap<Point, Val> {

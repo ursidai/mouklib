@@ -12,8 +12,8 @@
 //!   bitmaps, not an insertion list, so equal contents iterate, compare and print alike.
 //! - **`insert` and `remove` move at most 255 values** however large the map is, and allocate
 //!   nothing per key.
-//! - **Scattered keys stay correct:** when the window would hold more than four tiles per tile in
-//!   use, a `BTreeMap` of tiles takes its place. A few distant clusters therefore cost one
+//! - **Scattered keys stay correct:** when growing a large window would require more than four
+//!   tiles per tile in use, a `BTreeMap` of tiles takes its place. Distant clusters cost one
 //!   shallow tree descent more per lookup, not a wasted window.
 //!
 //! # Where It Shines
@@ -158,6 +158,30 @@ impl Window {
         (x < self.size.0 && z < self.size.1).then(|| x as usize * self.size.1 as usize + z as usize)
     }
 
+    fn fits(size: (u32, u32), used: usize) -> bool {
+        u64::from(size.0) * u64::from(size.1) <= SMALL_WINDOW.max(WINDOW_PER_USED * used) as u64
+    }
+
+    /// Keep both edges of the old window, even if an outlier on one side just went away.
+    /// Each growth then increases the area by at least a quarter, until we go sparse.
+    fn grow(self, at: Point, used: usize) -> Option<Self> {
+        fn extend(low: i32, size: u32, at: i32) -> (i32, u32) {
+            let offset = at - low;
+            if offset < 0 {
+                let extra = size.div_ceil(4).max((-offset) as u32);
+                (low - extra as i32, size + extra)
+            } else if offset as u32 >= size {
+                (low, (size + size.div_ceil(4)).max(offset as u32 + 1))
+            } else {
+                (low, size)
+            }
+        }
+        let (x, width) = extend(self.low.0, self.size.0, at.0);
+        let (z, depth) = extend(self.low.1, self.size.1, at.1);
+        let size = (width, depth);
+        Self::fits(size, used).then_some(Self { low: (x, z), size })
+    }
+
     /// A window around the `used` distinct `tiles`, with room to grow, if they are close enough.
     fn around(tiles: impl Iterator<Item = Point>, used: usize) -> Option<Self> {
         let (low, high) = tiles.fold(((i32::MAX, i32::MAX), (i32::MIN, i32::MIN)), |(l, h), t| {
@@ -167,18 +191,14 @@ impl Window {
             return Some(Self::default());
         }
         let span = ((high.0 - low.0 + 1) as u32, (high.1 - low.1 + 1) as u32);
-        // Growing each side by a quarter makes laying the window again rare: the tiles moved are
-        // paid for by those that were added since.
         let room = (span.0 / 4, span.1 / 4);
-        let area = |w: u32, d: u32| u64::from(w) * u64::from(d);
         let roomy = (span.0 + 2 * room.0, span.1 + 2 * room.1);
-        let most = SMALL_WINDOW.max(WINDOW_PER_USED * used) as u64;
-        if area(roomy.0, roomy.1) <= most {
+        if Self::fits(roomy, used) {
             Some(Self {
                 low: (low.0 - room.0 as i32, low.1 - room.1 as i32),
                 size: roomy,
             })
-        } else if area(span.0, span.1) <= SMALL_WINDOW as u64 {
+        } else if u64::from(span.0) * u64::from(span.1) <= SMALL_WINDOW as u64 {
             Some(Self { low, size: span })
         } else {
             None
@@ -189,7 +209,7 @@ impl Window {
 /// Finds the tiles of a map whose keys are too scattered for a [`Window`]. None of them is empty.
 #[derive(Clone)]
 struct Sparse {
-    places: BTreeMap<Point, u32>,
+    places: BTreeMap<Point, usize>,
     /// The inverse of `places`.
     tiles: Vec<Point>,
     /// Numbers of tiles, at most and at least, at which a window is considered again.
@@ -266,7 +286,7 @@ impl<V> GridMap<V> {
             Some(i) => Some(i),
             None => {
                 let sparse = self.sparse.as_ref()?;
-                sparse.places.get(&tile).map(|i| *i as usize)
+                sparse.places.get(&tile).copied()
             }
         }
     }
@@ -406,10 +426,9 @@ impl<V> GridMap<V> {
             }
             let tiles = || sparse.tiles.iter().copied().chain([at]);
             if !due || Window::around(tiles(), i + 1).is_none() {
-                let place = u32::try_from(i).expect("fewer than 2^32 tiles");
                 self.tiles.push(Tile::new());
                 sparse.tiles.push(at);
-                sparse.places.insert(at, place);
+                sparse.places.insert(at, i);
                 return i;
             }
         }
@@ -434,7 +453,7 @@ impl<V> GridMap<V> {
         self.tiles.swap_remove(i);
         sparse.places.remove(&sparse.tiles.swap_remove(i));
         if let Some(moved) = sparse.tiles.get(i) {
-            *sparse.places.get_mut(moved).expect("a listed tile") = i as u32;
+            *sparse.places.get_mut(moved).expect("a listed tile") = i;
         }
         let due = self.used <= sparse.recheck.0;
         if due {
@@ -469,7 +488,11 @@ impl<V> GridMap<V> {
             .collect();
         used.extend(also.map(|at| (at, Tile::new())));
 
-        if let Some(window) = Window::around(used.iter().map(|(at, _)| *at), used.len()) {
+        let next = match also {
+            Some(at) if window.area() > SMALL_WINDOW => window.grow(at, used.len()),
+            _ => Window::around(used.iter().map(|(at, _)| *at), used.len()),
+        };
+        if let Some(window) = next {
             self.window = window;
             self.tiles.resize_with(window.area(), Tile::new);
             for (at, tile) in used {
@@ -478,7 +501,11 @@ impl<V> GridMap<V> {
             }
         } else {
             self.window = Window::default();
-            let places = used.iter().zip(0..).map(|((at, _), i)| (*at, i)).collect();
+            let places = used
+                .iter()
+                .enumerate()
+                .map(|(i, (at, _))| (*at, i))
+                .collect();
             let (tiles, all) = used.into_iter().unzip();
             self.tiles = all;
             self.sparse = Some(Box::new(Sparse {
@@ -613,7 +640,7 @@ enum Band<'a> {
         z: i32,
         tiles: core::ops::Range<usize>,
     },
-    Sparse(btree_map::Range<'a, Point, u32>),
+    Sparse(btree_map::Range<'a, Point, usize>),
 }
 
 impl Iterator for Band<'_> {
@@ -626,7 +653,7 @@ impl Iterator for Band<'_> {
                 *z += 1;
                 Some((*z - 1, i))
             }
-            Self::Sparse(range) => range.next().map(|(at, i)| (at.1, *i as usize)),
+            Self::Sparse(range) => range.next().map(|(at, i)| (at.1, *i)),
         }
     }
 }
@@ -957,6 +984,47 @@ mod tests {
                 assert!(self.tiles.len() <= most, "in proportion");
             }
         }
+    }
+
+    #[test]
+    fn alternating_outliers_stop_moving_the_window() {
+        let mut map = GridMap::new();
+        for x in 0..16 {
+            for z in 0..16 {
+                map.insert((x << TILE_BITS, z << TILE_BITS), x + z);
+            }
+        }
+        assert!(map.sparse.is_none());
+        let outliers = [(-8 << TILE_BITS, 0), (23 << TILE_BITS, 0)];
+        for key in outliers {
+            map.insert(key, 99);
+            assert_eq!(map.remove(key), Some(99));
+        }
+        // Both sides fit now, or the sparse directory handles them without relocating.
+        let window = map.window;
+        for key in outliers {
+            map.insert(key, 99);
+            assert_eq!(map.window.low, window.low);
+            assert_eq!(map.window.size, window.size);
+            assert_eq!(map.remove(key), Some(99));
+        }
+        map.check();
+    }
+
+    #[test]
+    fn sparse_iter_mut_keeps_rows_and_tiles_disjoint() {
+        let mut map = GridMap::new();
+        for key in [(0, 0), (0, 16), (1, 1), (15, 15), (16, 0), (i32::MAX, 0)] {
+            map.insert(key, 0);
+        }
+        assert!(map.sparse.is_some());
+        map.remove((16, 0)); // Swap the last tile into a hole in the sparse directory.
+        map.check();
+        let entries: Vec<_> = map.iter_mut().collect();
+        for (i, (_, v)) in entries.into_iter().enumerate() {
+            *v = i;
+        }
+        assert!(map.values().copied().eq(0..5));
     }
 
     #[test]
