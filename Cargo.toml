@@ -55,3 +55,7 @@ codegen-units = 1
 [[bench]]
 name = "sota"
 harness = false
+
+[[bench]]
+name = "crowd"
+harness = false
