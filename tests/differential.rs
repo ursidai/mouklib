@@ -4262,3 +4262,66 @@ fn v050_timing_wheel_fifo_and_drop_leak_oracle() {
         "TimingWheel DropToken leak!"
     );
 }
+
+// ============================================================================
+// 34. Counter-Based Philox4x64-10 (`mouklib::philox`)
+// ============================================================================
+
+#[test]
+fn philox_batches_match_the_scalar_block() {
+    use mouklib::philox::Philox4x64;
+
+    // Written out with `u128` and no shared code: the definition in Random123's philox.h.
+    fn reference(mut c: [u64; 4], mut k: [u64; 2]) -> [u64; 4] {
+        for _ in 0..10 {
+            let p0 = u128::from(c[0]) * 0xd2e7_470e_e14c_6c93;
+            let p1 = u128::from(c[2]) * 0xca5a_8263_9512_1157;
+            c = [
+                (p1 >> 64) as u64 ^ c[1] ^ k[0],
+                p1 as u64,
+                (p0 >> 64) as u64 ^ c[3] ^ k[1],
+                p0 as u64,
+            ];
+            k[0] = k[0].wrapping_add(0x9e37_79b9_7f4a_7c15);
+            k[1] = k[1].wrapping_add(0xbb67_ae85_84ca_a73b);
+        }
+        c
+    }
+
+    let mut rng = Rng::new(0x9411_0001);
+    // Words whose 32-bit halves carry, or do not, in every partial product.
+    let edge = [0, 1, u64::MAX, 0xffff_ffff, 0xffff_ffff_0000_0000, 1 << 63];
+    let word = |rng: &mut Rng| match rng.next_usize(3) {
+        0 => edge[rng.next_usize(edge.len())],
+        _ => rng.next_u64(),
+    };
+    // Every length around the group sizes 2, 8, 16 and 24, at every alignment of the slices.
+    for n in 0..120 {
+        let philox = Philox4x64::new([word(&mut rng), word(&mut rng)]);
+        let counters: Vec<[u64; 4]> = (0..n + 3)
+            .map(|_| std::array::from_fn(|_| word(&mut rng)))
+            .collect();
+        for skip in 0..=3 {
+            let counters = &counters[skip..skip + n];
+            let expect: Vec<[u64; 4]> = (counters.iter())
+                .map(|c| reference(*c, philox.key()))
+                .collect();
+            let scalar: Vec<[u64; 4]> = counters.iter().map(|c| philox.block(*c)).collect();
+            assert_eq!(scalar, expect);
+
+            // The guards show that nothing is written past the end.
+            let mut blocks = vec![[7u64; 4]; n + 1];
+            philox.blocks_into(counters, &mut blocks[..n]);
+            assert_eq!(blocks[..n], expect, "blocks_into, n={n}");
+            assert_eq!(blocks[n], [7; 4]);
+
+            let mut words = vec![7u64; n + 1];
+            philox.first_words_into(counters, &mut words[..n]);
+            assert!(
+                words[..n].iter().eq(expect.iter().map(|b| &b[0])),
+                "first_words_into, n={n}"
+            );
+            assert_eq!(words[n], 7);
+        }
+    }
+}

@@ -4595,3 +4595,77 @@ mod timing_wheel_calendar_sota {
         });
     }
 }
+
+// ============================================================================
+// 25. Counter-Based Philox4x64-10 (`mouklib::philox`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 100)]
+mod philox_draws {
+    use super::*;
+    use mouklib::philox::Philox4x64;
+
+    const RNG: Philox4x64 = Philox4x64::new([0x1234_5678_9abc_def0, 77]);
+
+    /// One draw per cell of a 2-D field at one step, as a simulation asks for them.
+    fn counters(n: usize) -> Vec<[u64; 4]> {
+        (0..n as u64)
+            .map(|i| [(i % 32) | ((i / 32) << 32), 3, 123_456, (1 << 32) | i])
+            .collect()
+    }
+
+    /// All in L1, and 160 MiB of counters and results.
+    const SIZES: [usize; 2] = [1_024, 4 << 20];
+
+    #[divan::bench(args = SIZES)]
+    fn words_mouklib_batched(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![0; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            RNG.first_words_into(&counters, &mut out);
+            black_box(&mut out);
+        });
+    }
+
+    /// Batches too short for a group of SIMD lanes.
+    #[divan::bench(args = [1_024])]
+    fn words_mouklib_batches_of_4(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![0; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            for (counters, out) in counters.chunks(4).zip(out.chunks_mut(4)) {
+                RNG.first_words_into(counters, out);
+            }
+            black_box(&mut out);
+        });
+    }
+
+    #[divan::bench(args = SIZES)]
+    fn words_scalar_baseline(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![0; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            for (counter, out) in counters.iter().zip(&mut out) {
+                *out = RNG.block(*counter)[0];
+            }
+            black_box(&mut out);
+        });
+    }
+
+    #[divan::bench(args = [1_024])]
+    fn blocks_mouklib_batched(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![[0; 4]; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            RNG.blocks_into(&counters, &mut out);
+            black_box(&mut out);
+        });
+    }
+
+    #[divan::bench(args = [1_024])]
+    fn blocks_scalar_baseline(bencher: Bencher, n: usize) {
+        let (counters, mut out) = (counters(n), vec![[0; 4]; n]);
+        bencher.counter(ItemsCount::new(n)).bench_local(|| {
+            for (counter, out) in counters.iter().zip(&mut out) {
+                *out = RNG.block(*counter);
+            }
+            black_box(&mut out);
+        });
+    }
+}

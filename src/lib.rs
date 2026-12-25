@@ -180,6 +180,7 @@ pub mod merge;
 pub mod noise;
 pub mod ops;
 pub mod pgm;
+pub mod philox;
 pub mod prefetch;
 pub mod prolly;
 pub mod range_filter;
