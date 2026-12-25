@@ -4986,3 +4986,179 @@ mod grid_map_points {
         });
     }
 }
+
+// ============================================================================
+// 27. Hash Map with Ordered Iteration & Warming (`mouklib::f14::F14OrderedMap`)
+// ============================================================================
+
+#[divan::bench_group(sample_count = 15)]
+mod ordered_hash_map {
+    use super::*;
+    use mouklib::f14::F14OrderedMap;
+
+    /// 256 bytes, all of which a use reads. The second word is 0.
+    type Val = [u64; 32];
+
+    trait Table: Default {
+        fn look(&self, key: u64) -> Option<&Val>;
+        fn put(&mut self, key: u64, value: Val);
+        fn take(&mut self, key: u64) -> Option<Val>;
+    }
+    /// Those that iterate in key order.
+    trait Ordered: Table {
+        fn sum(&self) -> u64;
+    }
+    /// Those that can be told what comes next.
+    trait Ahead: Table {
+        fn ahead(&self, keys: &[u64]);
+    }
+
+    impl Table for F14OrderedMap<u64, Val> {
+        fn look(&self, key: u64) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: u64, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: u64) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ordered for F14OrderedMap<u64, Val> {
+        fn sum(&self) -> u64 {
+            self.iter().fold(0, |sum, (k, v)| sum ^ k ^ v[0])
+        }
+    }
+    impl Ahead for F14OrderedMap<u64, Val> {
+        fn ahead(&self, keys: &[u64]) {
+            self.warm(keys, |_, _| {});
+        }
+    }
+    impl Table for BTreeMap<u64, Val> {
+        fn look(&self, key: u64) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: u64, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: u64) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ordered for BTreeMap<u64, Val> {
+        fn sum(&self) -> u64 {
+            self.iter().fold(0, |sum, (k, v)| sum ^ k ^ v[0])
+        }
+    }
+    impl Table for F14ValueMap<u64, Val> {
+        fn look(&self, key: u64) -> Option<&Val> {
+            self.get(&key)
+        }
+        fn put(&mut self, key: u64, value: Val) {
+            self.insert(key, value);
+        }
+        fn take(&mut self, key: u64) -> Option<Val> {
+            self.remove(&key)
+        }
+    }
+    impl Ahead for F14ValueMap<u64, Val> {
+        fn ahead(&self, keys: &[u64]) {
+            let mut out = [None; 16];
+            self.get_batch_into(keys, &mut out[..keys.len()]);
+            black_box(&out);
+        }
+    }
+
+    /// 256 KiB of values, within L2, and 256 MiB, beyond L3.
+    const SIZES: [usize; 2] = [1_000, 1_000_000];
+    const Q: usize = 48_000;
+
+    fn table<T: Table>(n: usize) -> (T, Rounds<u64>) {
+        let mut rng = Rng::new(27_001);
+        let keys: Vec<u64> = (0..n).map(|_| rng.next_u64()).collect();
+        let mut table = T::default();
+        for key in &keys {
+            let mut value = [*key; 32];
+            value[1] = 0;
+            table.put(*key, value);
+        }
+        let asks = Rounds::new(Q, || keys[rng.next_u64() as usize % n]);
+        (table, asks)
+    }
+
+    /// A use of a value reads one word of each of its lines.
+    fn read(value: &Val) -> u64 {
+        value[0] ^ value[8] ^ value[16] ^ value[24]
+    }
+
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, BTreeMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn lookup_in_turn<T: Table>(bencher: Bencher, n: usize) {
+        let (table, mut asks) = table::<T>(n);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for key in asks.next() {
+                let value = table.look(key ^ zero).expect("a held key");
+                zero = value[1];
+                sum ^= read(value);
+            }
+            black_box(sum)
+        });
+    }
+
+    /// The same lookups, each still after the one before it, but announced 16 at a time.
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn lookup_announced_by_16<T: Ahead>(bencher: Bencher, n: usize) {
+        announced::<T, 16>(bencher, n);
+    }
+
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn lookup_announced_by_6<T: Ahead>(bencher: Bencher, n: usize) {
+        announced::<T, 6>(bencher, n);
+    }
+
+    fn announced<T: Ahead, const GROUP: usize>(bencher: Bencher, n: usize) {
+        let (table, mut asks) = table::<T>(n);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            let (mut sum, mut zero) = (0, 0);
+            for keys in asks.next().chunks(GROUP) {
+                table.ahead(keys);
+                for key in keys {
+                    let value = table.look(key ^ zero).expect("a held key");
+                    zero = value[1];
+                    sum ^= read(value);
+                }
+            }
+            black_box(sum)
+        });
+    }
+
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, BTreeMap<u64, Val>], args = SIZES)]
+    fn iterate_in_key_order<T: Ordered>(bencher: Bencher, n: usize) {
+        let (table, _) = table::<T>(n);
+        bencher
+            .counter(ItemsCount::new(n))
+            .bench_local(|| black_box(table.sum()));
+    }
+
+    /// As above, after `F14OrderedMap::sort`.
+    #[divan::bench(args = SIZES)]
+    fn iterate_in_key_order_sorted_f14(bencher: Bencher, n: usize) {
+        let (mut table, _) = table::<F14OrderedMap<u64, Val>>(n);
+        table.sort();
+        bencher
+            .counter(ItemsCount::new(n))
+            .bench_local(|| black_box(table.sum()));
+    }
+
+    /// Entries leave and come back.
+    #[divan::bench(types = [F14OrderedMap<u64, Val>, BTreeMap<u64, Val>, F14ValueMap<u64, Val>], args = SIZES)]
+    fn remove_and_insert<T: Table>(bencher: Bencher, n: usize) {
+        let (mut table, mut asks) = table::<T>(n);
+        bencher.counter(ItemsCount::new(Q)).bench_local(|| {
+            for key in asks.next() {
+                let value = table.take(*key).expect("a held key");
+                table.put(*key, value);
+            }
+        });
+    }
+}

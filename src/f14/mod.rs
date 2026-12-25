@@ -21,9 +21,11 @@
 //! 4. **Built-in AMAC Batch Probing:** Both maps expose `get_batch` / `get_batch_with` powered
 //!    by [`crate::amac`], overlapping 16 independent DRAM lookups simultaneously.
 
+pub mod ordered_map;
 pub mod value_map;
 pub mod vector_map;
 
+pub use ordered_map::F14OrderedMap;
 pub use value_map::{F14Set, F14ValueMap};
 pub use vector_map::F14VectorMap;
 

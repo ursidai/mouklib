@@ -4518,3 +4518,166 @@ fn grid_map_drops_each_value_once() {
         assert_eq!(count(), 0);
     }
 }
+
+// ============================================================================
+// 36. Hash Map with Ordered Iteration & Warming (`mouklib::f14::F14OrderedMap`)
+// ============================================================================
+
+/// Compares every reading operation of `map` with `reference`.
+fn check_ordered_map<S: BuildHasher>(
+    map: &mut mouklib::f14::F14OrderedMap<u64, String, S>,
+    reference: &mut BTreeMap<u64, String>,
+) {
+    assert_eq!(map.len(), reference.len());
+    assert_eq!(map.is_empty(), reference.is_empty());
+    assert_eq!(map.iter().len(), reference.len());
+    assert!(map.iter().eq(reference.iter()));
+    assert!(map.iter().rev().eq(reference.iter().rev()));
+    assert!(map.iter_mut().eq(reference.iter_mut()));
+    assert!(map.keys().eq(reference.keys()));
+    assert!(map.values().eq(reference.values()));
+    assert!(map.values_mut().eq(reference.values_mut()));
+    assert_eq!(format!("{map:?}"), format!("{reference:?}"));
+
+    // Of every length, so that full and partial groups are warmed.
+    for n in [0, 1, 2, 15, 16, 17, 100] {
+        let keys: Vec<u64> = (0..n).map(|i| i * 7 % 90).collect();
+        let mut warmed = Vec::new();
+        map.warm(&keys, |k, v| warmed.push((*k, v.clone())));
+        let expect: Vec<_> = (keys.iter())
+            .filter_map(|k| Some((*k, reference.get(k)?.clone())))
+            .collect();
+        assert_eq!(warmed, expect, "each present key once, in the order asked");
+        let mut out = vec![None; keys.len()];
+        map.get_batch_into(&keys, &mut out);
+        assert!(out.into_iter().eq(keys.iter().map(|k| reference.get(k))));
+    }
+}
+
+fn ordered_map_differential<S: BuildHasher + Default + Clone>(seed: u64, steps: usize) {
+    use mouklib::f14::F14OrderedMap;
+
+    let mut rng = Rng::new(seed);
+    let mut map: F14OrderedMap<u64, String, S> = F14OrderedMap::default();
+    let mut reference = BTreeMap::new();
+    check_ordered_map(&mut map, &mut reference);
+    for step in 0..steps {
+        // Few keys, so that they come and go; at times ascending ones, at times mostly removals.
+        let key = match step / 700 % 3 {
+            0 => rng.next_u64() % 90,
+            1 => step as u64,
+            _ => reference.keys().next_back().copied().unwrap_or(5),
+        };
+        let value = || format!("{step}");
+        match rng.next_usize(10) {
+            0..=3 => assert_eq!(map.insert(key, value()), reference.insert(key, value())),
+            4 => assert_eq!(
+                map.get_or_insert_with(key, value),
+                reference.entry(key).or_insert_with(value)
+            ),
+            5 => {
+                map.get_or_default(key).push('x');
+                reference.entry(key).or_default().push('x');
+            }
+            6 => assert_eq!(map.get_mut(&key), reference.get_mut(&key)),
+            _ => assert_eq!(map.remove_entry(&key), reference.remove_entry(&key)),
+        }
+        assert_eq!(map.get(&key), reference.get(&key));
+        assert_eq!(map.contains_key(&key), reference.contains_key(&key));
+        match step % 400 {
+            100 | 200 => check_ordered_map(&mut map, &mut reference),
+            300 => {
+                map.sort();
+                check_ordered_map(&mut map, &mut reference);
+            }
+            399 => {
+                let odd = rng.next_u64() % 5;
+                let mut asked = Vec::new();
+                map.retain(|k, v| {
+                    asked.push(*k);
+                    v.push('r');
+                    k % 5 != odd
+                });
+                assert!(asked.iter().eq(reference.keys()), "asked in key order");
+                reference.retain(|k, v| {
+                    v.push('r');
+                    k % 5 != odd
+                });
+                check_ordered_map(&mut map, &mut reference);
+            }
+            _ => {}
+        }
+    }
+    let other: F14OrderedMap<u64, String, S> = reference.clone().into_iter().rev().collect();
+    assert_eq!(map, other);
+    assert!(map.clone().into_iter().eq(reference.clone()));
+    assert!(other.into_iter().eq(reference));
+    map.clear();
+    check_ordered_map(&mut map, &mut BTreeMap::new());
+}
+
+#[test]
+fn f14_ordered_map_matches_btree_map() {
+    ordered_map_differential::<mouklib::hash::DefaultBuildHasher>(0x0D3E_0001, 40_000);
+    // Every key overflows from one chunk, so `warm` must fall back to the full search.
+    ordered_map_differential::<AdversarialZeroBuildHasher>(0x0D3E_0002, 8_000);
+}
+
+#[test]
+fn f14_ordered_map_order_is_free_of_hasher_and_history() {
+    use mouklib::f14::F14OrderedMap;
+
+    let mut rng = Rng::new(0x0D3E_0003);
+    let names: BTreeSet<String> = (0..3_000).map(|_| format!("{}", rng.next_u32())).collect();
+    let up: F14OrderedMap<String, usize> = names.iter().cloned().zip(0..).collect();
+    let mut down: F14OrderedMap<String, usize, std::hash::RandomState> = F14OrderedMap::default();
+    for (i, name) in names.iter().enumerate().rev() {
+        down.insert(format!("{name}?"), i);
+        down.insert(name.clone(), i);
+        down.remove(format!("{name}?").as_str());
+    }
+    assert!(up.iter().eq(down.iter()));
+    assert!(up.keys().eq(&names));
+    assert_eq!(up[names.first().unwrap().as_str()], 0);
+}
+
+#[test]
+fn f14_ordered_map_survives_a_panicking_comparison() {
+    use mouklib::f14::F14OrderedMap;
+    use std::cell::Cell;
+    use std::cmp::Ordering as Order;
+
+    thread_local!(static LEFT: Cell<usize> = const { Cell::new(usize::MAX) });
+    #[derive(PartialEq, Eq, Hash)]
+    struct Key(u64);
+    impl PartialOrd for Key {
+        fn partial_cmp(&self, other: &Self) -> Option<Order> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Key {
+        fn cmp(&self, other: &Self) -> Order {
+            LEFT.set(LEFT.get().checked_sub(1).expect("out of comparisons"));
+            self.0.cmp(&other.0)
+        }
+    }
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let mut map = F14OrderedMap::new();
+    for id in (0..500).rev() {
+        map.insert(Key(id), DropToken::new(id, &live));
+    }
+    LEFT.set(300);
+    let sorting = std::panic::AssertUnwindSafe(|| map.sort());
+    assert!(std::panic::catch_unwind(sorting).is_err());
+    LEFT.set(usize::MAX);
+    // Whatever is left is consistent, and usable.
+    assert_eq!(map.iter().count(), map.len());
+    assert_eq!(live.load(Ordering::Relaxed), map.len());
+    for id in 0..100 {
+        map.insert(Key(id), DropToken::new(id, &live));
+        assert!(map.contains_key(&Key(id)));
+    }
+    drop(map);
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+}

@@ -23,7 +23,7 @@ use crate::f14::{
     CHUNK_CAPACITY, ChunkHeader, MAX_LOAD_PER_CHUNK, chunks_for_capacity, make_stride, make_tag,
 };
 use crate::hash::{DefaultBuildHasher, hash_one};
-use crate::prefetch::prefetch_read_l1;
+use crate::prefetch::{prefetch_read_l1, prefetch_value};
 
 /// Compact 14-slot index chunk: 16-byte SIMD header + 14 `u32` indices into `entries` (72 bytes).
 #[derive(Clone, Copy)]
@@ -146,6 +146,17 @@ impl<K, V, S> F14VectorMap<K, V, S> {
         &self.entries
     }
 
+    /// All entries, mutable. Callers must not change a key.
+    #[inline(always)]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [(K, V)] {
+        &mut self.entries
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_entries(self) -> Vec<(K, V)> {
+        self.entries
+    }
+
     /// Random access to the `i`-th stored entry in $O(1)$.
     #[inline(always)]
     pub fn get_index(&self, index: usize) -> Option<&(K, V)> {
@@ -239,7 +250,7 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
     }
 
     #[inline(always)]
-    fn find_entry_index<Q>(&self, key: &Q) -> Option<usize>
+    pub(crate) fn find_entry_index<Q>(&self, key: &Q) -> Option<usize>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -255,6 +266,9 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
 
         // Fast path: check home chunk first.
         let chunk0 = unsafe { self.chunks.get_unchecked(c_idx) };
+        // A chunk lies on two cache lines. Which entry number is read depends on the tags, so
+        // without a hint the second line would be asked for only once the first has arrived.
+        prefetch_read_l1(&raw const chunk0.indices[CHUNK_CAPACITY - 1]);
         let mut m = chunk0.header.match_tag(tag);
         while m != 0 {
             let s = m.trailing_zeros() as usize;
@@ -565,6 +579,65 @@ impl<K: Eq + Hash, V, S: BuildHasher> F14VectorMap<K, V, S> {
             return vec![None; keys.len()];
         }
         run_amac_vec::<DEFAULT_LANES, _, _, _>(keys, |k| self.make_amac_probe(k))
+    }
+
+    /// Hint that `keys` are looked up next: fetch their index chunks, then their entries (the
+    /// first 8 lines of a large one), 16 keys at a time, so that the waits for memory overlap.
+    ///
+    /// Calls `then` with the entry of each key that is present, in the order of `keys`, once all
+    /// entries of its group were asked for. There the caller can ask for what a value points to
+    /// ([`prefetch_value`]) or note the keys for the next map of a chain. Changes no answer: a
+    /// caller that never calls it, or with the wrong keys, only waits longer.
+    ///
+    /// Unlike [`F14VectorMap::get_batch_into`], which fetches the first line of an entry, this
+    /// fetches all that a later use of the value reads, and it holds no borrow afterwards.
+    pub fn warm<Q>(&self, keys: &[Q], mut then: impl FnMut(&K, &V))
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq,
+    {
+        if self.chunks.is_empty() {
+            return;
+        }
+        let mask = self.chunks.len() - 1;
+        for keys in keys.chunks(DEFAULT_LANES) {
+            let mut hashes = [0; DEFAULT_LANES];
+            for (key, hash) in keys.iter().zip(&mut hashes) {
+                *hash = hash_one(&self.hash_builder, key);
+                // Both lines of the chunk: the tags, and the entry numbers.
+                prefetch_value(&self.chunks[*hash as usize & mask]);
+            }
+            let mut entries = [None; DEFAULT_LANES];
+            for (hash, entry) in hashes[..keys.len()].iter().zip(&mut entries) {
+                let chunk = &self.chunks[*hash as usize & mask];
+                let slots = chunk.header.match_tag(make_tag(*hash));
+                if slots != 0 {
+                    let place = chunk.indices[slots.trailing_zeros() as usize];
+                    let found = &self.entries[place as usize];
+                    prefetch_value(found);
+                    *entry = Some(found);
+                }
+            }
+            for (key, entry) in keys.iter().zip(entries) {
+                // A key that shares its tag with another, or overflowed its chunk, is rare.
+                let entry = match entry {
+                    Some(entry) if entry.0.borrow() == key => Some(entry),
+                    _ => self.find_entry_index(key).map(|i| &self.entries[i]),
+                };
+                if let Some((key, value)) = entry {
+                    then(key, value);
+                }
+            }
+        }
+    }
+
+    /// Let `change` reorder the entries, then index them anew. If it panics the map is empty.
+    pub(crate) fn reorder(&mut self, change: impl FnOnce(&mut [(K, V)])) {
+        let mut entries = core::mem::take(&mut self.entries);
+        let chunks = core::mem::take(&mut self.chunks).len();
+        change(&mut entries);
+        self.entries = entries;
+        self.rehash(chunks.max(1));
     }
 
     #[inline(always)]
