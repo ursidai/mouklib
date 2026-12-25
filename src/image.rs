@@ -8,6 +8,7 @@
 //!
 //! | Structure | Use |
 //! |---|---|
+//! | [`HybridBitVec`](crate::hybrid::HybridBitVec) | compressed masks with zero and one rank and select |
 //! | [`EliasFano`](crate::elias_fano::EliasFano), [`StrataBitmap`](crate::strata::StrataBitmap) | compressed sorted lists and sets |
 //! | [`STreeU32`](crate::stree::STreeU32), [`STreeU64`](crate::stree::STreeU64), [`PgmIndex`](crate::pgm::PgmIndex) | search in sorted keys |
 //! | [`FrozenMapU64`](crate::frozen::FrozenMapU64), [`FrozenSetU64`](crate::frozen::FrozenSetU64), [`MphfU64`](crate::frozen::MphfU64) | exact point lookups and minimal perfect hashing |

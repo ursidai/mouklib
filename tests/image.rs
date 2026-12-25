@@ -8,6 +8,7 @@ use mouklib::elias_fano::EliasFano;
 use mouklib::filter::{BinaryFuse8, BinaryFuse16};
 use mouklib::frozen::{FrozenMapU64, FrozenSetU64, MphfU64};
 use mouklib::graph::{CsrGraph, bridges};
+use mouklib::hybrid::HybridBitVec;
 use mouklib::image::{
     Advice, Bundle, BundleWriter, Image, ImageError, Load, Mappable, SharedSlice, Store,
     write_atomic,
@@ -304,6 +305,19 @@ fn cases() -> Vec<Case> {
                 let mut a = all(&q, |&q| s.next_geq(q).map_or(!0, |(i, x)| x ^ i as u64));
                 a.extend(all(0..n, |i| s.get(i).unwrap_or(7)));
                 a.extend(all([()], |()| s.iter().count() as u64));
+                a
+            },
+        ));
+        let bits = n * 64;
+        let positions: Vec<_> = queries.iter().map(|&q| q as usize % (bits + 1)).collect();
+        out.push(case(
+            name("HybridBitVec"),
+            HybridBitVec::from_words(&v, bits),
+            move |s| {
+                let mut a = all(&positions, |&i| s.get(i).map_or(!0, u64::from));
+                a.extend(all(&positions, |&i| s.rank1(i) as u64));
+                a.extend(all(&positions, |&i| s.select1(i).map_or(!0, |x| x as u64)));
+                a.extend(all(&positions, |&i| s.select0(i).map_or(!0, |x| x as u64)));
                 a
             },
         ));

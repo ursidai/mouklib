@@ -2,7 +2,7 @@
 
 **Algorithmically optimal native Rust data structures, streaming statistical sketches, and SIMD processing kernels** — engineered to close the high-performance systems gaps left open by `std`, Meta's **Folly**, Google's **Abseil**, and fragmented crates, and push beyond them with **2016–2025 academic breakthroughs**.
 
-- **42 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
+- **43 cohesive, production-hardened modules** on stable Rust (Edition 2024, MSRV 1.89), **MIT licensed**
 - **Runtime hardware dispatch:** automatically engages **AVX-512F + AVX-512BW + AVX-512 VBMI + VAES → AVX2 + AES-NI → SSE2 / BMI2 → Portable Scalar** with zero compile-flag lock-in
 - **Zero runtime dependencies:** built-in [`FastHasher`](src/hash.rs) (`DefaultBuildHasher`) combines single-`mum` integer mixing, 4-lane parallel `mum` (`<= 128 B`), and runtime-dispatched **VAES / AES-NI** (`> 128 B`) — beating `foldhash`, `rapidhash`, and `xxh3` with zero `RUSTFLAGS` (plus built-in spec-exact **BLAKE3-256** in `mouklib::prolly`)
 - **Thoroughly documented & verified:** every data structure ships with `# Where It Shines` / `# Where to Use What` guidance, a crate-root decision matrix, runnable doctests, exhaustive differential/fuzz/avalanche/drop-leak/concurrency test suites, and zero `clippy --all-targets -D warnings` or `rustdoc -D warnings` diagnostics (verified for both default zero-dep and `--features blake3`)
@@ -31,8 +31,9 @@ Rust already has strong equivalents for a few C++ staples (`hashbrown` = Abseil 
 | `mouklib::bit_trie` | `BitTrie64` | 4-level 64-ary hardware **van Emde Boas Tree** — $O(1)$ worst-case `insert`/`remove`/`successor`/`predecessor`/`min`/`max` (**55× faster than `bbtree`**, **8.2× faster `contains` than `roaring`**) |
 | `mouklib::elias_fano` | `EliasFano` | **Succinct Monotone Sequence** (Folly `EliasFanoCoding` evolved): **8.5× smaller than `Vec<u64>`** with hardware **BMI2 `pdep`** + Vigna broadword `select1`/`select0` for $O(1)$ `get` & `next_geq` |
 | `mouklib::art` | `ArtMap`, `ArtIter` | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc trailing-key leaves, zero-alloc `iter`/`range`/`prefix_iter`/`lower_bound`, arbitrary prefix & empty keys; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
+| `mouklib::hybrid` | `HybridBitVec` | Compressed immutable masks with rank and select on zeros and ones. Query mapped row positions in place. |
 | `mouklib::strata` | `StrataBitmap` | **Transposed Elias-Fano Bitmap**: immutable compressed `u32` set, intersected 64 buckets per instruction without decompressing. **9%–59% smaller than Roaring** on random sets below one value in 16, **41%–58%** on clustered ones |
-| `mouklib::image` | `Mappable`, `Image`, `Bundle`, `SharedSlice`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, `StrataBitmap`, `PgmIndex`, `FrozenMapU64`, `FrozenSetU64`, `MphfU64`, `BinaryFuse8`, `BinaryFuse16`, `GrafiteFilter`, `CsrGraph`, `AliasTable`, plain arrays, and your own `Mappable` types are queried in place from a memory-mapped file, one or many per file. Opening takes about 0.1 ms at any size and allocates nothing |
+| `mouklib::image` | `Mappable`, `Image`, `Bundle`, `SharedSlice`, `write_atomic` | **Zero-Copy Index Files**: `EliasFano`, `STreeU32`, `STreeU64`, `StrataBitmap`, `HybridBitVec`, `PgmIndex`, `FrozenMapU64`, `FrozenSetU64`, `MphfU64`, `BinaryFuse8`, `BinaryFuse16`, `GrafiteFilter`, `CsrGraph`, `AliasTable`, plain arrays, and your own `Mappable` types are queried in place from a memory-mapped file, one or many per file. Opening takes about 0.1 ms at any size and allocates nothing |
 | `mouklib::prolly` | `ProllyTree`, `ProllyStore`, `blake3_hash` | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): canonical insertion-order-independent root hash, $O(1)$ CoW `branch()`, $O(\|\Delta\|\log N)$ subtree-skipping `diff()`, `three_way_merge()` that takes over whole subtrees, Merkle inclusion proofs. `ProllyStore` keeps versions in one crash-safe file and writes only changed nodes |
 | `mouklib::cow_btree` | `CowBTreeMap` | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`, right-biased splits, vectorized intra-node scan): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes (**394× faster than `Arc<BTreeMap>`**), **1.23× faster lookups & 1.49× faster sorted batch writes than `imbl::OrdMap`**, **2.03× faster lookups than `std::BTreeMap`** |
 
@@ -414,6 +415,33 @@ The map image occupied 73,680,128 bytes on disk and opened in 22 µs after writi
 
 Reproduce with `cd benches/storage && cargo run --release -- frozen mphf`. Medians of three runs on one pinned logical CPU of a shared Ryzen 9 9900X, Rust 1.100.1. The map benchmark rotates method order and takes the median of nine batches of 200,000 independent queries after a warmup batch. The numbers measure throughput. Dependent lookups and cold page faults can take longer.
 
+### 17. Rank and select on compressed row masks (unreleased)
+
+`HybridBitVec` stores 256 bits at a time as plain bytes, minority positions or run boundaries. It opens directly from a mapped `Image` or `Bundle`. For a live-row mask, `rank1(end)` counts live rows before `end`, and `select1(k)` finds the original row number of the zero-based live row `k`. The same operations work on deleted rows with `rank0` and `select0`.
+
+```rust
+use mouklib::hybrid::HybridBitVec;
+
+let live = HybridBitVec::from_words(&[0b10110], 5); // rows 1, 2 and 4
+assert_eq!(live.rank1(4), 2);
+assert_eq!(live.select1(2), Some(4));
+assert_eq!(live.select0(1), Some(3));
+assert_eq!(live.get(5), None);
+```
+
+The table gives **KiB / rank1 ns / select1 ns** for 16,777,216 bits. Sizes include the query directories. All methods answered the same queries, checked against an array of positions.
+
+| Input | HybridBitVec | sux Rank9 + Select9 | EliasFano |
+|---|---:|---:|---:|
+| Random, one bit set in 256 on average | 288 / 19.94 / 52.25 | 3,073 / 18.09 / 6.70 | 84 / 31.19 / 18.71 |
+| Alternating runs of 4,096 bits | 224 / 15.23 / 20.71 | 3,200 / 22.27 / 76.09 | 3,840 / 88.37 / 65.91 |
+| Mixed pages | 800 / 26.23 / 46.76 | 3,169 / 18.17 / 156.31 | 3,026 / 71.42 / 51.84 |
+| Random, half the bits set on average | 2,272 / 45.56 / 93.10 | 3,200 / 18.59 / 85.64 | 3,840 / 87.34 / 66.24 |
+
+Mixed pages cycle through 4,096 bits of zeros, ones, one random set bit per word and random words. The hybrid representation saves the most space on runs. Use Elias–Fano for compact sparse positions and indexed plain words for fast rank on random data. An unindexed array takes 2,048 KiB and is a good choice for access alone.
+
+Run `cd benches/storage && cargo run --release -- hybrid`. Medians of three runs on one pinned logical CPU of a shared Ryzen 9 9900X with Rust 1.100.1. Each run rotates method order and takes the median of nine rounds of 100,000 uniform queries after warmup. Timings varied under contention, particularly `Select9` on mixed pages (70–201 ns).
+
 ---
 
 ## Where to Use What (Quick Selection Guide)
@@ -426,6 +454,7 @@ Reproduce with `cd benches/storage && cargo run --release -- frozen mphf`. Media
 | In-memory **persistent snapshots** (`clone()` = $O(1)$) with sparse or sorted-batch writes | `mouklib::cow_btree::CowBTreeMap` | Zero BLAKE3 overhead, 2× faster reads than `std::BTreeMap`, 394× faster shared writes than `Arc<BTreeMap>`. Use `ProllyTree` if you need Merkle proofs or WAN `diff`/`three_way_merge`. |
 | Versions, snapshots, or branches that must **survive a restart** and share storage | `mouklib::prolly::ProllyStore` | A commit writes only changed nodes with one `fsync`; old versions open instantly and `diff` skips what they share. If you only need the newest version, `redb` commits and reads faster. |
 | Compressed `u32` sets (posting lists, facets) **built once, intersected often** | `mouklib::strata::StrataBitmap` | Smaller than Roaring and usually faster to intersect, with AVX-512 VBMI2 or AVX2. Pick `Layout::Sliced` if similar items have neighbouring ids. Use `roaring` for sets that change, CRoaring for mostly counting at 30–250 values per 65,536. |
+| Count live rows or find the position of the k-th live or deleted row | `mouklib::hybrid::HybridBitVec` | Compress runs and mixed regions. Use `EliasFano` for globally sparse position lists. |
 | Exact lookup of immutable, sparse 64-bit IDs | `mouklib::frozen::{FrozenMapU64, FrozenSetU64}` | Map an index file and query it directly. Use a slice for dense IDs, F14 for writes, or `STreeU64` for ranges. |
 | Large static indexes in a daemon that must **start fast and stay small** | `mouklib::image::{Image, Bundle}` + any `Mappable` | Queried in the mapped file; the kernel shares and evicts the pages. `PgmIndex` + `SharedSlice` for sorted keys, `EliasFano` if they must be small, `BinaryFuse8` or `GrafiteFilter` in front of either. |
 | Incremental DAG cycle detection & live topological order (plugin call graphs, recipe/build DAGs) | `mouklib::graph::DynamicDag` | $O(1)$ forward edges + warm-start order hints (**130× faster than `petgraph`**). |
@@ -514,7 +543,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 # Full 11-arena divan SOTA benchmark suite
 cargo bench --bench sota
 
-# Bitmaps, mapped indexes, frozen dictionaries, stores, merges and batching
+# Bitmaps, rank/select, mapped indexes, frozen dictionaries, stores, merges and batching
 # (a package of its own: about 150 dependencies and a C compiler)
 (cd benches/storage && cargo run --release)
 

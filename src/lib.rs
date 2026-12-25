@@ -7,7 +7,7 @@
 //! Automatic runtime **AVX-512F + AVX-512BW + AVX-512 VBMI → AVX2 → SSE2 / BMI2 → Portable Scalar**
 //! dispatch on stable Rust (Edition 2024, MSRV 1.89).
 //!
-//! ## Complete Module Guide (42 High-Performance Modules)
+//! ## Complete Module Guide (43 High-Performance Modules)
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -26,8 +26,9 @@
 //! | [`pgm`] | [`pgm::PgmIndex`] | **VLDB '20 Optimal Learned PGM-Index**: **2.2 KiB total index for 1M keys** (3,750× smaller than data) + AVX-512 scan |
 //! | [`bit_trie`] | [`bit_trie::BitTrie64`] | 64-ary hardware **van Emde Boas Tree**: $O(1)$ `succ`/`pred` (**55× faster than `bbtree`**, **8× faster `contains` than `roaring`**) |
 //! | [`elias_fano`] | [`elias_fano::EliasFano`] | **Succinct Monotone Sequence**: **8.5× smaller than `Vec<u64>`** with BMI2 `pdep` $O(1)$ `get` & `next_geq` |
+//! | [`hybrid`] | [`hybrid::HybridBitVec`] | Compressed immutable masks with rank and select on zeros and ones, including in mapped files |
 //! | [`strata`] | [`strata::StrataBitmap`] | **Transposed Elias-Fano Bitmap**: immutable compressed `u32` set intersected 64 buckets per instruction on the compressed form; smaller than Roaring on sparse and clustered sets |
-//! | [`image`] | [`image::Mappable`], [`image::Image`], [`image::Bundle`], [`image::SharedSlice`] | **Zero-Copy Index Files**: search trees, [`pgm::PgmIndex`], [`elias_fano::EliasFano`], [`strata::StrataBitmap`], filters, graphs, and your own types query a memory-mapped file in place |
+//! | [`image`] | [`image::Mappable`], [`image::Image`], [`image::Bundle`], [`image::SharedSlice`] | **Zero-Copy Index Files**: search trees, [`pgm::PgmIndex`], [`elias_fano::EliasFano`], [`hybrid::HybridBitVec`], [`strata::StrataBitmap`], filters, graphs, and your own types query a memory-mapped file in place |
 //! | [`art`] | [`art::ArtMap`], [`art::ArtIter`] | Tagged-pointer optimistic **Adaptive Radix Tree** (64B `Node4`, SSE2 `Node16`, single-alloc leaves, zero-alloc `range`/`iter`/`prefix_iter`; **4.4×–5.7× faster than `std::BTreeMap`**, **1.8×–2.4× faster than `blart`**) |
 //! | [`prolly`] | [`prolly::ProllyTree`], [`prolly::ProllyStore`], [`prolly::blake3_hash`] | **History-Independent BLAKE3 Prolly B+ Tree** (SRDS '19 / Prolly): $O(1)$ CoW branches, $O(\|\Delta\|\log N)$ subtree-skipping `diff`, `three_way_merge` that takes over whole subtrees, Merkle proofs, crash-safe version store that writes only changed nodes |
 //! | [`cow_btree`] | [`cow_btree::CowBTreeMap`] | **Non-Cryptographic Path-Copying CoW B+ Tree** (`B = 32`): $O(1)$ snapshots, $O(\log_{32} N)$ shared writes, zero-alloc unique mutations, batched sorted-run updates |
@@ -89,7 +90,8 @@
 //!   [`prolly::ProllyTree`] when you need **$O(1)$ CoW branching, $O(|\Delta|\log N)$ subtree-skipping
 //!   diff/merge, or BLAKE3 Merkle proofs**, with [`prolly::ProllyStore`] to keep its versions on
 //!   disk; [`strata::StrataBitmap`] for compressed `u32` sets that are built once and intersected
-//!   often; [`image::Mappable`] to query indexes in memory-mapped files; [`stree::STreeU32`] / [`stree::STreeU64`] for
+//!   often; [`hybrid::HybridBitVec`] for positions and prefix counts in immutable masks;
+//!   [`image::Mappable`] to query indexes in memory-mapped files; [`stree::STreeU32`] / [`stree::STreeU64`] for
 //!   static SIMD-searched sorted integer arrays; [`pgm::PgmIndex`] for tiny-footprint learned
 //!   indexes; [`elias_fano::EliasFano`] for 4×–10× compressed monotone `u64` sequences;
 //!   [`bit_trie::BitTrie64`] for $O(1)$ `successor`/`predecessor` over `[0, 2^24)`.
@@ -191,6 +193,7 @@ pub mod graph;
 pub mod grid_map;
 pub mod hash;
 pub mod heavy_hitters;
+pub mod hybrid;
 pub mod image;
 pub mod kll;
 pub mod merge;
