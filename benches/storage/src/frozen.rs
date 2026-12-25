@@ -6,7 +6,7 @@ use dsi_progress_logger::no_logs;
 use hashbrown::HashMap;
 use mouklib::f14::F14ValueMap;
 use mouklib::filter::BinaryFuse8;
-use mouklib::frozen::{FrozenMapU64, FrozenSetU64};
+use mouklib::frozen::{FrozenMapU64, FrozenSetU64, MphfU64};
 use mouklib::hash::mix64;
 use mouklib::image::{Image, Mappable, write_atomic};
 use ptr_hash::{DefaultPtrHash, PtrHashParams};
@@ -90,6 +90,39 @@ fn measure<T: Copy + Default + std::fmt::Debug + PartialEq>(
             );
         }
     }
+}
+
+// A bare MPHF only assigns slots to members. Check that the slots form a
+// permutation, then measure known keys without touching any stored records.
+pub fn mphf() {
+    let keys: Vec<_> = (0..N as u64).map(mix64).collect();
+    let index = build("MphfU64", || MphfU64::try_from_keys(&keys).unwrap());
+    let mut seen = vec![false; N];
+    for &key in &keys {
+        let slot = index.index(key).unwrap();
+        assert!(!std::mem::replace(&mut seen[slot], true));
+    }
+    let mut times = Vec::new();
+    let mut out = vec![0usize; QUERIES];
+    for round in 0..=ROUNDS {
+        let queries: Vec<_> = (0..QUERIES)
+            .map(|i| keys[(mix64((i + round * QUERIES) as u64) % N as u64) as usize])
+            .collect();
+        let start = Instant::now();
+        for (dest, &key) in out.iter_mut().zip(black_box(&queries)) {
+            *dest = index.index(key).unwrap();
+        }
+        black_box(&out);
+        let elapsed = start.elapsed().as_secs_f64() * 1e9 / QUERIES as f64;
+        if round != 0 {
+            times.push(elapsed);
+        }
+    }
+    println!(
+        "MphfU64 on {N} keys, {} bytes, {:.3} ns per known key (slot only)",
+        index.memory_bytes(),
+        median(times)
+    );
 }
 
 pub fn run() {

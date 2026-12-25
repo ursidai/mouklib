@@ -1,7 +1,7 @@
 # A package of its own, so that the competitors (a C compiler for CRoaring, about 150 crates for
 # `sux` and `prolly-map`) stay out of the library's own builds, tests and lockfile.
 #
-#     cd benches/storage && cargo run --release [bitmap|postings|index|store|merge|batch|frozen]
+#     cd benches/storage && cargo run --release [bitmap|postings|index|store|merge|batch|frozen|mphf]
 [package]
 name = "mouklib-storage-bench"
 version = "0.0.0"

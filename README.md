@@ -410,7 +410,9 @@ assert_eq!(values, [Some(18), None, Some(0)]);
 
 The map image occupied 73,680,128 bytes on disk and opened in 22 µs after writing. Opening reads the header. The lookup timings are for warmed mappings. At 50% hits, batching more than doubled throughput. PtrHash led scalar map lookups at that hit rate, and batched F14 won when every query missed. Construction took 787 ms for `FrozenMapU64`, 562 ms for PtrHash with pairs, 269 ms for PHastR with pairs and 103 ms for hashbrown.
 
-Reproduce with `cd benches/storage && cargo run --release -- frozen`. Medians of three runs on one pinned logical CPU of a shared Ryzen 9 9900X, Rust 1.100.1. Each run rotates method order and takes the median of nine batches of 200,000 independent queries after a warmup batch. The numbers measure throughput. Dependent lookups and cold page faults can take longer.
+**Slot assignment alone.** `MphfU64` used 1,680,000 bytes for 4.5 million keys (2.99 bits/key). The first three runs took 2.28–2.31 ns per known key. Under heavier load on the same shared machine, nine more runs ranged from 2.33 to 8.47 ns. This skips reading and verifying the key or fetching a value. Use the map timings above to estimate the cost of an exact lookup.
+
+Reproduce with `cd benches/storage && cargo run --release -- frozen mphf`. Medians of three runs on one pinned logical CPU of a shared Ryzen 9 9900X, Rust 1.100.1. The map benchmark rotates method order and takes the median of nine batches of 200,000 independent queries after a warmup batch. The numbers measure throughput. Dependent lookups and cold page faults can take longer.
 
 ---
 

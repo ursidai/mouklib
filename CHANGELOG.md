@@ -7,7 +7,7 @@ Dates use UTC. Benchmark results come from each version’s README.
 ### Added
 
 - `frozen::{FrozenMapU64, FrozenSetU64, MphfU64}` for immutable 64-bit keys. The map and set check full keys, support allocation-free batch lookups and use about three extra bits per entry. All three types can open in place from `Image` and `Bundle`.
-- The `frozen` section in `benches/storage` compares scalar, batched and mapped lookups with F14, hashbrown, PtrHash and PHastR.
+- The `frozen` section in `benches/storage` compares scalar, batched and mapped lookups with F14, hashbrown, PtrHash and PHastR. The `mphf` section measures slot assignment on known members.
 
 ## [0.6.0](https://github.com/ursidai/mouklib/compare/v0.5.0...v0.6.0) - 2026-12-25
 
