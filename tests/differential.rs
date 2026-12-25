@@ -4325,3 +4325,196 @@ fn philox_batches_match_the_scalar_block() {
         }
     }
 }
+
+// ============================================================================
+// 35. Ordered 2-D Point Map (`mouklib::grid_map`)
+// ============================================================================
+
+/// Compares every reading operation of `map` with `reference`.
+fn check_grid_map(
+    map: &mut mouklib::grid_map::GridMap<u64>,
+    reference: &mut BTreeMap<(i32, i32), u64>,
+    probes: &[(i32, i32)],
+) {
+    assert_eq!(map.len(), reference.len());
+    assert_eq!(map.is_empty(), reference.is_empty());
+    assert_eq!(map.iter().len(), reference.len());
+    assert!(map.iter().eq(reference.iter().map(|(k, v)| (*k, v))));
+    assert!(map.keys().eq(reference.keys().copied()));
+    assert!(map.values().eq(reference.values()));
+    assert!(
+        map.iter_mut()
+            .eq(reference.iter_mut().map(|(k, v)| (*k, v)))
+    );
+    let mut out = vec![None; probes.len()];
+    map.get_batch_into(probes, &mut out);
+    for (key, batched) in probes.iter().zip(out) {
+        map.prefetch(*key);
+        map.prefetch_value(*key);
+        assert_eq!(map.get(*key), reference.get(key));
+        assert_eq!(batched, reference.get(key));
+        assert_eq!(map.contains_key(*key), reference.contains_key(key));
+        let after = reference.range(key..).map(|(k, v)| (*k, v));
+        assert_eq!(map.first_at_or_after(*key), after.clone().next());
+        assert!(map.iter_from(*key).take(40).eq(after.take(40)));
+    }
+}
+
+#[test]
+fn grid_map_matches_btree_map() {
+    use mouklib::grid_map::GridMap;
+
+    let ends = [i32::MIN, i32::MIN + 1, -17, -16, -1, 0, 15, 16, i32::MAX];
+    // From one full tile, over windows and a few clusters, to keys alone on the whole plane.
+    for (shape, spread) in [16, 40, 400, 6_000, i32::MAX].into_iter().enumerate() {
+        for clusters in [1, 3] {
+            let mut rng = Rng::new(0x9219_0001 + shape as u64);
+            let mut map = GridMap::new();
+            let mut reference = BTreeMap::new();
+            for step in 0..12_000u64 {
+                // All keys wander off with time, and at times most are removed.
+                let (drift, shrinking) = ((step / 500) as i32 * 9, step / 2_000 % 2 == 1);
+                let key = if rng.next_usize(200) == 0 {
+                    (ends[rng.next_usize(9)], ends[rng.next_usize(9)])
+                } else {
+                    let far = rng.next_usize(clusters) as i32 * 900_000_000;
+                    let mut near = || (rng.next_u32() as i32 % spread).wrapping_add(drift);
+                    (near().wrapping_add(far), near().wrapping_sub(far))
+                };
+                match rng.next_usize(10) {
+                    0..=3 => assert_eq!(map.insert(key, step), reference.insert(key, step)),
+                    4 => {
+                        *map.get_or_default(key) += step;
+                        *reference.entry(key).or_default() += step;
+                    }
+                    5 => {
+                        let old = map.get_or_insert_with(key, || step);
+                        assert_eq!(old, reference.entry(key).or_insert(step));
+                    }
+                    6 => assert_eq!(map.get_mut(key), reference.get_mut(&key)),
+                    _ => {
+                        assert_eq!(map.remove(key), reference.remove(&key));
+                        // Random keys seldom hit, so take some that are there.
+                        for _ in 0..if shrinking { 3 } else { 1 } {
+                            let next = map.first_at_or_after(key).map(|(k, _)| k);
+                            assert_eq!(next, reference.range(key..).next().map(|(k, _)| *k));
+                            if let Some(next) = next {
+                                assert_eq!(map.remove(next), reference.remove(&next));
+                            }
+                        }
+                    }
+                }
+                assert_eq!(map.len(), reference.len());
+                if step % 600 == 0 {
+                    let mut probes: Vec<_> = reference.keys().copied().step_by(7).collect();
+                    probes.extend(ends.iter().flat_map(|x| ends.map(|z| (*x, z))));
+                    probes.push((key.0, key.1.wrapping_add(1)));
+                    check_grid_map(&mut map, &mut reference, &probes);
+                }
+            }
+
+            let parity = |k: (i32, i32), v: u64| (k.0 ^ k.1) as u64 % 3 == v % 3;
+            let mut seen = Vec::new();
+            let taken = map.extract_if(|k, v| {
+                seen.push(k);
+                parity(k, *v)
+            });
+            assert!(seen.iter().eq(reference.keys()), "asked in key order");
+            let expect: Vec<_> = (reference.iter())
+                .filter(|(k, v)| parity(**k, **v))
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            assert_eq!(taken, expect);
+            reference.retain(|k, v| !parity(*k, *v));
+            check_grid_map(&mut map, &mut reference, &[(0, 0)]);
+            map.retain(|k, _| k.0 % 2 == 0);
+            reference.retain(|k, _| k.0 % 2 == 0);
+            check_grid_map(&mut map, &mut reference, &[(0, 0)]);
+
+            for value in map.values_mut() {
+                *value = value.wrapping_mul(3);
+            }
+            reference.values_mut().for_each(|v| *v = v.wrapping_mul(3));
+            assert!(map.clone().into_iter().eq(reference.clone()));
+            assert_eq!(format!("{map:?}"), format!("{reference:?}"));
+            for key in reference.keys() {
+                assert!(map.remove(*key).is_some());
+            }
+            assert!(map.is_empty() && map.iter().next().is_none());
+            assert_eq!(map, GridMap::default());
+        }
+    }
+}
+
+#[test]
+fn grid_map_does_not_show_its_history() {
+    use mouklib::grid_map::GridMap;
+
+    let mut rng = Rng::new(0x9219_0002);
+    for spread in [30u32, 3_000, u32::MAX] {
+        let mut entries: Vec<((i32, i32), u32)> = (0..700)
+            .map(|i| {
+                let mut at = || (rng.next_u32() % spread) as i32;
+                ((at(), at()), i)
+            })
+            .collect();
+        entries.sort_unstable();
+        entries.dedup_by_key(|(key, _)| *key);
+        let sorted: GridMap<u32> = entries.iter().copied().collect();
+
+        // Backwards, and with keys that come and go: some of them far away.
+        let mut other = GridMap::new();
+        for (i, (key, value)) in entries.iter().rev().enumerate() {
+            other.insert((key.0.wrapping_add(i as i32 * 5_000), !key.1), 0);
+            other.insert(*key, *value);
+        }
+        other.retain(|key, _| entries.binary_search_by_key(&key, |(k, _)| *k).is_ok());
+        assert_eq!(sorted, other);
+        assert!(sorted.iter().eq(other.iter()));
+
+        let (mut low, mut high) = (GridMap::new(), GridMap::new());
+        let (a, b) = entries.split_at(entries.len() / 3);
+        high.extend(b.iter().copied());
+        low.append(&mut high);
+        assert!(high.is_empty());
+        high.extend(a.iter().map(|(key, value)| (*key, value + 1)));
+        low.append(&mut high);
+        assert!(low != sorted, "values differ");
+        low.extend(a.iter().copied());
+        assert_eq!(low, sorted);
+    }
+}
+
+#[test]
+fn grid_map_drops_each_value_once() {
+    use mouklib::grid_map::GridMap;
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let count = || live.load(Ordering::Relaxed);
+    let mut rng = Rng::new(0x9219_0003);
+    for spread in [50, 100_000] {
+        let mut map = GridMap::new();
+        for id in 0..4_000 {
+            let mut at = || rng.next_u32() as i32 % spread;
+            let key = (at(), at());
+            if id % 3 == 0 {
+                let next = map.first_at_or_after(key).map(|(k, _)| k);
+                drop(next.and_then(|k| map.remove(k)));
+            } else {
+                map.insert(key, DropToken::new(id, &live));
+            }
+            assert_eq!(count(), map.len());
+        }
+        let copy = map.clone();
+        assert_eq!(count(), 2 * map.len());
+        let taken = map.extract_if(|_, token| token.id % 2 == 0);
+        assert_eq!(count(), copy.len() + map.len() + taken.len());
+        drop(taken);
+        let mut some = copy.into_iter();
+        drop(some.nth(100));
+        drop(some);
+        assert_eq!(count(), map.len());
+        map.clear();
+        assert_eq!(count(), 0);
+    }
+}

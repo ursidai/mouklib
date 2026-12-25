@@ -173,6 +173,7 @@ pub mod exp_histogram;
 pub mod f14;
 pub mod filter;
 pub mod graph;
+pub mod grid_map;
 pub mod hash;
 pub mod heavy_hitters;
 pub mod kll;
