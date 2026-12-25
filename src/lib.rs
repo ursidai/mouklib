@@ -171,6 +171,7 @@ pub mod cdc;
 pub mod concurrent;
 pub mod count_min;
 pub mod cow_btree;
+pub mod crowd;
 pub mod dynamic_graph;
 pub mod elastic;
 pub mod elias_fano;
