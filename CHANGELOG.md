@@ -10,6 +10,8 @@ Dates use UTC. Benchmark results come from each version’s README.
 - The `frozen` section in `benches/storage` compares scalar, batched and mapped lookups with F14, hashbrown, PtrHash and PHastR. The `mphf` section measures slot assignment on known members.
 - `hybrid::HybridBitVec` supports access, rank and select for both bit values in compressed and mapped masks. The `hybrid` benchmark compares it with indexed plain words and Elias–Fano.
 - `count_min::AdaptiveCountMin` estimates frequencies with short counters and optional growth up to a specified table budget. The `frequency` benchmark compares its error with `CountMinCu`.
+- `wavelet::WaveletMatrixU32` combines hybrid bit vectors for exact access, rank, select, range counts and order statistics. `wavelet::TimeSeriesU32` adds Elias–Fano timestamps. Both open from images and bundles.
+- The `request_latency` example links a frozen request-ID map to a time series. The `wavelet` storage benchmark compares exact window counts and p95 with plain arrays.
 
 ## [0.6.0](https://github.com/ursidai/mouklib/compare/v0.5.0...v0.6.0) - 2026-12-25
 

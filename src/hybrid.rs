@@ -6,6 +6,9 @@
 //! of three encodings for each 256 bits. Queries read a single encoded block,
 //! including when opened directly from an [image](crate::image).
 //!
+//! [`WaveletMatrixU32`](crate::wavelet::WaveletMatrixU32) uses one such mask
+//! per bit level to answer range queries on integer columns.
+//!
 //! # Where to Use What
 //! Use [`crate::elias_fano::EliasFano`] for a globally sparse sorted list,
 //! [`crate::strata::StrataBitmap`] for intersections, or plain words for
@@ -294,6 +297,14 @@ impl HybridBitVec {
     /// Read the bit at `i`, or `None` for an out-of-bounds position.
     pub fn get(&self, i: usize) -> Option<bool> {
         (i < self.len).then(|| self.locate(i).1.get(i % BLOCK))
+    }
+
+    // A wavelet descent needs both the branch and the position within it.
+    // Locate the block once so both answers share the header walk.
+    pub(crate) fn bit_and_rank1(&self, i: usize) -> (bool, usize) {
+        let (before, block) = self.locate(i);
+        let offset = i % BLOCK;
+        (block.get(offset), before + block.rank1(offset))
     }
 
     /// Count ones strictly before `end`. Positions past the end are clamped.

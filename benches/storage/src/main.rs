@@ -11,6 +11,7 @@ mod hybrid;
 mod index;
 mod merge;
 mod store;
+mod wavelet;
 
 use std::hint::black_box;
 use std::path::PathBuf;
@@ -85,7 +86,7 @@ fn main() {
     {
         return index::row_process(rest);
     }
-    let sections: [(&str, fn()); 10] = [
+    let sections: [(&str, fn()); 11] = [
         ("bitmap", bitmap::operations),
         ("postings", bitmap::postings),
         ("index", index::run),
@@ -96,6 +97,7 @@ fn main() {
         ("mphf", frozen::mphf),
         ("hybrid", hybrid::run),
         ("frequency", frequency::run),
+        ("wavelet", wavelet::run),
     ];
     for (name, run) in sections {
         if args.is_empty() || args.iter().any(|a| a == name) {

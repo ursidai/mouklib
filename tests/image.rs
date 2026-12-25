@@ -17,6 +17,7 @@ use mouklib::pgm::PgmIndex;
 use mouklib::range_filter::GrafiteFilter;
 use mouklib::strata::{Layout, StrataBitmap};
 use mouklib::stree::{STreeU32, STreeU64};
+use mouklib::wavelet::{TimeSeriesU32, WaveletMatrixU32};
 
 struct Rng(u64);
 impl Rng {
@@ -318,6 +319,31 @@ fn cases() -> Vec<Case> {
                 a.extend(all(&positions, |&i| s.rank1(i) as u64));
                 a.extend(all(&positions, |&i| s.select1(i).map_or(!0, |x| x as u64)));
                 a.extend(all(&positions, |&i| s.select0(i).map_or(!0, |x| x as u64)));
+                a
+            },
+        ));
+        let values: Vec<_> = v.iter().map(|&x| x as u32).collect();
+        out.push(case(
+            name("WaveletMatrixU32"),
+            WaveletMatrixU32::new(&values),
+            move |s| {
+                let mut a = all([0, n / 2, n], |i| s.get(i).map_or(!0, u64::from));
+                a.extend(all([0, 7, u32::MAX], |x| s.rank(x, n) as u64));
+                a.extend(all([0, 7, u32::MAX], |x| {
+                    s.select(x, 0).map_or(!0, |i| i as u64)
+                }));
+                a
+            },
+        ));
+        let mid = v.get(n / 2).copied().unwrap_or(0);
+        out.push(case(
+            name("TimeSeriesU32"),
+            TimeSeriesU32::from_sorted(&v, &values),
+            move |s| {
+                let mut a = all([0, mid, u64::MAX], |t| s.count(t.., 4..=999) as u64);
+                a.extend(all([0, n / 2, n], |k| {
+                    s.kth_smallest(..=mid, k).map_or(!0, u64::from)
+                }));
                 a
             },
         ));
