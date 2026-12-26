@@ -3,6 +3,10 @@
 //! weighted sums over the last `W` ticks within provable $\varepsilon$ relative error in
 //! $O(\frac{1}{\varepsilon} \log^2(\varepsilon W))$ space.
 //!
+//! The buckets summarize time, so a query returns a recent total. An OTLP
+//! exponential histogram instead groups observations by measured value. For
+//! percentiles of raw durations, see [`UddSketch`](crate::analytics::UddSketch).
+//!
 //! # Where It Shines
 //! - **Real-Time Rate Limiting & Sliding-Window Telemetry:** Exact sliding-window counts over
 //!   a 1-hour window at 100k events/sec require storing 360 million timestamps (> 2.8 GiB).

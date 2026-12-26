@@ -1,0 +1,21 @@
+method,state_B,add_ns,p99_ns,merge8_ns,p95_error_pct,max_error_pct,merged_p95_error_pct
+grid3,736,3.275,12.21,140.00,4.21174,4.31150,4.21174
+grid5,2584,4.560,50.56,381.00,1.06484,1.07868,1.06484
+grid6,4876,5.274,81.32,671.00,0.52797,0.54000,0.52797
+grid6_cut,4880,5.285,81.32,671.00,0.52797,0.54000,0.52797
+grid6_u64,9720,12.507,81.55,1263.00,0.52797,0.54000,0.52797
+grid8,17352,6.551,260.34,2215.00,0.13109,0.13445,0.13109
+udd1024,,16.034,103.40,8456.00,0.90724,0.97440,0.90724
+scale3 unknown decisions out of 162: 44
+scale5 unknown decisions out of 162: 11
+scale6 unknown decisions out of 162: 6
+scale6_cut unknown decisions out of 162: 0
+scale8 unknown decisions out of 162: 1
+explicit unknown decisions out of 162: 0
+threshold ns/update at 8192 groups: 1.415
+explicit ns/update at 8192 groups: 3.246
+grid5 ns/update at 8192 groups: 11.154
+grid6_cut ns/update at 8192 groups: 17.586
+grid6_u64 ns/update at 8192 groups: 25.567
+grid6 ns/update at 8192 groups: 17.532
+udd1024 ns/update at 8192 groups: 46.041

@@ -1,6 +1,18 @@
 # mouklib changelog
 
-Dates use UTC. Benchmark results come from each version’s README.
+Dates use UTC. See [benchmarks by workload](BENCHMARKS.md) for measurements.
+
+## [0.9.0](https://github.com/ursidai/mouklib/compare/v0.8.0...v0.9.0) - 2026-12-26
+
+### Added
+
+- `analytics::Histogram` and `Histogram32` record integer distributions with explicit boundaries, geometric spacing, or both. They support weighted updates, compatible bucket vectors, checked merging and retraction, percentile intervals and strict threshold count ranges.
+- `analytics::ThresholdCount` tracks one exact predicate in two counters. The sliding-window `ExponentialHistogram` remains available for recent totals.
+- [Histogram measurements](docs/benchmarks/histograms.md) cover update cost, accuracy, memory, sharded merges, decision ambiguity and interleaved groups. Run `cargo bench --bench histograms` to reproduce.
+
+### Documentation
+
+- The README links to a [selection guide](GUIDE.md) and a [benchmark index](BENCHMARKS.md). Existing measurements are organized by workload with reproduction commands.
 
 ## [0.8.0](https://github.com/ursidai/mouklib/compare/v0.7.0...v0.8.0) - 2026-12-25
 
@@ -19,7 +31,7 @@ Dates use UTC. Benchmark results come from each version’s README.
 ### Added
 
 - `search` and `analytics` group common imports by task. All original module paths remain available.
-- The benchmark-only compact sets experiment compares cache-line bins and peeling with existing static sets and filters. See [measurements and tradeoffs](benches/storage/COMPACT.md).
+- The benchmark-only compact sets experiment compares cache-line bins and peeling with existing static sets and filters. See [measurements and tradeoffs](https://github.com/ursidai/mouklib/blob/v0.9.0/benches/storage/COMPACT.md).
 
 - `frozen::{FrozenMapU64, FrozenSetU64, MphfU64}` for immutable 64-bit keys. The map and set check full keys, support allocation-free batch lookups and use about three extra bits per entry. All three types can open in place from `Image` and `Bundle`.
 - The `frozen` section in `benches/storage` compares scalar, batched and mapped lookups with F14, hashbrown, PtrHash and PHastR. The `mphf` section measures slot assignment on known members.

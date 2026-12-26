@@ -311,3 +311,15 @@ The [path events example](examples/path_events.rs) passes a prefix interval dire
 - **Images.** The `INV1` header stores the posting data length. A nested `LCD1` dictionary determines the directory length. The directory and data follow as aligned sections. Opening checks the outer dimensions, first position and sentinel. Each lookup checks its byte range and opens one packed slice or nested `STRA` image. A retained posting list shares the owner of the original bytes. Opening a large index therefore needs no per-term allocations. Use `Image::verify` to check the whole snapshot before querying it.
 
 The [catalog example](examples/catalog_search.rs) keeps product availability in a separate `StrataBitmap`. Intersecting availability with the sorted results lets the application change stock independently of the tag vocabulary.
+
+## 22. Integer value histograms
+
+[`Histogram` and `Histogram32`](src/histogram/mod.rs) classify nonnegative integer observations. A fixed immutable layout is shared by workers. The upper edges are inclusive. The first bucket starts at zero and each next bucket starts one tick after the preceding upper edge. No input is rounded to a floating-point tick.
+
+For geometric scale `s`, each octave has up to `w = 2^s` intervals. The grid stores exact floors of `2^(e+j/w)`. The [mantissa table](src/histogram/edges.rs) contains `floor(2^(63+i/256))` for `i = 0..255`. Because every supported width divides 256, the appropriate table entry shifted right by `63−e` gives the required floor. Exact powers of two are handled separately. Duplicate edges disappear and the last interval ends at the caller's maximum. Zero and one are singleton buckets when present.
+
+For `x > 1`, the leading bit of `x−1` selects the octave, placing exact powers of two in the preceding interval. A compact directory narrows the binary search to that octave. Extra explicit thresholds split the grid before constructing the directory. If the resulting edge count exceeds u16, or for arbitrary explicit layouts, use a global binary search. Only the counters are per group.
+
+Each update checks the value, total and bucket width before mutation. A merge requires identical edges. If the combined total fits a single counter, every bucket sum must fit. Otherwise a validation pass precedes the addition. Retraction first checks every bucket for underflow. Callers must identify the original contribution and ensure common units.
+
+Select the nearest rank with an exact u128 product and scan from the nearer tail. The selected interval is exact even when its representative is approximate. For a strict threshold inside one bucket, count the suffix beyond that bucket as definite and include the straddling bucket only in the possible total. At an upper edge the two answers coincide. See [measurements and error bounds](docs/benchmarks/histograms.md).

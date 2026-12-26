@@ -15,7 +15,7 @@
 //!
 //! These modules expose the same types as the individual algorithm modules.
 //!
-//! ## Complete Module Guide (47 Modules)
+//! ## Module guide
 //!
 //! ### Core Containers, Concurrency & Latency Hiding
 //! | Module | Key Types | Where It Shines |
@@ -58,6 +58,7 @@
 //! | [`uddsketch`] | [`uddsketch::UddSketch`] | **IEEE Access '20 UDDSketch**: strict bounded bucket memory + **provable worst-case relative value error** across +/- ranges |
 //! | [`kll`] | [`kll::KllSketch`] | **FOCS '16 KLL Sketch**: space-optimal, distribution-free **provable rank-error quantiles** for any `Ord + Clone` type |
 //! | [`ultraloglog`] | [`ultraloglog::UltraLogLog`] | **VLDB '24 UltraLogLog** ($d=2$): **28% smaller than HyperLogLog** + Cramér–Rao optimal MLE (≤ 1% error in 4 KiB) |
+//! | [`histogram`] | [`histogram::Histogram`], [`histogram::Histogram32`], [`histogram::ThresholdCount`] | Mergeable integer distributions, percentile intervals and exact threshold counts |
 //! | [`exp_histogram`] | [`exp_histogram::ExponentialHistogram`] | **DGIM Exponential Histogram**: sliding-window counting & weighted sums within $\varepsilon$ error in $O(\frac{1}{\varepsilon}\log^2(\varepsilon W))$ space |
 //! | [`heavy_hitters`] | [`heavy_hitters::WeightedHeavyHitters`] | **Weighted Space-Saving Top-$k$** backed by F14 + indexed min-heap: zero false negatives, mergeable, exact bounds |
 //! | [`count_min`] | [`count_min::CountMinCu`], [`count_min::AdaptiveCountMin`] | Conservative-update frequency sketches with mergeable full-width counters or short counters and optional growth |
@@ -214,6 +215,7 @@ pub mod graph;
 pub mod grid_map;
 pub mod hash;
 pub mod heavy_hitters;
+pub mod histogram;
 pub mod hybrid;
 pub mod image;
 pub mod kll;
