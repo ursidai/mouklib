@@ -12,10 +12,10 @@
 //!   a 1-hour window at 100k events/sec require storing 360 million timestamps (> 2.8 GiB).
 //!   `ExponentialHistogram` delivers **1% accuracy in a few KiB of RAM** with $O(1)$ amortized
 //!   updates and queries!
-//! - **Unit & Arbitrary Positive Weighted Streams:** Each power-of-2 tier $2^p$ maintains its
-//!   own strictly chronological `VecDeque` so arbitrary integer weights (`add_weighted(ts, w)`)
-//!   decompose into exact binary tiers while preserving both exact window expiration and the
-//!   provable worst-case $\varepsilon$ relative error bound!
+//! - **Unit & Arbitrary Positive Weighted Streams:** `add_weighted(ts, w)` acts like `w` unit
+//!   events at the same time, in $O(\log w)$ amortized. Every bucket is therefore at least as old as
+//!   all smaller ones, so only the oldest can straddle the edge of the window, which keeps the
+//!   $\varepsilon$ relative error bound for weights too.
 //!
 //! # Example
 //! ```
@@ -33,12 +33,81 @@
 
 use std::collections::VecDeque;
 
+/// `count` equal buckets that cover `start_ts..=end_ts`. There is more than one only if
+/// `start_ts == end_ts`.
 #[derive(Clone, Copy, Debug)]
-struct Bucket {
-    /// Earliest timestamp merged into this bucket.
+struct Run {
+    /// Earliest timestamp merged into each bucket.
     start_ts: u64,
-    /// Latest timestamp merged into this bucket.
+    /// Latest timestamp merged into each bucket.
     end_ts: u64,
+    count: u64,
+}
+
+/// Buckets of the same weight in chronological order (oldest at front, newest at back).
+#[derive(Clone, Debug, Default)]
+struct Tier {
+    runs: VecDeque<Run>,
+    /// Number of buckets in all runs.
+    len: u64,
+}
+
+impl Tier {
+    /// Append buckets that are at least as new as all others.
+    #[inline]
+    fn push(&mut self, run: Run) {
+        self.len += run.count;
+        if let Some(newest) = self.runs.back_mut()
+            && newest.start_ts == run.end_ts
+        {
+            // `newest` ends no later than `run` starts, so all of them have this one timestamp.
+            newest.count += run.count;
+        } else {
+            self.runs.push_back(run);
+        }
+    }
+
+    /// Merge the `2 * pairs` oldest buckets into `pairs` buckets of the next tier.
+    fn merge_oldest(&mut self, pairs: u64, next: &mut Tier) {
+        let mut left = 2 * pairs;
+        self.len -= left;
+        // Start of a bucket that still needs a partner from the next run.
+        let mut unpaired = None;
+        while left > 0 {
+            let Some(run) = self.runs.front_mut() else {
+                unreachable!("a tier has fewer buckets than its length")
+            };
+            let Run {
+                start_ts, end_ts, ..
+            } = *run;
+            let taken = run.count.min(left);
+            run.count -= taken;
+            if run.count == 0 {
+                self.runs.pop_front();
+            }
+            left -= taken;
+
+            let mut rest = taken;
+            if let Some(start_ts) = unpaired.take() {
+                next.push(Run {
+                    start_ts,
+                    end_ts,
+                    count: 1,
+                });
+                rest -= 1;
+            }
+            if rest >= 2 {
+                next.push(Run {
+                    start_ts,
+                    end_ts,
+                    count: rest / 2,
+                });
+            }
+            if rest % 2 == 1 {
+                unpaired = Some(start_ts);
+            }
+        }
+    }
 }
 
 /// Tiered sliding-window Exponential Histogram (DGIM) with provable $\varepsilon$ relative
@@ -52,10 +121,10 @@ struct Bucket {
 pub struct ExponentialHistogram {
     window: u64,
     /// Maximum buckets allowed per power-of-2 tier (`k + 1` where `k = ceil(1 / eps)`).
-    max_per_tier: usize,
-    /// `tiers[p]` holds all live buckets of weight `2^p` in strictly non-increasing `end_ts`
-    /// order (newest at front, oldest at back).
-    tiers: Vec<VecDeque<Bucket>>,
+    max_per_tier: u64,
+    /// `tiers[p]` holds all live buckets of weight `2^p`. None of them is newer than any bucket of
+    /// a lower tier. The last tier is not empty.
+    tiers: Vec<Tier>,
     /// Running exact sum of all live buckets across all tiers.
     total: u64,
     /// Most recent timestamp observed.
@@ -74,16 +143,15 @@ impl ExponentialHistogram {
             epsilon > 0.0 && epsilon < 1.0 && epsilon.is_finite(),
             "epsilon must be in (0.0, 1.0)"
         );
-        // Keeping `max_per_tier = k + 1` guarantees that every merged straddling bucket of
-        // size `2^p` has at least `k` witness buckets of size `2^{p-1}` strictly inside the
-        // window in disjoint tier `p - 1`, proving total relative error `<= 1/k <= epsilon`
-        // even for arbitrary mixed weighted streams!
-        let k = (1.0 / epsilon).ceil() as usize;
-        let max_per_tier = (k + 1).max(2);
+        // A tier that overflows keeps at least `k` buckets. So if the oldest bucket, of size `2^p`,
+        // straddles the edge of the window, each tier below `p` has at least `k` buckets inside.
+        // They sum to `k * (2^p - 1)` or more, and the oldest has at least 1 inside, while the
+        // estimate is off by at most `2^(p-1)`: a relative error `<= 1/k <= epsilon`.
+        let k = (1.0 / epsilon).ceil() as u64;
         Self {
             window,
-            max_per_tier,
-            tiers: vec![VecDeque::with_capacity(max_per_tier + 2)],
+            max_per_tier: k.saturating_add(1),
+            tiers: Vec::new(),
             total: 0,
             last_ts: 0,
         }
@@ -95,8 +163,10 @@ impl ExponentialHistogram {
     }
 
     /// Total number of live buckets across all power-of-2 tiers.
+    ///
+    /// Equal buckets are stored once with a count, so this can exceed the number stored.
     pub fn num_buckets(&self) -> usize {
-        self.tiers.iter().map(VecDeque::len).sum()
+        self.tiers.iter().map(|tier| tier.len as usize).sum()
     }
 
     /// Record a single unit event at monotonic timestamp `ts`.
@@ -105,151 +175,99 @@ impl ExponentialHistogram {
         self.add_weighted(ts, 1);
     }
 
-    /// Record a positive integer `weight` at monotonic timestamp `ts`.
-    pub fn add_weighted(&mut self, ts: u64, mut weight: u64) {
+    /// Record a positive integer `weight` at monotonic timestamp `ts`, like `weight` calls of
+    /// [`ExponentialHistogram::add`].
+    ///
+    /// The live sum can't exceed `u64::MAX`: weight beyond that is dropped.
+    pub fn add_weighted(&mut self, ts: u64, weight: u64) {
         debug_assert!(
             ts >= self.last_ts,
             "ExponentialHistogram requires non-decreasing timestamps"
         );
-        if ts > self.last_ts {
-            self.last_ts = ts;
-            self.expire(ts);
-        }
+        // Without debug assertions, a late event counts as one at `last_ts`, to keep the order.
+        self.advance(ts);
+        // As the total fits in a `u64`, so does every count of buckets.
+        let weight = weight.min(u64::MAX - self.total);
         if weight == 0 {
             return;
         }
-
-        // Fast path for unit events (`weight == 1`).
-        if weight == 1 {
-            self.tiers[0].push_front(Bucket {
-                start_ts: ts,
-                end_ts: ts,
-            });
-            self.total = self.total.saturating_add(1);
-            if self.tiers[0].len() > self.max_per_tier {
-                self.cascade_from(0);
-            }
-            return;
+        self.total += weight;
+        if self.tiers.is_empty() {
+            self.tiers.push(Tier::default());
         }
+        self.tiers[0].push(Run {
+            start_ts: self.last_ts,
+            end_ts: self.last_ts,
+            count: weight,
+        });
 
-        // Decompose `weight` into binary powers `2^p` and push onto each tier's front.
-        while weight != 0 {
-            let p = weight.trailing_zeros() as usize;
-            weight &= weight - 1;
-            self.ensure_tier(p);
-            self.tiers[p].push_front(Bucket {
-                start_ts: ts,
-                end_ts: ts,
-            });
-            self.total = self.total.saturating_add(1u64 << p);
-            if self.tiers[p].len() > self.max_per_tier {
-                self.cascade_from(p);
+        // Cascade merges upward while a tier has too many buckets.
+        let mut p = 0;
+        while self.tiers[p].len > self.max_per_tier {
+            if self.tiers.len() == p + 1 {
+                self.tiers.push(Tier::default());
             }
+            let (lower, upper) = self.tiers.split_at_mut(p + 1);
+            let pairs = (lower[p].len - self.max_per_tier).div_ceil(2);
+            lower[p].merge_oldest(pairs, &mut upper[0]);
+            p += 1;
         }
     }
 
-    /// Query the estimated count/sum over `[now - window + 1, now]` in $O(\log W)$ time.
+    /// Query the estimated count/sum over `[now - window + 1, now]` in $O(1)$ amortized time.
     #[inline]
     pub fn query(&mut self, now: u64) -> f64 {
-        if now > self.last_ts {
-            self.last_ts = now;
-        }
-        self.expire(now);
+        self.advance(now);
         self.query_current()
     }
 
     /// Read-only query at the last observed timestamp without mutating state.
     #[inline]
     pub fn query_current(&self) -> f64 {
-        let mut uncertain = 0u64;
-        for (p, tier) in self.tiers.iter().enumerate() {
-            let size = 1u64 << p;
-            // Check from oldest backward; only buckets with `start_ts` outside the window
-            // and `end_ts` inside the window straddle the boundary!
-            for b in tier.iter().rev() {
-                if self.last_ts.saturating_sub(b.start_ts) >= self.window {
-                    uncertain = uncertain.saturating_add(size);
-                } else {
-                    break;
-                }
-            }
-        }
-        (self.total as f64) - (uncertain as f64) * 0.5
+        (self.total as f64) - (self.straddling() as f64) * 0.5
     }
 
     /// Exact guaranteed `(lower_bound, upper_bound)` interval containing the true sliding-window sum.
     #[inline]
     pub fn query_bounds(&mut self, now: u64) -> (u64, u64) {
-        if now > self.last_ts {
-            self.last_ts = now;
-        }
-        self.expire(now);
-        let mut uncertain = 0u64;
-        let mut straddling_buckets = 0u64;
-        for (p, tier) in self.tiers.iter().enumerate() {
-            let size = 1u64 << p;
-            for b in tier.iter().rev() {
-                if self.last_ts.saturating_sub(b.start_ts) >= self.window {
-                    uncertain = uncertain.saturating_add(size);
-                    straddling_buckets += 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        // Every straddling bucket has at least `end_ts` inside the window (weight >= 1)!
-        let lo = self
-            .total
-            .saturating_sub(uncertain)
-            .saturating_add(straddling_buckets);
-        (lo, self.total)
+        self.advance(now);
+        // A straddling bucket has at least `end_ts` inside the window (weight >= 1)!
+        let uncertain = self.straddling().saturating_sub(1);
+        (self.total - uncertain, self.total)
     }
 
+    /// Weight of the bucket that straddles the edge of the window, or 0.
+    ///
+    /// Only the oldest bucket can: all others start no earlier than it ends.
     #[inline]
-    fn ensure_tier(&mut self, p: usize) {
-        while self.tiers.len() <= p {
-            self.tiers
-                .push(VecDeque::with_capacity(self.max_per_tier + 2));
-        }
-    }
-
-    #[inline]
-    fn expire(&mut self, now: u64) {
-        for (p, tier) in self.tiers.iter_mut().enumerate() {
-            let size = 1u64 << p;
-            while let Some(&oldest) = tier.back() {
-                if now.saturating_sub(oldest.end_ts) >= self.window {
-                    tier.pop_back();
-                    self.total = self.total.saturating_sub(size);
-                } else {
-                    break;
-                }
+    fn straddling(&self) -> u64 {
+        match self.tiers.last().and_then(|tier| tier.runs.front()) {
+            Some(oldest) if self.last_ts - oldest.start_ts >= self.window => {
+                1 << (self.tiers.len() - 1)
             }
+            _ => 0,
         }
     }
 
-    /// Cascade merges upward whenever tier `p` exceeds `self.max_per_tier`.
-    fn cascade_from(&mut self, mut p: usize) {
-        while self.tiers[p].len() > self.max_per_tier {
-            let oldest = self.tiers[p].pop_back().unwrap();
-            let second = self.tiers[p].pop_back().unwrap();
-            let merged = Bucket {
-                start_ts: oldest.start_ts.min(second.start_ts),
-                end_ts: oldest.end_ts.max(second.end_ts),
+    /// Move to time `now`, unless it is in the past, and drop the buckets that ended before the
+    /// window. They are the oldest, so they are in the last tiers.
+    #[inline]
+    fn advance(&mut self, now: u64) {
+        if now <= self.last_ts {
+            return;
+        }
+        self.last_ts = now;
+        while let Some(tier) = self.tiers.last_mut() {
+            let Some(&oldest) = tier.runs.front() else {
+                self.tiers.pop();
+                continue;
             };
-            p += 1;
-            self.ensure_tier(p);
-            // Insert `merged` into `tiers[p]` preserving non-increasing `end_ts` order!
-            let next_tier = &mut self.tiers[p];
-            if next_tier.is_empty() || merged.end_ts >= next_tier.front().unwrap().end_ts {
-                next_tier.push_front(merged);
-            } else if merged.end_ts <= next_tier.back().unwrap().end_ts {
-                next_tier.push_back(merged);
-            } else {
-                // Rare out-of-order merge on mixed weighted streams: find chronological slot.
-                let pos = next_tier.partition_point(|b| b.end_ts > merged.end_ts);
-                next_tier.insert(pos, merged);
+            if now - oldest.end_ts < self.window {
+                break;
             }
+            tier.runs.pop_front();
+            tier.len -= oldest.count;
+            self.total -= oldest.count << (self.tiers.len() - 1);
         }
     }
 }

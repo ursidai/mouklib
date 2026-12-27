@@ -2,6 +2,19 @@
 
 Dates use UTC. See [benchmarks by workload](BENCHMARKS.md) for measurements.
 
+## Unreleased
+
+### Added
+
+- `reconcile::RatelessDecoder::is_corrupt` reports that the symbols of the remote peer contradict each other. The decoder then never counts as decoded and ignores further symbols.
+
+### Fixed
+
+- `RatelessDecoder::add_remote_symbol` no longer loops forever with growing memory when a peer sends made-up symbols. Counts from the peer can't overflow either.
+- `ExponentialHistogram` keeps its buckets in order when weights are above 1. Before, `query_bounds` could exclude the true sum and `query` could exceed the error bound. A weight now acts like that many unit events, and a query looks at one bucket only. Results for unit events are unchanged.
+- `AliasTable::from_weights` panics if the sum of the weights overflows, or is too small to scale them by. It used to sample uniformly, including outcomes of weight zero.
+- `AliasTable` no longer returns outcome 0 in rare draws when its weight is zero. Table images written by earlier versions keep the flaw until they are rebuilt.
+
 ## [0.9.0](https://github.com/ursidai/mouklib/compare/v0.8.0...v0.9.0) - 2026-12-26
 
 ### Added

@@ -39,6 +39,11 @@
 //! assert_eq!(remote_only, (1_000..1_050).collect::<Vec<_>>());
 //! assert!(sent < 220, "expected ~1.35*d symbols, got {sent}");
 //! ```
+//!
+//! # Untrusted Peers
+//! A faulty or malicious peer can send symbols that belong to no set. The decoder stops when they
+//! contradict each other, see [`RatelessDecoder::is_corrupt`], and never decodes after that. Other
+//! made-up symbols just never decode, so also limit how many you accept.
 
 use core::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -183,7 +188,8 @@ impl<S: RatelessSymbol> Default for CodedSymbol<S> {
 impl<S: RatelessSymbol> CodedSymbol<S> {
     #[inline(always)]
     fn apply(&mut self, sym: &S, sym_hash: u64, dir: i64) {
-        self.count += dir;
+        // Wraps, because a peer chooses the counts that it sends.
+        self.count = self.count.wrapping_add(dir);
         self.key_xor.xor_assign(sym);
         self.hash_xor ^= sym_hash;
     }
@@ -346,6 +352,7 @@ pub struct RatelessDecoder<S: RatelessSymbol> {
     peeled_heap: BinaryHeap<Reverse<(u64, usize)>>,
     local_only: Vec<S>,
     remote_only: Vec<S>,
+    corrupt: bool,
 }
 
 impl<S: RatelessSymbol> Default for RatelessDecoder<S> {
@@ -365,6 +372,7 @@ impl<S: RatelessSymbol> RatelessDecoder<S> {
             peeled_heap: BinaryHeap::new(),
             local_only: Vec::new(),
             remote_only: Vec::new(),
+            corrupt: false,
         }
     }
 
@@ -378,6 +386,7 @@ impl<S: RatelessSymbol> RatelessDecoder<S> {
             peeled_heap: BinaryHeap::new(),
             local_only: Vec::new(),
             remote_only: Vec::new(),
+            corrupt: false,
         }
     }
 
@@ -394,9 +403,21 @@ impl<S: RatelessSymbol> RatelessDecoder<S> {
 
     /// Returns `true` once at least one coded symbol has been received and all residual cells
     /// have peeled cleanly to zero (meaning the full symmetric difference has been recovered).
+    ///
+    /// Always `false` if [`RatelessDecoder::is_corrupt`].
     #[inline]
     pub fn is_decoded(&self) -> bool {
-        !self.cells.is_empty() && self.nonzero_cells == 0
+        !self.corrupt && !self.cells.is_empty() && self.nonzero_cells == 0
+    }
+
+    /// Returns `true` once the remote symbols have contradicted each other, so that no set can have
+    /// produced them. The peer is faulty or malicious.
+    ///
+    /// This is final: the decoder ignores all further symbols, and the differences recovered so far
+    /// can't be trusted. Start over with a new decoder.
+    #[inline]
+    pub fn is_corrupt(&self) -> bool {
+        self.corrupt
     }
 
     /// Inspect currently recovered local-only symbols (`local \ remote`).
@@ -419,15 +440,19 @@ impl<S: RatelessSymbol> RatelessDecoder<S> {
 
     /// Ingest the next coded symbol from the remote peer and run cascading peeling.
     ///
-    /// Returns `true` if the reconciliation is now completely decoded.
+    /// Returns `true` if the reconciliation is now completely decoded. If it returns `false`, check
+    /// [`RatelessDecoder::is_corrupt`] before asking an untrusted peer for more.
     pub fn add_remote_symbol(&mut self, remote: CodedSymbol<S>) -> bool {
+        if self.corrupt {
+            return false;
+        }
         let idx = self.cells.len();
         let cur = idx as u64;
         let local = self.local.next_symbol();
 
         // Difference cell: local - remote.
         let mut cell = CodedSymbol {
-            count: local.count - remote.count,
+            count: local.count.wrapping_sub(remote.count),
             key_xor: local.key_xor,
             hash_xor: local.hash_xor ^ remote.hash_xor,
         };
@@ -463,6 +488,13 @@ impl<S: RatelessSymbol> RatelessDecoder<S> {
             let cell = self.cells[idx];
             if !cell.is_pure() {
                 continue;
+            }
+            // Each element empties the cell it was found in for good, so there can't be more
+            // elements than cells. Made-up cells could yield the same element forever.
+            if self.peeled.len() >= self.cells.len() {
+                self.corrupt = true;
+                self.pure_queue.clear();
+                return;
             }
             let sym = cell.key_xor;
             let hash = cell.hash_xor;

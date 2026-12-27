@@ -78,7 +78,8 @@ impl AliasTable {
     /// weight must be strictly positive, and `weights.len() <= u32::MAX as usize`).
     ///
     /// # Panics
-    /// Panics if `weights` is empty, contains negative/non-finite weights, or sums to `0.0`.
+    /// Panics if `weights` is empty, contains negative/non-finite weights, or sums to `0.0`. Also
+    /// panics if the sum overflows to infinity, or is so small that `weights.len() / sum` does.
     pub fn from_weights(weights: &[f64]) -> Self {
         let n = weights.len();
         assert!(
@@ -92,8 +93,10 @@ impl AliasTable {
             total += w;
         }
         assert!(total > 0.0, "total weight must be > 0");
+        assert!(total.is_finite(), "total weight must be finite");
 
         let scale = (n as f64) / total;
+        assert!(scale.is_finite(), "total weight is too small");
         let mut scaled = Vec::with_capacity(n);
         let mut small = Vec::with_capacity(n);
         let mut large = Vec::with_capacity(n);
@@ -116,7 +119,10 @@ impl AliasTable {
             n
         ];
 
-        while let (Some(s), Some(l)) = (small.pop(), large.pop()) {
+        // Pop only when both stacks have an index, or the last one would be lost.
+        while let (Some(&s), Some(&l)) = (small.last(), large.last()) {
+            small.pop();
+            large.pop();
             let p = scaled[s].clamp(0.0, 1.0);
             let prob_u32 = (p * 4_294_967_296.0).round().clamp(0.0, u32::MAX as f64) as u32;
             slots[s] = AliasSlot {

@@ -1609,6 +1609,82 @@ fn exponential_histogram_sliding_window_bounds() {
     assert!(eh.num_buckets() < 500);
 }
 
+#[test]
+fn exponential_histogram_weighted_bounds_contain_the_true_sum() {
+    use mouklib::exp_histogram::ExponentialHistogram;
+    use std::collections::VecDeque;
+
+    let eps = 0.02;
+    let mut rng = Rng::new(0xD61A_0002);
+    for _ in 0..60 {
+        let window = 1 + rng.next_u64() % 900;
+        let mut eh = ExponentialHistogram::new(window, eps);
+        let mut events: VecDeque<(u64, u64)> = VecDeque::new();
+        let mut ts = 0u64;
+        for _ in 0..2_000 {
+            ts += rng.next_u64() % 4;
+            let weight = rng.next_u64() % 1_000;
+            eh.add_weighted(ts, weight);
+            events.push_back((ts, weight));
+
+            // Now and then, query later than the last event.
+            if rng.next_u64().is_multiple_of(16) {
+                ts += rng.next_u64() % window;
+            }
+            while events.front().is_some_and(|&(t, _)| ts - t >= window) {
+                events.pop_front();
+            }
+            let exact: u64 = events.iter().map(|&(_, w)| w).sum();
+            let (lo, hi) = eh.query_bounds(ts);
+            assert!(
+                lo <= exact && exact <= hi,
+                "true sum {exact} outside [{lo}, {hi}] for window {window} at {ts}"
+            );
+            let est = eh.query(ts);
+            assert_eq!(est, eh.query_current());
+            assert!(
+                (est - exact as f64).abs() <= eps * exact as f64 + 1e-6,
+                "estimate {est} too far from {exact} for window {window} at {ts}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exponential_histogram_adds_a_weight_like_unit_events() {
+    use mouklib::exp_histogram::ExponentialHistogram;
+
+    let mut rng = Rng::new(0xD61A_0003);
+    for eps in [0.9, 0.5, 0.1, 0.02] {
+        let mut weighted = ExponentialHistogram::new(300, eps);
+        let mut units = weighted.clone();
+        let mut ts = 0u64;
+        for _ in 0..1_000 {
+            ts += rng.next_u64() % 5;
+            let weight = rng.next_u64() % 200;
+            weighted.add_weighted(ts, weight);
+            (0..weight).for_each(|_| units.add(ts));
+            assert_eq!(weighted.query_bounds(ts), units.query_bounds(ts));
+            assert_eq!(weighted.num_buckets(), units.num_buckets());
+        }
+    }
+}
+
+#[test]
+fn exponential_histogram_saturates_at_huge_weights() {
+    use mouklib::exp_histogram::ExponentialHistogram;
+
+    let mut eh = ExponentialHistogram::new(10, 0.1);
+    eh.add_weighted(0, u64::MAX);
+    eh.add_weighted(1, u64::MAX);
+    eh.add(2);
+    assert_eq!(eh.query_bounds(2), (u64::MAX, u64::MAX));
+    assert_eq!(eh.query_bounds(100), (0, 0));
+    assert_eq!(eh.num_buckets(), 0);
+    eh.add_weighted(100, 5);
+    assert_eq!(eh.query_bounds(100), (5, 5));
+}
+
 // ============================================================================
 // 17. WeightedHeavyHitters (Space-Saving + F14 + Indexed Min-Heap)
 // ============================================================================
@@ -1732,6 +1808,57 @@ fn count_min_cu_and_alias_table_verification() {
             (got_p - expected_p).abs() < 0.005,
             "AliasTable outcome {i}: got_p={got_p:.4} expected={expected_p:.4}"
         );
+    }
+}
+
+#[test]
+fn alias_table_refuses_sums_that_cannot_scale_the_weights() {
+    use mouklib::alias_table::AliasTable;
+
+    let tiny = f64::from_bits(1);
+    for weights in [
+        vec![1e308, 1e308, 0.0, 0.0], // the sum is infinite
+        vec![tiny, 0.0, 0.0, 0.0],    // `n / sum` is infinite
+    ] {
+        let built = std::panic::catch_unwind(|| AliasTable::from_weights(&weights));
+        assert!(built.is_err(), "accepted {weights:?}");
+    }
+
+    // Sums close to either limit still work.
+    for w in [8e307, 1e-307] {
+        let table = AliasTable::from_weights(&[w, w, 0.0, 0.0]);
+        for idx in 0..4u64 {
+            for lo in [0, 1 << 31, u32::MAX as u64] {
+                assert!(table.sample_u64((idx << 62) | lo) < 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn alias_table_never_draws_zero_weights_at_the_largest_threshold() {
+    use mouklib::alias_table::AliasTable;
+
+    let mut rng = Rng::new(0xA11A_0004);
+    let mut cases = vec![vec![0.0, 1.0, 1.0], vec![0.0, 1.0, 2.0, 1.0]];
+    for n in 2..200 {
+        let mut weights: Vec<f64> = (0..n).map(|_| (rng.next_u64() % 4) as f64 / 7.0).collect();
+        weights[0] = 0.0;
+        weights[1] = 1.0;
+        cases.push(weights);
+    }
+    for weights in cases {
+        let table = AliasTable::from_weights(&weights);
+        let n = weights.len() as u64;
+        for idx in 0..n {
+            // The smallest high half that selects slot `idx`, and a low half of all ones.
+            let hi = (idx << 32).div_ceil(n);
+            let got = table.sample_u64((hi << 32) | u32::MAX as u64);
+            assert!(
+                weights[got] > 0.0,
+                "slot {idx} drew outcome {got} of weight zero from {weights:?}"
+            );
+        }
     }
 }
 
@@ -2273,6 +2400,69 @@ fn rateless_iblt_reconciliation_overhead_and_exactness() {
     exp_r.sort_unstable();
     assert_eq!(gl, exp_l);
     assert_eq!(gr, exp_r);
+}
+
+thread_local! {
+    static HASHES_LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A `u64` that panics after a set number of hashes, so that an endless loop fails the test.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MeteredKey(u64);
+
+impl mouklib::reconcile::RatelessSymbol for MeteredKey {
+    fn xor_assign(&mut self, other: &Self) {
+        self.0 ^= other.0;
+    }
+    fn hash64(&self) -> u64 {
+        HASHES_LEFT.with(|left| {
+            left.set(left.get().checked_sub(1).expect("endless peeling"));
+        });
+        self.0.hash64()
+    }
+}
+
+#[test]
+fn rateless_decoder_stops_at_contradicting_symbols() {
+    use mouklib::reconcile::{CodedSymbol, RatelessDecoder, RatelessEncoder};
+
+    HASHES_LEFT.set(100_000);
+    let mut enc = RatelessEncoder::from_iter([MeteredKey(7)]);
+    let mut dec = RatelessDecoder::<MeteredKey>::new();
+    let first = enc.next_symbol();
+    assert!(dec.add_remote_symbol(first));
+    assert!(!dec.is_corrupt());
+    for _ in 0..100 {
+        // Count 0, key 0 and hash 0, although some of these cells must contain the element.
+        dec.add_remote_symbol(CodedSymbol::default());
+    }
+    assert!(dec.is_corrupt());
+    assert!(!dec.is_decoded());
+
+    // It stays that way, and takes no more symbols.
+    let received = dec.received_symbols();
+    assert!(!dec.add_remote_symbol(first));
+    assert!(dec.is_corrupt() && !dec.is_decoded());
+    assert_eq!(dec.received_symbols(), received);
+    assert!(dec.local_only().len() + dec.remote_only().len() <= received);
+}
+
+/// Overflow only panics in builds with overflow checks.
+#[test]
+fn rateless_decoder_accepts_any_count() {
+    use mouklib::reconcile::{CodedSymbol, RatelessDecoder, RatelessEncoder};
+
+    for count in [i64::MIN, i64::MIN + 1, i64::MAX] {
+        let mut enc = RatelessEncoder::from_iter([7u64, 8]);
+        let mut dec = RatelessDecoder::from_iter([8u64, 9, 10]);
+        for i in 0..200 {
+            let symbol = enc.next_symbol();
+            // The true ones in between let the decoder peel, which changes the other cells.
+            let count = if i % 2 == 0 { count } else { symbol.count };
+            dec.add_remote_symbol(CodedSymbol { count, ..symbol });
+        }
+        assert!(!dec.is_decoded());
+    }
 }
 
 // ============================================================================
