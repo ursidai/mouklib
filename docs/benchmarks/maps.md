@@ -12,7 +12,10 @@ cargo bench --bench sota -- cache_eviction hashmap concurrent_map_reads
 
 Measurements carried forward from v0.8.0. The Divan results used an AMD Ryzen 9 9900X, Rust 1.100.1, fat LTO and one code generation unit.
 
-## Eviction Cache (200k Zipf-like skewed ops, cap = 16,384)
+## Eviction Cache (200k accesses, cap = 16,384)
+
+Each access draws from `0..8_192` with 80% probability and `8_192..108_192`
+otherwise, using a uniform draw within the selected range.
 
 | Implementation | Median | Throughput | Relative |
 |---|---:|---:|---:|

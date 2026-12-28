@@ -118,9 +118,9 @@
 //!   & topological order (plugin call graphs, recipe/build DAGs); [`graph::PackedGraph`] /
 //!   [`graph::CsrGraph`] for mutable/static sorted-neighborhood graphs with SIMD triangle counting,
 //!   iterative Tarjan [`graph::bridges`]/[`graph::articulation_points`], and [`graph::dijkstra_radix`].
-//! - **Caches:** Use [`cache::SieveCache`] for peak throughput on skewed Zipf workloads;
-//!   [`cache::S3FifoCache`] when sequential scans/backups must not evict your hot set;
-//!   [`cache::KangarooCache`] for NVMe/SSD flash caches where reducing write wear (3×–5×) matters.
+//! - **Caches:** Use [`cache::SieveCache`] for single-bit second chances,
+//!   [`cache::S3FifoCache`] to separate repeated accesses from scans, and
+//!   [`cache::KangarooCache`] to model threshold admission and logical set writes.
 //! - **Filters:** Use [`filter::BlockedSimdBloom`] for dynamic point membership (~1.1 ns);
 //!   [`filter::BinaryFuse8`] / [`filter::BinaryFuse16`] for static ~9-bit/key point membership;
 //!   [`range_filter::GrafiteFilter`] for static adversary-proof **range** emptiness (SSTables);

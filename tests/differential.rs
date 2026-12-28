@@ -2487,7 +2487,7 @@ fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
         "Memory leak in S3FifoCache!"
     );
 
-    // 2. KangarooCache: 3x-5x flash write reduction + zero DropToken leaks!
+    // 2. KangarooCache: threshold accounting and DropToken ownership.
     let klive = Arc::new(AtomicUsize::new(0));
     {
         // 64-entry KLog, 64 sets × 8 ways = 512 KSet capacity, threshold = 2
@@ -2505,11 +2505,11 @@ fn s3_fifo_kangaroo_and_leap_prefetcher_verification() {
             assert_eq!(klive.load(Ordering::Relaxed), kc.len());
         }
         let st = kc.stats();
-        assert!(
-            st.write_reduction_factor() > 2.5,
-            "KangarooCache flash write reduction too low: {:.2}x (stats={st:?})",
-            st.write_reduction_factor()
-        );
+        assert!(st.kset_page_writes > 0);
+        assert!(st.items_admitted >= 2 * st.kset_page_writes);
+        assert!(st.items_rejected_cold > 0);
+        let pending = st.log_insertions - st.items_admitted - st.items_rejected_cold;
+        assert!(pending <= 64);
     }
     assert_eq!(
         klive.load(Ordering::Relaxed),

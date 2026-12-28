@@ -2,6 +2,12 @@
 
 Dates use UTC. See [benchmarks by workload](BENCHMARKS.md) for measurements.
 
+## Unreleased
+
+- `KangarooCache` now requires the batch threshold even on hits. Below threshold, hit entries get another turn in the log. Collision lookups scan only the destination set's siblings, and set eviction skips complete second-chance rotations.
+- Concurrent `get` calls preserve saturating hit counts in Kangaroo and both S3-FIFO variants. S3-FIFO bounds stale queue records after repeated removals.
+- Both weighted caches make room before adding weight, including when the budget is `usize::MAX`. Replacement callbacks can run before the new value is installed.
+
 ## [0.9.1](https://github.com/ursidai/mouklib/compare/v0.9.0...v0.9.1) - 2026-12-27
 
 ### Added
@@ -199,7 +205,7 @@ No before/after timings were published for F14 or Kangaroo.
 | 50,000 keys, 50 mutations | `ProllyTree::diff` 17.94 µs | Full `BTreeMap` scan 215.9 µs |
 | 50,000 adversarial range queries | Memento 380.2 µs | Grafite 1.253 ms |
 | Two 10,000-element sets, difference 200 | Rateless reconciliation 9.346 ms | About 1.35 coded symbols per differing element |
-| 200,000 Zipfian accesses with 20% scans | S3-FIFO 2.505 ms | SIEVE 1.596 ms |
+| 200,000 accesses (hot/cold uniform mixture with 20% scans) | S3-FIFO 2.505 ms | SIEVE 1.596 ms |
 | 100,000 stride observations | Leap 773.1 µs | About 7.7 ns/access |
 | 200 × 16 KiB BLAKE3 inputs | Optional backend 278.5 µs | Portable backend 2.483 ms |
 

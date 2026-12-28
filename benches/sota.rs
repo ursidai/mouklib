@@ -2122,7 +2122,7 @@ mod fabric_sota {
         reconcile_local.shrink_to_fit();
         reconcile_remote.shrink_to_fit();
 
-        // Cache trace: 200k Zipf + periodic scan flood
+        // Every fifth key is unique; remaining draws mix two uniform ranges 80:20.
         let cache_trace: Vec<u64> = (0..200_000)
             .map(|i| {
                 if i % 5 == 0 {
@@ -2265,42 +2265,71 @@ mod fabric_sota {
         });
     }
 
+    // Report once outside the timed samples, using the same trace and configuration.
+    fn scan_bench<T>(bencher: Bencher, name: &str, replay: impl Fn(&[u64]) -> (usize, T))
+    where
+        T: std::fmt::Debug,
+    {
+        let trace = &FIX.cache_trace;
+        if std::env::var_os("MOUKLIB_CACHE_STATS").is_some() {
+            let (hits, stats) = replay(trace);
+            eprintln!(
+                "{name}: hits={hits}/{} misses={} {stats:?}",
+                trace.len(),
+                trace.len() - hits
+            );
+        }
+        bencher
+            .counter(ItemsCount::new(trace.len()))
+            .bench_local(|| black_box(replay(trace)));
+    }
+
     #[divan::bench]
     fn cache_scan_200k_s3_fifo(bencher: Bencher) {
-        let f = &*FIX;
-        bencher
-            .counter(ItemsCount::new(f.cache_trace.len()))
-            .bench_local(|| {
-                let mut c = S3FifoCache::new(8_192);
-                let mut hits = 0usize;
-                for &k in &f.cache_trace {
-                    if c.get(&k).is_some() {
-                        hits += 1;
-                    } else {
-                        c.insert(k, k);
-                    }
+        scan_bench(bencher, "S3-FIFO", |trace| {
+            let mut c = S3FifoCache::new(8_192);
+            let mut hits = 0usize;
+            for &k in trace {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k);
                 }
-                black_box(hits)
-            });
+            }
+            (hits, ())
+        });
     }
 
     #[divan::bench]
     fn cache_scan_200k_sieve(bencher: Bencher) {
-        let f = &*FIX;
-        bencher
-            .counter(ItemsCount::new(f.cache_trace.len()))
-            .bench_local(|| {
-                let mut c = SieveCache::new(8_192);
-                let mut hits = 0usize;
-                for &k in &f.cache_trace {
-                    if c.get(&k).is_some() {
-                        hits += 1;
-                    } else {
-                        c.insert(k, k);
-                    }
+        scan_bench(bencher, "SIEVE", |trace| {
+            let mut c = SieveCache::new(8_192);
+            let mut hits = 0usize;
+            for &k in trace {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k);
                 }
-                black_box(hits)
-            });
+            }
+            (hits, ())
+        });
+    }
+
+    #[divan::bench]
+    fn cache_scan_200k_kangaroo(bencher: Bencher) {
+        scan_bench(bencher, "Kangaroo", |trace| {
+            let mut c = KangarooCache::new(512, 960, 8, 2);
+            let mut hits = 0;
+            for &k in trace {
+                if c.get(&k).is_some() {
+                    hits += 1;
+                } else {
+                    c.insert(k, k);
+                }
+            }
+            (hits, c.stats())
+        });
     }
 
     #[divan::bench]
